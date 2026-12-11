@@ -1,0 +1,19 @@
+KakeleBot/
+├── .github/
+│   └── workflows/
+│       └── build.yml               <-- Compila o APK na nuvem
+├── app/
+│   ├── build.gradle                <-- Configurações do app Android
+│   └── src/
+│       └── main/
+│           ├── AndroidManifest.xml <-- Permissões (Overlay e Acessibilidade)
+│           ├── assets/
+│           │   └── hud.html        <-- Código HTML/JS do HUD (Bestiário)
+│           ├── java/com/aetherbot/kakele/
+│           │   ├── BestiaryEngine.kt <-- O código Kotlin que já fizemos
+│           │   ├── MainActivity.kt   <-- Tela inicial para ativar permissões
+│           │   └── BotService.kt     <-- Serviço de Acessibilidade + HUD
+│           └── res/xml/
+│               └── accessibility_service_config.xml
+├── build.gradle                    <-- Gradle raiz
+└── settings.gradle                 <-- Nome do projeto
