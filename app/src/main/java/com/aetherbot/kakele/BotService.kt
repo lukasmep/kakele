@@ -12,6 +12,7 @@ import android.media.AudioManager
 import android.media.ToneGenerator
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
@@ -25,10 +26,12 @@ class BotService : AccessibilityService() {
 
     private lateinit var windowManager: WindowManager
     private var hudWebView: WebView? = null
+    private var hudParams: WindowManager.LayoutParams? = null
     private var calibrationView: View? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isLoopActive = false
+    private var nextAvailableTapTime = 0L
 
     private val engine by lazy {
         BestiaryEngine(
@@ -51,14 +54,16 @@ class BotService : AccessibilityService() {
         override fun run() {
             if (!isLoopActive || !engine.isRunning) return
             captureAndProcess()
-            mainHandler.postDelayed(this, 450L)
+            mainHandler.postDelayed(this, 1100L)
         }
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        showHud()
+        if (Settings.canDrawOverlays(this)) {
+            showHud()
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
@@ -70,21 +75,21 @@ class BotService : AccessibilityService() {
         super.onDestroy()
         isLoopActive = false
         mainHandler.removeCallbacks(frameLoop)
-        hudWebView?.let { windowManager.removeView(it) }
-        calibrationView?.let { windowManager.removeView(it) }
+        hudWebView?.let { runCatching { windowManager.removeView(it) } }
+        calibrationView?.let { runCatching { windowManager.removeView(it) } }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun showHud() {
         val webView = WebView(this).apply {
             settings.javaScriptEnabled = true
-            setBackgroundColor(Color.argb(210, 20, 20, 28))
+            setBackgroundColor(Color.TRANSPARENT)
             addJavascriptInterface(AndroidBridge(), "AndroidBridge")
             loadUrl("file:///android_asset/hud.html")
         }
 
         val params = WindowManager.LayoutParams(
-            520,
+            480,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
@@ -96,6 +101,7 @@ class BotService : AccessibilityService() {
         }
 
         hudWebView = webView
+        hudParams = params
         windowManager.addView(webView, params)
     }
 
@@ -122,23 +128,29 @@ class BotService : AccessibilityService() {
                 }
 
                 override fun onFailure(errorCode: Int) {
-                    // Ignora falhas momentâneas de captura entre frames
+                    // Ignora falhas momentâneas de captura
                 }
             }
         )
     }
 
     private fun performTap(x: Float, y: Float) {
-        val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 60L)
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        dispatchGesture(gesture, null, null)
+        val now = System.currentTimeMillis()
+        val delay = (nextAvailableTapTime - now).coerceAtLeast(0L)
+        nextAvailableTapTime = maxOf(now, nextAvailableTapTime) + 220L
+
+        mainHandler.postDelayed({
+            val path = Path().apply { moveTo(x, y) }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, 60L)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            dispatchGesture(gesture, null, null)
+        }, delay)
     }
 
     @SuppressLint("ClickableViewAccessibility")
     private fun openCalibrationOverlay(pointName: String) {
         mainHandler.post {
-            calibrationView?.let { windowManager.removeView(it) }
+            calibrationView?.let { runCatching { windowManager.removeView(it) } }
 
             val overlay = View(this).apply {
                 setBackgroundColor(Color.argb(60, 0, 200, 255))
@@ -150,7 +162,7 @@ class BotService : AccessibilityService() {
                             "patrolB" -> engine.patrolPointB = pt
                             "attackBtn" -> engine.attackButton = pt
                         }
-                        windowManager.removeView(v)
+                        runCatching { windowManager.removeView(v) }
                         calibrationView = null
                         evalJs("updateBestiaryStatus('Ponto $pointName salvo!')")
                     }
@@ -186,6 +198,17 @@ class BotService : AccessibilityService() {
     }
 
     inner class AndroidBridge {
+        @JavascriptInterface
+        fun dragHud(dx: Int, dy: Int) {
+            mainHandler.post {
+                val params = hudParams ?: return@post
+                val view = hudWebView ?: return@post
+                params.x += dx
+                params.y += dy
+                runCatching { windowManager.updateViewLayout(view, params) }
+            }
+        }
+
         @JavascriptInterface
         fun startBestiary(goal: Int) {
             mainHandler.post {
