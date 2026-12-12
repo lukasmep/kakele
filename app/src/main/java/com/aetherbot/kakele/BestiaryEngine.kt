@@ -21,6 +21,7 @@ class BestiaryEngine(
     var killGoal = 10
     var currentKills = 0
 
+    // Pontos calibrados no CHÃO do cercado e Botão de Ataque
     var patrolPointA = PointF(0f, 0f)
     var patrolPointB = PointF(0f, 0f)
     var attackButton = PointF(0f, 0f)
@@ -66,20 +67,33 @@ class BestiaryEngine(
             State.ENGAGE -> {
                 val target = lastTargetPos
                 if (target != null) {
+                    val centerX = frame.width / 2f
+                    val centerY = frame.height / 2f
+
+                    // 1. Toca no porco para travar alvo
                     tapWithJitter(target.x, target.y)
+
+                    // 2. Toca no chão ao lado do porco (em direção ao personagem) para andar até ele
+                    val walkPoint = computeWalkPointNearTarget(target, centerX, centerY)
+                    if (walkPoint != null) {
+                        tapWithJitter(walkPoint.x, walkPoint.y, jitter = 3f)
+                    }
+
+                    // 3. Toca no botão de ataque se calibrado
                     if (attackButton.x > 0f && attackButton.y > 0f) {
                         tapWithJitter(attackButton.x, attackButton.y)
                     }
+
                     lastActionTime = now
                     currentState = State.WAIT_KILL
-                    onStatusChanged("Atacando Porco...")
+                    onStatusChanged("Indo atacar Porco...")
                 } else {
                     currentState = State.SCAN_TARGET
                 }
             }
 
             State.WAIT_KILL -> {
-                if (now - lastActionTime < 2500L) return
+                if (now - lastActionTime < 2600L) return
 
                 val stillHasPigNearCenter = isPigNearCenter(frame)
                 if (!stillHasPigNearCenter) {
@@ -104,13 +118,21 @@ class BestiaryEngine(
             State.PATROL -> {
                 val dest = if (goingToB) patrolPointB else patrolPointA
                 if (dest.x > 0f && dest.y > 0f) {
-                    tapWithJitter(dest.x, dest.y, jitter = 3f)
+                    tapWithJitter(dest.x, dest.y, jitter = 6f)
                     goingToB = !goingToB
                     lastActionTime = now
-                    onStatusChanged("Patrulhando cercado...")
+                    onStatusChanged("Andando no cercado...")
                 } else {
+                    // Fallback: se não calibrou Ponto A/B, anda para um tile marrom dentro do cercado
+                    val randomGround = findBrownGroundTile(frame, goingToB)
+                    if (randomGround != null) {
+                        tapWithJitter(randomGround.x, randomGround.y, jitter = 5f)
+                        goingToB = !goingToB
+                        onStatusChanged("Patrulhando cercado...")
+                    } else {
+                        onStatusChanged("Procurando Porco...")
+                    }
                     lastActionTime = now
-                    onStatusChanged("Procurando Porco...")
                 }
                 currentState = State.SCAN_TARGET
             }
@@ -119,13 +141,51 @@ class BestiaryEngine(
         }
     }
 
+    /**
+     * Calcula um tile livre logo antes do porco (na direção do personagem)
+     * para o boneco caminhar até encostar no alvo.
+     */
+    private fun computeWalkPointNearTarget(target: PointF, centerX: Float, centerY: Float): PointF? {
+        val dx = target.x - centerX
+        val dy = target.y - centerY
+        val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+        // Se já estiver colado no porco, não precisa andar
+        if (dist < 75f) return null
+
+        val stopOffset = 55f
+        val ratio = ((dist - stopOffset) / dist).coerceIn(0.2f, 0.9f)
+        return PointF(centerX + dx * ratio, centerY + dy * ratio)
+    }
+
+    private fun findBrownGroundTile(bitmap: Bitmap, preferBottom: Boolean): PointF? {
+        val w = bitmap.width
+        val h = bitmap.height
+        val startX = (w * 0.30f).toInt()
+        val endX = (w * 0.65f).toInt()
+        val startY = if (preferBottom) (h * 0.55f).toInt() else (h * 0.25f).toInt()
+        val endY = if (preferBottom) (h * 0.78f).toInt() else (h * 0.48f).toInt()
+
+        for (y in startY until endY step 24) {
+            for (x in startX until endX step 24) {
+                val p = bitmap.getPixel(x, y)
+                val r = Color.red(p)
+                val g = Color.green(p)
+                val b = Color.blue(p)
+                if (r in 105..195 && g in 65..140 && b in 25..95 && r > g && g > b) {
+                    return PointF(x.toFloat(), y.toFloat())
+                }
+            }
+        }
+        return null
+    }
+
     private fun findClosestPig(bitmap: Bitmap): PointF? {
         val w = bitmap.width
         val h = bitmap.height
         val centerX = w / 2f
         val centerY = h / 2f
 
-        val startX = (w * 0.25f).toInt()
+        val startX = (w * 0.20f).toInt()
         val endX = (w * 0.78f).toInt()
         val startY = (h * 0.15f).toInt()
         val endY = (h * 0.85f).toInt()
@@ -155,7 +215,7 @@ class BestiaryEngine(
     private fun isPigNearCenter(bitmap: Bitmap): Boolean {
         val cx = bitmap.width / 2
         val cy = bitmap.height / 2
-        val radius = (bitmap.width * 0.10f).toInt()
+        val radius = (bitmap.width * 0.14f).toInt()
 
         for (y in (cy - radius) until (cy + radius) step 4) {
             for (x in (cx - radius) until (cx + radius) step 4) {
