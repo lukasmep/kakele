@@ -3,9 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <style>
-    * {
-      box-sizing: border-box;
-    }
+    * { box-sizing: border-box; }
     html, body {
       margin: 0;
       padding: 0;
@@ -13,6 +11,7 @@
       color: #ffffff;
       font-family: sans-serif;
       font-size: 13px;
+      user-select: none;
     }
     .container {
       padding: 10px;
@@ -27,6 +26,12 @@
       margin-bottom: 8px;
       padding-bottom: 6px;
       border-bottom: 1px solid #2d2d3d;
+      touch-action: none;
+    }
+    .drag-title {
+      flex: 1;
+      padding: 4px 0;
+      font-weight: bold;
     }
     .row {
       display: flex;
@@ -74,15 +79,13 @@
       border-top: 1px solid #2d2d3d;
       margin: 8px 0;
     }
-    .hidden {
-      display: none;
-    }
+    .hidden { display: none; }
   </style>
 </head>
 <body>
   <div class="container">
-    <div class="header">
-      <strong>KakeleBot</strong>
+    <div class="header" id="drag-handle">
+      <span class="drag-title">⠿ KakeleBot</span>
       <button class="min-btn" id="min-btn" onclick="toggleMinimize()">—</button>
     </div>
 
@@ -113,6 +116,28 @@
   </div>
 
   <script>
+    const dragHandle = document.getElementById('drag-handle');
+    let lastX = 0, lastY = 0;
+
+    dragHandle.addEventListener('touchstart', (e) => {
+      if (e.target.id === 'min-btn') return;
+      const t = e.touches[0];
+      lastX = t.screenX;
+      lastY = t.screenY;
+    }, { passive: true });
+
+    dragHandle.addEventListener('touchmove', (e) => {
+      if (e.target.id === 'min-btn') return;
+      const t = e.touches[0];
+      const dx = Math.round(t.screenX - lastX);
+      const dy = Math.round(t.screenY - lastY);
+      lastX = t.screenX;
+      lastY = t.screenY;
+      if ((dx !== 0 || dy !== 0) && window.AndroidBridge) {
+        window.AndroidBridge.dragHud(dx, dy);
+      }
+    }, { passive: true });
+
     function toggleMinimize() {
       const panel = document.getElementById('tab-bestiary');
       const btn = document.getElementById('min-btn');
