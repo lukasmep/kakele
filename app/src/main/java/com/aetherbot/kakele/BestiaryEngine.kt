@@ -15,15 +15,13 @@ class BestiaryEngine(
 ) {
 
     enum class State { IDLE, SCAN_TARGET, APPROACH, WAIT_KILL, PATROL }
-    enum class Terrain { BROWN, GREEN, UNKNOWN }
 
     private data class PigTarget(
         val x: Float,
         val y: Float,
         val dist: Float,
         val isLocked: Boolean,
-        val behindFence: Boolean,
-        val terrain: Terrain
+        val behindFence: Boolean
     )
 
     var isRunning = false
@@ -48,14 +46,21 @@ class BestiaryEngine(
     private var stuckSteps = 0
     private var ignorePigsUntil = 0L
 
-    // Direções de patrulha inteligente (Baixo, Direita, Cima, Esquerda)
+    // Direções de patrulha em loop (Cima, Esquerda, Baixo, Direita + diagonais)
     private val patrolDirs = arrayOf(
-        Pair(0f, 2.5f),
-        Pair(2.5f, 0f),
-        Pair(0f, -2.5f),
-        Pair(-2.5f, 0f)
+        Pair(0f, -2.4f),   // Cima
+        Pair(-2.4f, 0f),   // Esquerda
+        Pair(0f, 2.4f),    // Baixo
+        Pair(2.4f, 0f),    // Direita
+        Pair(-2.0f, -2.0f),// Cima-Esquerda
+        Pair(2.0f, -2.0f), // Cima-Direita
+        Pair(-2.0f, 2.0f), // Baixo-Esquerda
+        Pair(2.0f, 2.0f)   // Baixo-Direita
     )
     private var patrolDirIdx = 0
+    private var sameDirSteps = 0
+    private var lastPatrolTapTime = 0L
+    private var prevFrameSig: IntArray? = null
 
     private val tapGapMs = 350L
 
@@ -67,12 +72,15 @@ class BestiaryEngine(
         lastActionTime = System.currentTimeMillis()
         lastTapTime = 0L
         lastWalkTapTime = 0L
+        lastPatrolTapTime = 0L
         approachStart = 0L
         hadLockedTarget = false
         lastLockedDist = Float.MAX_VALUE
         stuckSteps = 0
         ignorePigsUntil = 0L
         patrolDirIdx = 0
+        sameDirSteps = 0
+        prevFrameSig = null
         onKillCountUpdated(currentKills, killGoal)
         onStatusChanged("Procurando Porco...")
     }
@@ -81,6 +89,7 @@ class BestiaryEngine(
         isRunning = false
         currentState = State.IDLE
         hadLockedTarget = false
+        prevFrameSig = null
         onStatusChanged("Parado")
     }
 
@@ -100,17 +109,21 @@ class BestiaryEngine(
         val charX = frame.width * 0.50f
         val charY = frame.height * 0.50f
 
-        val charTerrain = detectCharTerrain(frame, charX, charY, tileSize)
-        val allPigs = findAllPigs(frame, charX, charY, tileSize)
+        // Detecta se a câmera realmente se moveu desde o último frame (anti-travamento na patrulha)
+        val currSig = captureFrameSignature(frame)
+        val cameraMoved = prevFrameSig?.let { hasCameraMoved(it, currSig) } ?: true
+        prevFrameSig = currSig
 
-        // Filtra porcos acessíveis (sem cerca de madeira no meio; prioriza mesmo terreno)
-        val reachablePigs = allPigs.filter { pig ->
-            !pig.behindFence && (
-                charTerrain == Terrain.UNKNOWN ||
-                pig.terrain == Terrain.UNKNOWN ||
-                pig.terrain == charTerrain
-            )
+        // Se tentou patrulhar no frame anterior e a câmera NÃO andou (cerca/árvore/água), muda de direção na hora
+        if (lastPatrolTapTime > 0L && now - lastPatrolTapTime in 800L..2500L && !cameraMoved) {
+            patrolDirIdx = (patrolDirIdx + 1) % patrolDirs.size
+            sameDirSteps = 0
+            lastPatrolTapTime = 0L
         }
+
+        val allPigs = findAllPigs(frame, charX, charY, tileSize)
+        // Permite atacar porcos na lama OU na grama livremente; só ignora se houver cerca de madeira no meio
+        val reachablePigs = allPigs.filter { !it.behindFence }
 
         val lockedPig = allPigs.firstOrNull { it.isLocked }
         val lockedReachable = reachablePigs.firstOrNull { it.isLocked }
@@ -132,19 +145,18 @@ class BestiaryEngine(
             lastActionTime = now
             currentState = State.SCAN_TARGET
             onStatusChanged("Abate ($currentKills/$killGoal) - Próximo!")
-            engageBestPig(frame, reachablePigs, charTerrain, now, charX, charY, tileSize)
+            engageBestPig(frame, reachablePigs, now, charX, charY, tileSize)
             return
         }
 
         when (currentState) {
             State.SCAN_TARGET -> {
-                engageBestPig(frame, reachablePigs, charTerrain, now, charX, charY, tileSize)
+                engageBestPig(frame, reachablePigs, now, charX, charY, tileSize)
             }
 
             State.APPROACH -> {
                 val activePig = lockedReachable ?: reachablePigs.firstOrNull()
                 if (activePig == null) {
-                    // Se o único porco travado ficou atrás da cerca, abandona e vai patrulhar
                     hadLockedTarget = false
                     stuckSteps = 0
                     currentState = State.PATROL
@@ -184,6 +196,8 @@ class BestiaryEngine(
                     stuckSteps = 0
                     hadLockedTarget = false
                     ignorePigsUntil = now + 2200L
+                    patrolDirIdx = (patrolDirIdx + 1) % patrolDirs.size
+                    sameDirSteps = 0
                     currentState = State.PATROL
                     lastActionTime = now
                     onStatusChanged("Obstáculo no caminho, contornando...")
@@ -198,7 +212,7 @@ class BestiaryEngine(
 
                 // Passo até o tile limpo colado ao porco
                 if (canTap(now) && now - lastWalkTapTime >= 850L) {
-                    val walk = findBestAdjacentWalkTile(frame, activePig, charX, charY, tileSize, charTerrain)
+                    val walk = findBestAdjacentWalkTile(frame, activePig, charX, charY, tileSize)
                     if (walk != null) {
                         tap(now, walk.x, walk.y, jitter = 3f)
                         lastWalkTapTime = now
@@ -260,7 +274,7 @@ class BestiaryEngine(
                 lastActionTime = now
                 currentState = State.SCAN_TARGET
                 onStatusChanged("Abate ($currentKills/$killGoal) - Próximo!")
-                engageBestPig(frame, reachablePigs, charTerrain, now, charX, charY, tileSize)
+                engageBestPig(frame, reachablePigs, now, charX, charY, tileSize)
             }
 
             State.PATROL -> {
@@ -271,18 +285,21 @@ class BestiaryEngine(
                     tap(now, dest.x, dest.y, jitter = 5f)
                     goingToB = !goingToB
                     lastActionTime = now
+                    lastPatrolTapTime = now
                     currentState = State.SCAN_TARGET
                     onStatusChanged(if (goingToB) "Indo ao Ponto A..." else "Indo ao Ponto B...")
                     return
                 }
 
-                // Patrulha inteligente mantendo-se no mesmo terreno limpo e sem cruzar cercas
-                val dest = findCleanPatrolTile(frame, charX, charY, tileSize, charTerrain)
+                val dest = findCleanPatrolTile(frame, charX, charY, tileSize)
                 if (dest != null) {
                     tap(now, dest.x, dest.y, jitter = 4f)
                     lastActionTime = now
-                    onStatusChanged("Patrulhando área...")
+                    lastPatrolTapTime = now
+                    onStatusChanged("Patrulhando (${dirLabel(patrolDirIdx)})...")
                 } else {
+                    patrolDirIdx = (patrolDirIdx + 1) % patrolDirs.size
+                    sameDirSteps = 0
                     lastActionTime = now
                     onStatusChanged("Procurando Porco...")
                 }
@@ -296,7 +313,6 @@ class BestiaryEngine(
     private fun engageBestPig(
         frame: Bitmap,
         reachablePigs: List<PigTarget>,
-        charTerrain: Terrain,
         now: Long,
         charX: Float,
         charY: Float,
@@ -313,6 +329,7 @@ class BestiaryEngine(
 
             lastLockedDist = target.dist
             stuckSteps = 0
+            lastPatrolTapTime = 0L
 
             if (!target.isLocked) {
                 tap(now, target.x, target.y)
@@ -327,7 +344,7 @@ class BestiaryEngine(
                 currentState = State.WAIT_KILL
                 onStatusChanged("Atacando Porco...")
             } else {
-                val walk = findBestAdjacentWalkTile(frame, target, charX, charY, tileSize, charTerrain)
+                val walk = findBestAdjacentWalkTile(frame, target, charX, charY, tileSize)
                 if (walk != null) {
                     tapWithJitter(walk.x, walk.y, jitter = 3f)
                     lastWalkTapTime = now
@@ -337,69 +354,58 @@ class BestiaryEngine(
                 currentState = State.APPROACH
                 onStatusChanged("Indo até Porco...")
             }
-        } else if (now - lastActionTime > 1200L) {
+        } else if (now - lastActionTime > 1100L) {
             currentState = State.PATROL
         } else {
             onStatusChanged("Procurando Porco...")
         }
     }
 
+    private fun dirLabel(idx: Int): String = when (idx) {
+        0 -> "Cima"
+        1 -> "Esq"
+        2 -> "Baixo"
+        3 -> "Dir"
+        else -> "Diag"
+    }
+
     /**
-     * Detecta em qual terreno o personagem está pisando (Lama marrom do cercado ou Grama verde).
+     * Captura uma grade leve de 24 pixels no mapa para saber se o personagem realmente andou.
      */
-    private fun detectCharTerrain(bitmap: Bitmap, charX: Float, charY: Float, tileSize: Float): Terrain {
+    private fun captureFrameSignature(bitmap: Bitmap): IntArray {
         val w = bitmap.width
         val h = bitmap.height
-        val d = (tileSize * 0.72f).toInt()
-        val offsets = arrayOf(
-            intArrayOf(-d, 0), intArrayOf(d, 0),
-            intArrayOf(0, -d), intArrayOf(0, d),
-            intArrayOf(-d, -d), intArrayOf(d, -d),
-            intArrayOf(-d, d), intArrayOf(d, d)
-        )
-        var brown = 0
-        var green = 0
-        for (o in offsets) {
-            val px = (charX.toInt() + o[0]).coerceIn(0, w - 1)
-            val py = (charY.toInt() + o[1]).coerceIn(0, h - 1)
-            val p = bitmap.getPixel(px, py)
-            if (isBrownGround(p)) brown++
-            else if (isGreenGrass(p)) green++
+        val xs = floatArrayOf(0.28f, 0.38f, 0.62f, 0.72f)
+        val ys = floatArrayOf(0.24f, 0.36f, 0.64f, 0.76f)
+        val sig = IntArray(xs.size * ys.size)
+        var i = 0
+        for (yf in ys) {
+            val py = (h * yf).toInt().coerceIn(0, h - 1)
+            for (xf in xs) {
+                val px = (w * xf).toInt().coerceIn(0, w - 1)
+                sig[i++] = bitmap.getPixel(px, py)
+            }
         }
-        return when {
-            brown >= 3 && brown >= green -> Terrain.BROWN
-            green >= 3 && green > brown -> Terrain.GREEN
-            else -> Terrain.UNKNOWN
-        }
+        return sig
     }
 
-    private fun detectTerrainAround(bitmap: Bitmap, x: Int, y: Int, tileSize: Float): Terrain {
-        val w = bitmap.width
-        val h = bitmap.height
-        val d = (tileSize * 0.42f).toInt()
-        val offsets = arrayOf(
-            intArrayOf(0, d), intArrayOf(0, -d),
-            intArrayOf(-d, 0), intArrayOf(d, 0),
-            intArrayOf(-d, d), intArrayOf(d, d)
-        )
-        var brown = 0
-        var green = 0
-        for (o in offsets) {
-            val px = (x + o[0]).coerceIn(0, w - 1)
-            val py = (y + o[1]).coerceIn(0, h - 1)
-            val p = bitmap.getPixel(px, py)
-            if (isBrownGround(p)) brown++
-            else if (isGreenGrass(p)) green++
+    private fun hasCameraMoved(prev: IntArray, curr: IntArray): Boolean {
+        if (prev.size != curr.size) return true
+        var changed = 0
+        for (i in prev.indices) {
+            val p1 = prev[i]
+            val p2 = curr[i]
+            val diff = abs(Color.red(p1) - Color.red(p2)) +
+                abs(Color.green(p1) - Color.green(p2)) +
+                abs(Color.blue(p1) - Color.blue(p2))
+            if (diff > 32) changed++
         }
-        return when {
-            brown >= 2 && brown >= green -> Terrain.BROWN
-            green >= 2 && green > brown -> Terrain.GREEN
-            else -> Terrain.UNKNOWN
-        }
+        return changed >= 4
     }
 
     /**
-     * Traça uma linha entre o personagem e o destino para detectar cerca de madeira no meio do caminho.
+     * Traça 3 linhas paralelas (-14px, 0, +14px) entre o personagem e o destino
+     * para detectar cerca de madeira sem vazar pelos vãos entre estacas e sem confundir com a montaria.
      */
     private fun hasFenceBetween(
         bitmap: Bitmap,
@@ -411,33 +417,62 @@ class BestiaryEngine(
     ): Boolean {
         val w = bitmap.width
         val h = bitmap.height
-        val dist = hypot((x2 - x1).toDouble(), (y2 - y1).toDouble()).toFloat()
-        if (dist < tileSize * 0.9f) return false
+        val dx = x2 - x1
+        val dy = y2 - y1
+        val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+        if (dist < tileSize * 1.1f) return false
 
-        val steps = (dist / 10f).toInt().coerceAtLeast(4)
+        val startDist = tileSize * 0.65f
+        val endDist = dist - tileSize * 0.55f
+        if (endDist <= startDist) return false
+
+        // Vetor perpendicular unitário para testar faixa de largura 28px
+        val perpX = -dy / dist
+        val perpY = dx / dist
+        val laneOffsets = floatArrayOf(-14f, 0f, 14f)
+
+        val steps = ((endDist - startDist) / 10f).toInt().coerceAtLeast(3)
         var fenceHits = 0
-        for (i in 2 until steps - 1) {
-            val t = i.toFloat() / steps
-            val sx = (x1 + (x2 - x1) * t).toInt().coerceIn(0, w - 1)
-            val sy = (y1 + (y2 - y1) * t).toInt().coerceIn(0, h - 1)
-            if (isWoodenFence(bitmap.getPixel(sx, sy))) {
-                fenceHits++
-                if (fenceHits >= 3) return true
+        for (i in 0..steps) {
+            val d = startDist + (endDist - startDist) * (i.toFloat() / steps)
+            val bx = x1 + (dx / dist) * d
+            val by = y1 + (dy / dist) * d
+            for (off in laneOffsets) {
+                val sx = (bx + perpX * off).toInt().coerceIn(0, w - 1)
+                val sy = (by + perpY * off).toInt().coerceIn(0, h - 1)
+                if (isWoodenFence(bitmap.getPixel(sx, sy))) {
+                    fenceHits++
+                    if (fenceHits >= 4) return true
+                }
             }
         }
         return false
     }
 
+    private fun isInsideUiExclusion(x: Float, y: Float, w: Int, h: Int): Boolean {
+        // Barra de vida/mana no canto superior esquerdo
+        if (x < w * 0.28f && y < h * 0.16f) return true
+        // Ícones laterais esquerdos (pets/equip)
+        if (x < w * 0.11f && y < h * 0.44f) return true
+        // D-Pad e engrenagem no canto inferior esquerdo
+        if (x < w * 0.24f && y > h * 0.62f) return true
+        // Minimapa no canto superior direito
+        if (x > w * 0.88f && y < h * 0.25f) return true
+        // Botões de ataque/chat no canto inferior direito
+        if (x > w * 0.78f && y > h * 0.56f) return true
+        return false
+    }
+
     /**
-     * Testa os 8 quadrados imediatamente colados ao Porco (1 tile) e escolhe o chão limpo mais próximo.
+     * Testa os 8 quadrados imediatamente colados ao Porco (1 tile) e escolhe o chão limpo mais próximo
+     * (aceita tanto terra marrom quanto grama verde!).
      */
     private fun findBestAdjacentWalkTile(
         bitmap: Bitmap,
         pig: PigTarget,
         charX: Float,
         charY: Float,
-        tileSize: Float,
-        charTerrain: Terrain
+        tileSize: Float
     ): PointF? {
         val offsets = arrayOf(
             Pair(-1f, 0f), Pair(1f, 0f), Pair(0f, -1f), Pair(0f, 1f),
@@ -451,11 +486,11 @@ class BestiaryEngine(
             val nx = pig.x + ox * tileSize
             val ny = pig.y + oy * tileSize
 
-            if (nx < bitmap.width * 0.14f || nx > bitmap.width * 0.88f) continue
-            if (ny < bitmap.height * 0.12f || ny > bitmap.height * 0.84f) continue
-            if (nx > bitmap.width * 0.80f && ny < bitmap.height * 0.25f) continue
+            if (nx < bitmap.width * 0.08f || nx > bitmap.width * 0.90f) continue
+            if (ny < bitmap.height * 0.06f || ny > bitmap.height * 0.86f) continue
+            if (isInsideUiExclusion(nx, ny, bitmap.width, bitmap.height)) continue
 
-            if (!isCleanWalkableTile(bitmap, nx.toInt(), ny.toInt(), charTerrain)) continue
+            if (!isCleanWalkableTile(bitmap, nx.toInt(), ny.toInt())) continue
             if (hasFenceBetween(bitmap, charX, charY, nx, ny, tileSize)) continue
 
             val distToChar = hypot((nx - charX).toDouble(), (ny - charY).toDouble()).toFloat()
@@ -473,46 +508,41 @@ class BestiaryEngine(
     }
 
     /**
-     * Escolhe um quadrado de chão limpo (priorizando o mesmo terreno e sem atravessar cerca).
+     * Escolhe um quadrado limpo de patrulha evitando cercas, árvores e água.
+     * Gira de direção a cada 3 passos ou imediatamente quando bloqueado, varrendo toda a área.
      */
     private fun findCleanPatrolTile(
         bitmap: Bitmap,
         charX: Float,
         charY: Float,
-        tileSize: Float,
-        charTerrain: Terrain
+        tileSize: Float
     ): PointF? {
-        // Primeiro tenta no mesmo terreno (ex.: continuar dentro do cercado marrom ou na grama)
-        val sameTerrain = searchPatrolInDirs(bitmap, charX, charY, tileSize, charTerrain)
-        if (sameTerrain != null) return sameTerrain
-        // Fallback: qualquer chão limpo sem cerca no caminho
-        return searchPatrolInDirs(bitmap, charX, charY, tileSize, Terrain.UNKNOWN)
-    }
+        if (sameDirSteps >= 3) {
+            patrolDirIdx = (patrolDirIdx + 1) % 4
+            sameDirSteps = 0
+        }
 
-    private fun searchPatrolInDirs(
-        bitmap: Bitmap,
-        charX: Float,
-        charY: Float,
-        tileSize: Float,
-        preferredTerrain: Terrain
-    ): PointF? {
         for (attempt in patrolDirs.indices) {
             val idx = (patrolDirIdx + attempt) % patrolDirs.size
             val (dx, dy) = patrolDirs[idx]
 
-            for (scale in floatArrayOf(1.0f, 0.78f, 0.62f)) {
-                val tx = (charX + dx * scale * tileSize).coerceIn(bitmap.width * 0.18f, bitmap.width * 0.85f)
-                val ty = (charY + dy * scale * tileSize).coerceIn(bitmap.height * 0.16f, bitmap.height * 0.82f)
-                if (tx > bitmap.width * 0.80f && ty < bitmap.height * 0.25f) continue
+            for (scale in floatArrayOf(1.0f, 0.72f)) {
+                val tx = (charX + dx * scale * tileSize).coerceIn(bitmap.width * 0.12f, bitmap.width * 0.86f)
+                val ty = (charY + dy * scale * tileSize).coerceIn(bitmap.height * 0.10f, bitmap.height * 0.82f)
+                if (isInsideUiExclusion(tx, ty, bitmap.width, bitmap.height)) continue
 
-                if (!isCleanWalkableTile(bitmap, tx.toInt(), ty.toInt(), preferredTerrain)) continue
+                if (!isCleanWalkableTile(bitmap, tx.toInt(), ty.toInt())) continue
                 if (hasFenceBetween(bitmap, charX, charY, tx, ty, tileSize)) continue
 
-                patrolDirIdx = if (attempt == 0 && scale == 1.0f) idx else (idx + 1) % patrolDirs.size
+                if (idx == patrolDirIdx) {
+                    sameDirSteps++
+                } else {
+                    patrolDirIdx = idx
+                    sameDirSteps = 1
+                }
                 return PointF(tx, ty)
             }
         }
-        patrolDirIdx = (patrolDirIdx + 1) % patrolDirs.size
         return null
     }
 
@@ -525,10 +555,11 @@ class BestiaryEngine(
         val w = bitmap.width
         val h = bitmap.height
 
-        val startX = (w * 0.14f).toInt()
-        val endX = (w * 0.88f).toInt()
-        val startY = (h * 0.10f).toInt()
-        val endY = (h * 0.84f).toInt()
+        // Área ampliada para enxergar porcos na borda superior e esquerda também
+        val startX = (w * 0.08f).toInt()
+        val endX = (w * 0.90f).toInt()
+        val startY = (h * 0.04f).toInt()
+        val endY = (h * 0.86f).toInt()
 
         val found = mutableListOf<PigTarget>()
         val minClusterDist = tileSize * 0.65f
@@ -536,7 +567,7 @@ class BestiaryEngine(
 
         for (y in startY until endY step step) {
             for (x in startX until endX step step) {
-                if (x > w * 0.80f && y < h * 0.25f) continue
+                if (isInsideUiExclusion(x.toFloat(), y.toFloat(), w, h)) continue
 
                 val pixel = bitmap.getPixel(x, y)
                 if (!isPigPink(pixel)) continue
@@ -565,7 +596,7 @@ class BestiaryEngine(
                     }
                 }
 
-                if (count < 8) continue
+                if (count < 6) continue
 
                 val cx = sumX / count
                 val cy = (sumY / count + tileSize * 0.08f).coerceAtMost(h - 1f)
@@ -573,17 +604,37 @@ class BestiaryEngine(
                 val dist = hypot((cx - charX).toDouble(), (cy - charY).toDouble()).toFloat()
                 if (dist < tileSize * 0.45f) continue
 
-                val terrain = detectTerrainAround(bitmap, cx.toInt(), cy.toInt(), tileSize)
-                if (terrain == Terrain.UNKNOWN) continue
+                if (!hasValidGroundAround(bitmap, cx.toInt(), cy.toInt(), tileSize)) continue
 
                 val locked = hasRedTargetBoxAround(bitmap, cx.toInt(), cy.toInt(), tileSize)
                 val behindFence = hasFenceBetween(bitmap, charX, charY, cx, cy, tileSize)
-                found.add(PigTarget(cx, cy, dist, locked, behindFence, terrain))
+                found.add(PigTarget(cx, cy, dist, locked, behindFence))
             }
         }
 
         found.sortBy { it.dist }
         return found
+    }
+
+    private fun hasValidGroundAround(bitmap: Bitmap, x: Int, y: Int, tileSize: Float): Boolean {
+        val w = bitmap.width
+        val h = bitmap.height
+        val d = (tileSize * 0.42f).toInt()
+        val offsets = arrayOf(
+            intArrayOf(0, d), intArrayOf(0, -d),
+            intArrayOf(-d, 0), intArrayOf(d, 0),
+            intArrayOf(-d, d), intArrayOf(d, d)
+        )
+        var hits = 0
+        for (o in offsets) {
+            val px = (x + o[0]).coerceIn(0, w - 1)
+            val py = (y + o[1]).coerceIn(0, h - 1)
+            if (isValidGround(bitmap.getPixel(px, py))) {
+                hits++
+                if (hits >= 2) return true
+            }
+        }
+        return false
     }
 
     private fun hasRedTargetBoxAround(bitmap: Bitmap, cx: Int, cy: Int, tileSize: Float): Boolean {
@@ -634,7 +685,6 @@ class BestiaryEngine(
         return r > 195 && g in 90..190 && b in 120..245 && (r - g) > 35 && (b - g) > 10
     }
 
-    // Calibrado nos pixels reais do vídeo (95.6% na lama marrom, 1.4% na cerca de madeira)
     private fun isBrownGround(pixel: Int): Boolean {
         val r = Color.red(pixel)
         val g = Color.green(pixel)
@@ -642,7 +692,6 @@ class BestiaryEngine(
         return r in 135..255 && g in 75..215 && b in 15..145 && (r - g) in 40..82 && (g - b) >= 45
     }
 
-    // Calibrado nos pixels reais da grama verde do Kakele
     private fun isGreenGrass(pixel: Int): Boolean {
         val r = Color.red(pixel)
         val g = Color.green(pixel)
@@ -650,7 +699,6 @@ class BestiaryEngine(
         return g in 115..220 && (g - r) >= 45 && (g - b) >= 65
     }
 
-    // Calibrado nos pixels reais da cerca de madeira (65.8% na cerca, 0% na lama/grama)
     private fun isWoodenFence(pixel: Int): Boolean {
         val r = Color.red(pixel)
         val g = Color.green(pixel)
@@ -658,18 +706,26 @@ class BestiaryEngine(
         return r in 90..200 && g in 35..82 && b <= 45 && (r - g) >= 70
     }
 
+    private fun isTreeShadowOrDark(pixel: Int): Boolean {
+        val r = Color.red(pixel)
+        val g = Color.green(pixel)
+        val b = Color.blue(pixel)
+        return r < 55 && g < 95 && b < 55
+    }
+
+    private fun isWater(pixel: Int): Boolean {
+        val r = Color.red(pixel)
+        val g = Color.green(pixel)
+        val b = Color.blue(pixel)
+        return b > 140 && b > r + 40 && b > g + 15
+    }
+
     private fun isValidGround(pixel: Int): Boolean = isBrownGround(pixel) || isGreenGrass(pixel)
 
     /**
-     * Exige 0 pixels de cerca/porco/alvo e pelo menos 4 de 5 pontos de chão válido
-     * (tolera uma pedrinha ou florzinha no piso sem rejeitar o quadrado inteiro).
+     * Valida um quadrado limpo (sem cerca, sem árvore/sombra escura, sem água e sem porco).
      */
-    private fun isCleanWalkableTile(
-        bitmap: Bitmap,
-        x: Int,
-        y: Int,
-        preferredTerrain: Terrain = Terrain.UNKNOWN
-    ): Boolean {
+    private fun isCleanWalkableTile(bitmap: Bitmap, x: Int, y: Int): Boolean {
         val w = bitmap.width
         val h = bitmap.height
         val checks = arrayOf(
@@ -677,24 +733,23 @@ class BestiaryEngine(
             intArrayOf(-14, 0),
             intArrayOf(14, 0),
             intArrayOf(0, -14),
-            intArrayOf(0, 14)
+            intArrayOf(0, 14),
+            intArrayOf(-24, -24),
+            intArrayOf(24, -24),
+            intArrayOf(-24, 24),
+            intArrayOf(24, 24)
         )
         var validCount = 0
-        var terrainMatchCount = 0
         for (c in checks) {
             val px = (x + c[0]).coerceIn(0, w - 1)
             val py = (y + c[1]).coerceIn(0, h - 1)
             val p = bitmap.getPixel(px, py)
-            if (isWoodenFence(p) || isPigPink(p) || isTargetRed(p)) {
+            if (isWoodenFence(p) || isPigPink(p) || isTargetRed(p) || isTreeShadowOrDark(p) || isWater(p)) {
                 return false
             }
             if (isValidGround(p)) validCount++
-            if (preferredTerrain == Terrain.BROWN && isBrownGround(p)) terrainMatchCount++
-            if (preferredTerrain == Terrain.GREEN && isGreenGrass(p)) terrainMatchCount++
         }
-        if (validCount < 4) return false
-        if (preferredTerrain != Terrain.UNKNOWN && terrainMatchCount < 3) return false
-        return true
+        return validCount >= 7
     }
 
     private fun tapWithJitter(x: Float, y: Float, jitter: Float = 4f) {
