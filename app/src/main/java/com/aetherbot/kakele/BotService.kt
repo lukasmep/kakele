@@ -33,6 +33,9 @@ class BotService : AccessibilityService() {
     private var isLoopActive = false
     private var nextAvailableTapTime = 0L
 
+    private var isMinimized = false
+    private var expandedHeightPx = 0
+
     private val engine by lazy {
         BestiaryEngine(
             onTap = { x, y -> performTap(x, y) },
@@ -54,7 +57,7 @@ class BotService : AccessibilityService() {
         override fun run() {
             if (!isLoopActive || !engine.isRunning) return
             captureAndProcess()
-            mainHandler.postDelayed(this, 1100L)
+            mainHandler.postDelayed(this, 1050L)
         }
     }
 
@@ -79,25 +82,36 @@ class BotService : AccessibilityService() {
         calibrationView?.let { runCatching { windowManager.removeView(it) } }
     }
 
+    private fun dp(value: Int): Int {
+        return (value * resources.displayMetrics.density).toInt()
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun showHud() {
         val webView = WebView(this).apply {
             settings.javaScriptEnabled = true
             setBackgroundColor(Color.TRANSPARENT)
+            isVerticalScrollBarEnabled = false
+            isHorizontalScrollBarEnabled = false
             addJavascriptInterface(AndroidBridge(), "AndroidBridge")
             loadUrl("file:///android_asset/hud.html")
         }
 
+        val dm = resources.displayMetrics
+        val initW = dp(200).coerceAtMost((dm.widthPixels * 0.45f).toInt())
+        val initH = dp(230).coerceAtMost((dm.heightPixels * 0.65f).toInt())
+        expandedHeightPx = initH
+
         val params = WindowManager.LayoutParams(
-            480,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            initW,
+            initH,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 20
-            y = 120
+            x = dp(16)
+            y = dp(48)
         }
 
         hudWebView = webView
@@ -137,7 +151,7 @@ class BotService : AccessibilityService() {
     private fun performTap(x: Float, y: Float) {
         val now = System.currentTimeMillis()
         val delay = (nextAvailableTapTime - now).coerceAtLeast(0L)
-        nextAvailableTapTime = maxOf(now, nextAvailableTapTime) + 220L
+        nextAvailableTapTime = maxOf(now, nextAvailableTapTime) + 190L
 
         mainHandler.postDelayed({
             val path = Path().apply { moveTo(x, y) }
@@ -203,8 +217,63 @@ class BotService : AccessibilityService() {
             mainHandler.post {
                 val params = hudParams ?: return@post
                 val view = hudWebView ?: return@post
-                params.x += dx
-                params.y += dy
+                val dm = resources.displayMetrics
+                val maxX = (dm.widthPixels - params.width).coerceAtLeast(0)
+                val maxY = (dm.heightPixels - params.height).coerceAtLeast(0)
+                params.x = (params.x + dx).coerceIn(0, maxX)
+                params.y = (params.y + dy).coerceIn(0, maxY)
+                runCatching { windowManager.updateViewLayout(view, params) }
+            }
+        }
+
+        @JavascriptInterface
+        fun resizeHud(dw: Int, dh: Int) {
+            mainHandler.post {
+                val params = hudParams ?: return@post
+                val view = hudWebView ?: return@post
+                val dm = resources.displayMetrics
+
+                val minW = dp(135)
+                val maxW = (dm.widthPixels * 0.90f).toInt().coerceAtLeast(minW)
+                val newW = (params.width + dw).coerceIn(minW, maxW)
+                params.width = newW
+
+                if (!isMinimized) {
+                    val minH = dp(95)
+                    val maxH = (dm.heightPixels * 0.90f).toInt().coerceAtLeast(minH)
+                    val newH = (params.height + dh).coerceIn(minH, maxH)
+                    params.height = newH
+                    expandedHeightPx = newH
+                }
+
+                val maxX = (dm.widthPixels - params.width).coerceAtLeast(0)
+                val maxY = (dm.heightPixels - params.height).coerceAtLeast(0)
+                params.x = params.x.coerceIn(0, maxX)
+                params.y = params.y.coerceIn(0, maxY)
+
+                runCatching { windowManager.updateViewLayout(view, params) }
+            }
+        }
+
+        @JavascriptInterface
+        fun setMinimized(minimized: Boolean) {
+            mainHandler.post {
+                val params = hudParams ?: return@post
+                val view = hudWebView ?: return@post
+                isMinimized = minimized
+                if (minimized) {
+                    if (params.height > dp(50)) {
+                        expandedHeightPx = params.height
+                    }
+                    params.height = dp(38)
+                } else {
+                    val dm = resources.displayMetrics
+                    val fallback = dp(230).coerceAtMost((dm.heightPixels * 0.65f).toInt())
+                    params.height = if (expandedHeightPx > dp(50)) expandedHeightPx else fallback
+                }
+                val dm = resources.displayMetrics
+                val maxY = (dm.heightPixels - params.height).coerceAtLeast(0)
+                params.y = params.y.coerceIn(0, maxY)
                 runCatching { windowManager.updateViewLayout(view, params) }
             }
         }
