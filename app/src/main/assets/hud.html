@@ -2,84 +2,151 @@
 <html lang="pt-BR">
 <head>
   <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <style>
     * { box-sizing: border-box; }
     html, body {
       margin: 0;
       padding: 0;
-      background-color: #14141c !important;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: transparent;
       color: #ffffff;
       font-family: sans-serif;
-      font-size: 13px;
+      font-size: 11px;
       user-select: none;
+      -webkit-user-select: none;
     }
     .container {
-      padding: 10px;
-      background-color: #14141c;
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+      padding: 6px 8px;
+      background-color: rgba(20, 20, 28, 0.94);
       border: 2px solid #2b6cb0;
       border-radius: 8px;
+      overflow: hidden;
     }
     .header {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-bottom: 8px;
-      padding-bottom: 6px;
+      flex-shrink: 0;
+      padding-bottom: 4px;
+      margin-bottom: 5px;
       border-bottom: 1px solid #2d2d3d;
       touch-action: none;
     }
+    .header.minimized {
+      border-bottom: none;
+      margin-bottom: 0;
+      padding-bottom: 0;
+    }
     .drag-title {
       flex: 1;
-      padding: 4px 0;
+      padding: 2px 0;
       font-weight: bold;
+      font-size: 12px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .panel {
+      flex: 1;
+      overflow-y: auto;
+      padding-right: 4px;
+      padding-bottom: 10px;
     }
     .row {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-bottom: 8px;
+      margin-bottom: 6px;
+      gap: 4px;
     }
     .status-box {
       background-color: #20202e;
-      padding: 8px;
-      border-radius: 6px;
-      margin-bottom: 8px;
+      padding: 5px 6px;
+      border-radius: 5px;
+      margin-bottom: 6px;
       border: 1px solid #323246;
+      line-height: 1.3;
     }
     .btn-group {
       display: flex;
       flex-direction: column;
-      gap: 6px;
-      margin-top: 6px;
+      gap: 4px;
+      margin-top: 4px;
     }
     button {
       background-color: #2b6cb0;
       color: #ffffff;
       border: none;
-      padding: 8px;
-      border-radius: 5px;
-      font-size: 12px;
+      padding: 5px 6px;
+      border-radius: 4px;
+      font-size: 11px;
       font-weight: bold;
     }
     .min-btn {
       background-color: #3a3a4d;
-      padding: 4px 10px;
+      padding: 2px 8px;
+      font-size: 12px;
     }
     input[type="number"] {
       background-color: #20202e;
       color: #ffffff;
       border: 1px solid #555;
       border-radius: 4px;
-      padding: 4px;
-      width: 65px;
+      padding: 2px;
+      width: 52px;
+      font-size: 11px;
       text-align: center;
     }
     hr {
       border: none;
       border-top: 1px solid #2d2d3d;
-      margin: 8px 0;
+      margin: 5px 0;
     }
     .hidden { display: none; }
+
+    /* Áreas de redimensionamento pelas bordas e canto inferior direito */
+    .resize-right {
+      position: absolute;
+      top: 0;
+      right: 0;
+      width: 10px;
+      height: calc(100% - 18px);
+      touch-action: none;
+      z-index: 20;
+    }
+    .resize-bottom {
+      position: absolute;
+      left: 0;
+      bottom: 0;
+      width: calc(100% - 18px);
+      height: 10px;
+      touch-action: none;
+      z-index: 20;
+    }
+    .resize-corner {
+      position: absolute;
+      right: 0;
+      bottom: 0;
+      width: 22px;
+      height: 22px;
+      touch-action: none;
+      z-index: 30;
+      display: flex;
+      align-items: flex-end;
+      justify-content: flex-end;
+      padding: 2px 3px;
+      color: #63b3ed;
+      font-size: 11px;
+      line-height: 1;
+    }
   </style>
 </head>
 <body>
@@ -96,8 +163,12 @@
       </div>
 
       <div class="row">
-        <label for="bestiary-goal">Meta de Abates:</label>
-        <input type="number" id="bestiary-goal" value="10" min="1" max="5000">
+        <label>Meta:</label>
+        <div style="display:flex; align-items:center; gap:4px;">
+          <button type="button" style="padding:2px 7px;" onclick="changeGoal(-10)">-</button>
+          <strong id="bestiary-goal-val" style="min-width:28px; text-align:center;">10</strong>
+          <button type="button" style="padding:2px 7px;" onclick="changeGoal(10)">+</button>
+        </div>
       </div>
 
       <div class="status-box">
@@ -106,49 +177,98 @@
       </div>
 
       <hr>
-      <small>Calibração (clique e toque no chão/botão):</small>
+      <small>Calibração (opcional):</small>
       <div class="btn-group">
         <button onclick="calibratePoint('patrolA')">Ponto A (Chão)</button>
         <button onclick="calibratePoint('patrolB')">Ponto B (Chão)</button>
         <button onclick="calibratePoint('attackBtn')">Botão Ataque</button>
       </div>
     </div>
+
+    <div class="resize-right" id="resize-right"></div>
+    <div class="resize-bottom" id="resize-bottom"></div>
+    <div class="resize-corner" id="resize-corner">◢</div>
   </div>
 
   <script>
+    const dpr = window.devicePixelRatio || 1;
+
+    // 1. Arrastar livremente em todas as direções (cima, baixo, lados)
     const dragHandle = document.getElementById('drag-handle');
-    let lastX = 0, lastY = 0;
+    let dragLastX = 0, dragLastY = 0;
 
     dragHandle.addEventListener('touchstart', (e) => {
       if (e.target.id === 'min-btn') return;
+      e.preventDefault();
       const t = e.touches[0];
-      lastX = t.screenX;
-      lastY = t.screenY;
-    }, { passive: true });
+      dragLastX = t.screenX;
+      dragLastY = t.screenY;
+    }, { passive: false });
 
     dragHandle.addEventListener('touchmove', (e) => {
       if (e.target.id === 'min-btn') return;
+      e.preventDefault();
       const t = e.touches[0];
-      const dx = Math.round(t.screenX - lastX);
-      const dy = Math.round(t.screenY - lastY);
-      lastX = t.screenX;
-      lastY = t.screenY;
+      const dx = Math.round((t.screenX - dragLastX) * dpr);
+      const dy = Math.round((t.screenY - dragLastY) * dpr);
+      dragLastX = t.screenX;
+      dragLastY = t.screenY;
       if ((dx !== 0 || dy !== 0) && window.AndroidBridge) {
         window.AndroidBridge.dragHud(dx, dy);
       }
-    }, { passive: true });
+    }, { passive: false });
+
+    // 2. Redimensionar arrastando a borda direita, borda inferior ou canto inferior direito
+    function bindResize(elementId, resizeX, resizeY) {
+      const el = document.getElementById(elementId);
+      let rLastX = 0, rLastY = 0;
+
+      el.addEventListener('touchstart', (e) => {
+        e.preventDefault();
+        const t = e.touches[0];
+        rLastX = t.screenX;
+        rLastY = t.screenY;
+      }, { passive: false });
+
+      el.addEventListener('touchmove', (e) => {
+        e.preventDefault();
+        const t = e.touches[0];
+        const dw = resizeX ? Math.round((t.screenX - rLastX) * dpr) : 0;
+        const dh = resizeY ? Math.round((t.screenY - rLastY) * dpr) : 0;
+        rLastX = t.screenX;
+        rLastY = t.screenY;
+        if ((dw !== 0 || dh !== 0) && window.AndroidBridge) {
+          window.AndroidBridge.resizeHud(dw, dh);
+        }
+      }, { passive: false });
+    }
+
+    bindResize('resize-right', true, false);
+    bindResize('resize-bottom', false, true);
+    bindResize('resize-corner', true, true);
 
     function toggleMinimize() {
       const panel = document.getElementById('tab-bestiary');
+      const header = document.getElementById('drag-handle');
       const btn = document.getElementById('min-btn');
       const isHidden = panel.classList.toggle('hidden');
+      header.classList.toggle('minimized', isHidden);
       btn.innerText = isHidden ? '+' : '—';
+      if (window.AndroidBridge) {
+        window.AndroidBridge.setMinimized(isHidden);
+      }
+    }
+
+    let currentGoal = 10;
+    function changeGoal(delta) {
+      currentGoal = Math.max(5, Math.min(5000, currentGoal + delta));
+      document.getElementById('bestiary-goal-val').innerText = currentGoal;
+      document.getElementById('bestiary-progress').innerText = `0 / ${currentGoal}`;
     }
 
     function toggleBestiary(enabled) {
-      const goal = parseInt(document.getElementById('bestiary-goal').value, 10) || 10;
       if (window.AndroidBridge) {
-        if (enabled) window.AndroidBridge.startBestiary(goal);
+        if (enabled) window.AndroidBridge.startBestiary(currentGoal);
         else window.AndroidBridge.stopBestiary();
       }
     }
