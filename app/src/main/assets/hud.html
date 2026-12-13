@@ -153,7 +153,10 @@
   <div class="container">
     <div class="header" id="drag-handle">
       <span class="drag-title">⠿ KakeleBot</span>
-      <button class="min-btn" id="min-btn" onclick="toggleMinimize()">—</button>
+      <div style="display:flex; gap:4px;">
+        <button class="min-btn" id="min-btn" onclick="toggleMinimize()">—</button>
+        <button class="min-btn" id="close-btn" style="background-color:#9b2c2c;" onclick="closeHud()">✕</button>
+      </div>
     </div>
 
     <div id="tab-bestiary" class="panel">
@@ -198,7 +201,7 @@
     let dragLastX = 0, dragLastY = 0;
 
     dragHandle.addEventListener('touchstart', (e) => {
-      if (e.target.id === 'min-btn') return;
+      if (e.target.id === 'min-btn' || e.target.id === 'close-btn') return;
       e.preventDefault();
       const t = e.touches[0];
       dragLastX = t.screenX;
@@ -206,7 +209,7 @@
     }, { passive: false });
 
     dragHandle.addEventListener('touchmove', (e) => {
-      if (e.target.id === 'min-btn') return;
+      if (e.target.id === 'min-btn' || e.target.id === 'close-btn') return;
       e.preventDefault();
       const t = e.touches[0];
       const dx = Math.round((t.screenX - dragLastX) * dpr);
@@ -246,6 +249,10 @@
     bindResize('resize-right', true, false);
     bindResize('resize-bottom', false, true);
     bindResize('resize-corner', true, true);
+
+    function closeHud() {
+      if (window.AndroidBridge) window.AndroidBridge.closeHud();
+    }
 
     function toggleMinimize() {
       const panel = document.getElementById('tab-bestiary');
