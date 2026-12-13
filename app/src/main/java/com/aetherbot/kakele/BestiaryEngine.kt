@@ -46,6 +46,21 @@ class BestiaryEngine(
     private var noMoveFrames = 0
     private var ignorePigsUntil = 0L
 
+    // --- Melhorias: acompanhar porco que anda e não largar o local ---
+    private var bestApproachDist = Float.MAX_VALUE
+    private var lastProgressTime = 0L
+    private var noPigSince = 0L
+    private val noPigPatrolDelayMs = 2500L   // espera antes de sair patrulhando quando não vê porco
+
+    // Deslocamento estimado desde que o bot iniciou (em tiles) + "coleira"
+    private var offsetX = 0f
+    private var offsetY = 0f
+    private var chaseVecX = 0f
+    private var chaseVecY = 0f
+    private var lastPatrolVecX = 0f
+    private var lastPatrolVecY = 0f
+    var leashTiles = 5f   // distância máxima que a patrulha pode se afastar do ponto inicial
+
     // Direções cardinais (0=Cima, 1=Esq, 2=Baixo, 3=Dir) + diagonais para passos longos
     private val patrolDirs = arrayOf(
         Pair(0f, -3.6f),   // 0: Cima
@@ -83,6 +98,12 @@ class BestiaryEngine(
         lastMovedDirIdx = -1
         sameDirSteps = 0
         prevFrameSig = null
+        bestApproachDist = Float.MAX_VALUE
+        lastProgressTime = 0L
+        noPigSince = 0L
+        offsetX = 0f; offsetY = 0f
+        chaseVecX = 0f; chaseVecY = 0f
+        lastPatrolVecX = 0f; lastPatrolVecY = 0f
         onKillCountUpdated(currentKills, killGoal)
         onStatusChanged("Procurando Porco...")
     }
@@ -120,6 +141,8 @@ class BestiaryEngine(
             patrolDirIdx = nextNonOppositeDir(patrolDirIdx)
             sameDirSteps = 0
             lastPatrolTapTime = 0L
+            offsetX -= lastPatrolVecX; offsetY -= lastPatrolVecY
+            lastPatrolVecX = 0f; lastPatrolVecY = 0f
         }
 
         val allPigs = findAllPigs(frame, charX, charY, tileSize)
@@ -133,6 +156,7 @@ class BestiaryEngine(
             hadLockedTarget = false
             lastLockedDist = Float.MAX_VALUE
             noMoveFrames = 0
+            registerKill()
             currentKills++
             onKillCountUpdated(currentKills, killGoal)
 
@@ -183,16 +207,14 @@ class BestiaryEngine(
                     return
                 }
 
-                // Só conta como travado se a CÂMERA ficou parada após tentar caminhar (não por porco andando)
-                if (now - lastWalkTapTime >= 900L) {
-                    if (!cameraMoved) {
-                        noMoveFrames++
-                    } else {
-                        noMoveFrames = 0
-                    }
+                // Progresso = a câmera andou OU o porco ficou mais perto. Chão de terra liso engana o
+                // detector de câmera, por isso a distância também conta. Só é "travado" após 2,2 s sem progresso.
+                if (cameraMoved || activePig.dist < bestApproachDist - tileSize * 0.25f) {
+                    lastProgressTime = now
                 }
+                if (activePig.dist < bestApproachDist) bestApproachDist = activePig.dist
 
-                if (noMoveFrames >= 3 || now - approachStart > 8000L) {
+                if (now - lastProgressTime > 2200L || now - approachStart > 10000L) {
                     noMoveFrames = 0
                     hadLockedTarget = false
                     ignorePigsUntil = now + 1800L
@@ -217,9 +239,9 @@ class BestiaryEngine(
                     return
                 }
 
-                // Atualiza o destino apenas se parou de andar ou já passou tempo suficiente para o porco ter se mexido
-                val needWalkTap = !cameraMoved || (now - lastWalkTapTime >= 1500L)
-                if (needWalkTap && canTap(now)) {
+                // Re-mira o destino com frequência: perto do porco a cada 0,45 s, longe a cada 0,8 s
+                val retapMs = if (activePig.dist <= tileSize * 3.2f) 450L else 800L
+                if (canTap(now) && now - lastWalkTapTime >= retapMs) {
                     val walk = findBestAdjacentWalkTile(frame, activePig, charX, charY, tileSize)
                     if (walk != null) {
                         tap(now, walk.x, walk.y, jitter = 3f)
@@ -242,6 +264,8 @@ class BestiaryEngine(
 
                     if (lockedPig.dist > tileSize * 1.55f) {
                         approachStart = now
+                        lastProgressTime = now
+                        bestApproachDist = Float.MAX_VALUE
                         noMoveFrames = 0
                         currentState = State.APPROACH
                         val walk = findBestAdjacentWalkTile(frame, lockedPig, charX, charY, tileSize)
@@ -275,6 +299,7 @@ class BestiaryEngine(
                 }
 
                 hadLockedTarget = false
+                registerKill()
                 currentKills++
                 onKillCountUpdated(currentKills, killGoal)
 
@@ -356,6 +381,10 @@ class BestiaryEngine(
             lastLockedDist = target.dist
             noMoveFrames = 0
             lastPatrolTapTime = 0L
+            lastPatrolVecX = 0f; lastPatrolVecY = 0f
+            noPigSince = 0L
+            chaseVecX = (target.x - charX) / tileSize
+            chaseVecY = (target.y - charY) / tileSize
 
             if (!target.isLocked) {
                 tap(now, target.x, target.y)
@@ -376,15 +405,48 @@ class BestiaryEngine(
                     lastWalkTapTime = now
                 }
                 approachStart = now
+                lastProgressTime = now
+                bestApproachDist = Float.MAX_VALUE
                 lastActionTime = now
                 currentState = State.APPROACH
                 onStatusChanged("Indo até Porco...")
             }
-        } else if (now - lastActionTime > 1000L) {
-            currentState = State.PATROL
         } else {
-            onStatusChanged("Procurando Porco...")
+            if (noPigSince == 0L) noPigSince = now
+            val waitedEnough = if (now < ignorePigsUntil) {
+                now - lastActionTime > 1000L
+            } else {
+                now - noPigSince > noPigPatrolDelayMs && now - lastActionTime > 1000L
+            }
+            if (waitedEnough) {
+                currentState = State.PATROL
+            } else {
+                onStatusChanged("Procurando Porco...")
+            }
         }
+    }
+
+    private fun registerKill() {
+        offsetX += chaseVecX
+        offsetY += chaseVecY
+        chaseVecX = 0f
+        chaseVecY = 0f
+        noPigSince = 0L
+    }
+
+    /** Direção de patrulha que mais aponta de volta para o ponto inicial. */
+    private fun dirTowardHome(): Int {
+        var best = patrolDirIdx
+        var bestDot = -Float.MAX_VALUE
+        for (i in patrolDirs.indices) {
+            val (dx, dy) = patrolDirs[i]
+            val dot = dx * (-offsetX) + dy * (-offsetY)
+            if (dot > bestDot) {
+                bestDot = dot
+                best = i
+            }
+        }
+        return best
     }
 
     private fun oppositeDir(idx: Int): Int = when (idx) {
@@ -415,8 +477,8 @@ class BestiaryEngine(
     private fun captureFrameSignature(bitmap: Bitmap): IntArray {
         val w = bitmap.width
         val h = bitmap.height
-        val xs = floatArrayOf(0.28f, 0.38f, 0.62f, 0.72f)
-        val ys = floatArrayOf(0.24f, 0.36f, 0.64f, 0.76f)
+        val xs = floatArrayOf(0.30f, 0.38f, 0.62f, 0.70f, 0.80f)
+        val ys = floatArrayOf(0.24f, 0.32f, 0.38f, 0.62f, 0.70f, 0.78f)
         val sig = IntArray(xs.size * ys.size)
         var i = 0
         for (yf in ys) {
@@ -440,7 +502,7 @@ class BestiaryEngine(
                 abs(Color.blue(p1) - Color.blue(p2))
             if (diff > 32) changed++
         }
-        return changed >= 4
+        return changed >= 3
     }
 
     /**
@@ -557,12 +619,17 @@ class BestiaryEngine(
         charY: Float,
         tileSize: Float
     ): PointF? {
-        if (sameDirSteps >= 4) {
+        // Coleira: se já se afastou demais do ponto inicial, patrulha de volta pra casa
+        val tooFar = hypot(offsetX.toDouble(), offsetY.toDouble()) > leashTiles
+        if (tooFar) {
+            patrolDirIdx = dirTowardHome()
+            sameDirSteps = 0
+        } else if (sameDirSteps >= 4) {
             patrolDirIdx = nextNonOppositeDir(patrolDirIdx)
             sameDirSteps = 0
         }
 
-        val forbiddenRev = oppositeDir(lastMovedDirIdx)
+        val forbiddenRev = if (tooFar) -1 else oppositeDir(lastMovedDirIdx)
 
         // Passada 1: evita reverter 180°; Passada 2: aceita qualquer direção caso esteja num beco sem saída
         for (allowReverse in booleanArrayOf(false, true)) {
@@ -586,6 +653,10 @@ class BestiaryEngine(
                         sameDirSteps = 1
                     }
                     lastMovedDirIdx = idx
+                    lastPatrolVecX = (tx - charX) / tileSize
+                    lastPatrolVecY = (ty - charY) / tileSize
+                    offsetX += lastPatrolVecX
+                    offsetY += lastPatrolVecY
                     return PointF(tx, ty)
                 }
             }
