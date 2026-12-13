@@ -24,6 +24,22 @@ import android.webkit.WebView
 
 class BotService : AccessibilityService() {
 
+    companion object {
+        @Volatile
+        private var instance: BotService? = null
+
+        val isRunning: Boolean
+            get() = instance != null
+
+        fun requestShowHud() {
+            instance?.showHudSafe()
+        }
+
+        fun requestHideHud() {
+            instance?.hideHudSafe()
+        }
+    }
+
     private lateinit var windowManager: WindowManager
     private var hudWebView: WebView? = null
     private var hudParams: WindowManager.LayoutParams? = null
@@ -63,27 +79,55 @@ class BotService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        instance = this
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        if (Settings.canDrawOverlays(this)) {
-            showHud()
-        }
+        showHudSafe()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
     override fun onInterrupt() {
-        engine.stop()
+        stopBotInternal()
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        instance = null
+        stopBotInternal()
+        hideHudSafe()
+        calibrationView?.let { runCatching { windowManager.removeView(it) } }
+        calibrationView = null
+    }
+
+    private fun stopBotInternal() {
         isLoopActive = false
         mainHandler.removeCallbacks(frameLoop)
-        hudWebView?.let { runCatching { windowManager.removeView(it) } }
-        calibrationView?.let { runCatching { windowManager.removeView(it) } }
+        engine.stop()
     }
 
     private fun dp(value: Int): Int {
         return (value * resources.displayMetrics.density).toInt()
+    }
+
+    private fun showHudSafe() {
+        mainHandler.post {
+            if (!Settings.canDrawOverlays(this)) return@post
+            if (hudWebView != null) return@post
+            showHud()
+        }
+    }
+
+    private fun hideHudSafe() {
+        mainHandler.post {
+            stopBotInternal()
+            hudWebView?.let {
+                runCatching { windowManager.removeView(it) }
+                runCatching { it.destroy() }
+            }
+            hudWebView = null
+            hudParams = null
+            isMinimized = false
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -279,6 +323,11 @@ class BotService : AccessibilityService() {
         }
 
         @JavascriptInterface
+        fun closeHud() {
+            hideHudSafe()
+        }
+
+        @JavascriptInterface
         fun startBestiary(goal: Int) {
             mainHandler.post {
                 engine.start(goal)
@@ -292,9 +341,7 @@ class BotService : AccessibilityService() {
         @JavascriptInterface
         fun stopBestiary() {
             mainHandler.post {
-                isLoopActive = false
-                mainHandler.removeCallbacks(frameLoop)
-                engine.stop()
+                stopBotInternal()
             }
         }
 
