@@ -65,10 +65,7 @@ class BotService : AccessibilityService() {
             onGoalReached = {
                 evalJs("updateBestiaryStatus('Meta concluída!')")
                 playAlertBeep()
-                if (!engine.isAutoHurEnabled) {
-                    isLoopActive = false
-                    mainHandler.removeCallbacks(frameLoop)
-                }
+                stopLoopIfIdle()
             },
             onStatusChanged = { status ->
                 val safe = status.replace("'", "\\'")
@@ -77,15 +74,23 @@ class BotService : AccessibilityService() {
             onHurStatusChanged = { status ->
                 val safe = status.replace("'", "\\'")
                 evalJs("updateHurStatus('$safe')")
+            },
+            onAtkSStatusChanged = { status ->
+                val safe = status.replace("'", "\\'")
+                evalJs("updateAtkSStatus('$safe')")
             }
         )
     }
 
     private val frameLoop: Runnable = object : Runnable {
         override fun run() {
-            if (!isLoopActive || (!engine.isRunning && !engine.isAutoHurEnabled)) return
+            if (!isLoopActive || !isAnyFeatureActive()) return
             captureAndProcess()
         }
+    }
+
+    private fun isAnyFeatureActive(): Boolean {
+        return engine.isRunning || engine.isAutoHurEnabled || engine.isAutoAtkSEnabled
     }
 
     override fun onServiceConnected() {
@@ -127,6 +132,7 @@ class BotService : AccessibilityService() {
             return PointF(x, y)
         }
         engine.hurButton = readPoint("hurBtn")
+        engine.atkSButton = readPoint("atkSBtn")
         engine.chaseButton = readPoint("chaseBtn")
         engine.patrolPointA = readPoint("patrolA")
         engine.patrolPointB = readPoint("patrolB")
@@ -138,6 +144,7 @@ class BotService : AccessibilityService() {
         mainHandler.removeCallbacks(frameLoop)
         engine.stop()
         engine.setAutoHur(false)
+        engine.setAutoAtkS(false)
     }
 
     private fun ensureLoopRunning() {
@@ -150,7 +157,7 @@ class BotService : AccessibilityService() {
     }
 
     private fun stopLoopIfIdle() {
-        if (!engine.isRunning && !engine.isAutoHurEnabled) {
+        if (!isAnyFeatureActive()) {
             isLoopActive = false
             mainHandler.removeCallbacks(frameLoop)
         }
@@ -193,8 +200,8 @@ class BotService : AccessibilityService() {
         }
 
         val dm = resources.displayMetrics
-        val initW = dp(215).coerceAtMost((dm.widthPixels * 0.45f).toInt())
-        val initH = dp(255).coerceAtMost((dm.heightPixels * 0.72f).toInt())
+        val initW = dp(235).coerceAtMost((dm.widthPixels * 0.48f).toInt())
+        val initH = dp(265).coerceAtMost((dm.heightPixels * 0.74f).toInt())
         expandedHeightPx = initH
 
         val startX = (dm.widthPixels * 0.27f).toInt().coerceAtMost((dm.widthPixels - initW).coerceAtLeast(0))
@@ -236,7 +243,7 @@ class BotService : AccessibilityService() {
                             swBitmap.recycle()
                         }
                     }
-                    if (isLoopActive && (engine.isRunning || engine.isAutoHurEnabled)) {
+                    if (isLoopActive && isAnyFeatureActive()) {
                         mainHandler.postDelayed(frameLoop, captureIntervalMs)
                     }
                 }
@@ -245,7 +252,7 @@ class BotService : AccessibilityService() {
                     if (errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
                         captureIntervalMs = (captureIntervalMs + 100L).coerceAtMost(1050L)
                     }
-                    if (isLoopActive && (engine.isRunning || engine.isAutoHurEnabled)) {
+                    if (isLoopActive && isAnyFeatureActive()) {
                         mainHandler.postDelayed(frameLoop, 220L)
                     }
                 }
@@ -282,6 +289,7 @@ class BotService : AccessibilityService() {
                             "attackBtn" -> engine.attackButton = pt
                             "chaseBtn" -> engine.chaseButton = pt
                             "hurBtn" -> engine.hurButton = pt
+                            "atkSBtn" -> engine.atkSButton = pt
                         }
                         saveCalibration(pointName, pt)
                         runCatching { windowManager.removeView(v) }
@@ -325,6 +333,7 @@ class BotService : AccessibilityService() {
         fun onHudReady() {
             mainHandler.post {
                 if (engine.hurButton.x > 0f) evalJs("markCalibrated('hurBtn')")
+                if (engine.atkSButton.x > 0f) evalJs("markCalibrated('atkSBtn')")
                 if (engine.chaseButton.x > 0f) evalJs("markCalibrated('chaseBtn')")
                 if (engine.patrolPointA.x > 0f) evalJs("markCalibrated('patrolA')")
                 if (engine.patrolPointB.x > 0f) evalJs("markCalibrated('patrolB')")
@@ -353,7 +362,7 @@ class BotService : AccessibilityService() {
                 val view = hudWebView ?: return@post
                 val dm = resources.displayMetrics
 
-                val minW = dp(155)
+                val minW = dp(185)
                 val maxW = (dm.widthPixels * 0.90f).toInt().coerceAtLeast(minW)
                 val newW = (params.width + dw).coerceIn(minW, maxW)
                 params.width = newW
@@ -388,7 +397,7 @@ class BotService : AccessibilityService() {
                     params.height = dp(38)
                 } else {
                     val dm = resources.displayMetrics
-                    val fallback = dp(255).coerceAtMost((dm.heightPixels * 0.72f).toInt())
+                    val fallback = dp(265).coerceAtMost((dm.heightPixels * 0.74f).toInt())
                     params.height = if (expandedHeightPx > dp(50)) expandedHeightPx else fallback
                 }
                 val dm = resources.displayMetrics
@@ -423,11 +432,15 @@ class BotService : AccessibilityService() {
         fun toggleHur(enabled: Boolean) {
             mainHandler.post {
                 engine.setAutoHur(enabled)
-                if (enabled) {
-                    ensureLoopRunning()
-                } else {
-                    stopLoopIfIdle()
-                }
+                if (enabled) ensureLoopRunning() else stopLoopIfIdle()
+            }
+        }
+
+        @JavascriptInterface
+        fun toggleAtkS(enabled: Boolean) {
+            mainHandler.post {
+                engine.setAutoAtkS(enabled)
+                if (enabled) ensureLoopRunning() else stopLoopIfIdle()
             }
         }
 
