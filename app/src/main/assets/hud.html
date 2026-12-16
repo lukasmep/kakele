@@ -289,6 +289,35 @@
       color: #fbd38d;
     }
 
+    .dpad-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 4px;
+      margin: 5px 0;
+    }
+    .dpad-btn {
+      background-color: #2d3748;
+      color: #ffffff;
+      border: 1px solid #4a5568;
+      padding: 8px 4px;
+      border-radius: 5px;
+      font-size: 14px;
+      font-weight: bold;
+    }
+    .dpad-btn:active {
+      background-color: #2f855a;
+    }
+    .wp-preview {
+      background-color: #1a1a26;
+      border: 1px solid #323246;
+      border-radius: 4px;
+      padding: 4px 6px;
+      font-size: 11px;
+      color: #90cdf4;
+      margin-bottom: 6px;
+      word-break: break-all;
+      min-height: 22px;
+    }
     hr {
       border: none;
       border-top: 1px solid #2d2d3d;
@@ -389,7 +418,7 @@
         </div>
 
         <div class="heal-row">
-          <label><input type="checkbox" id="low-hp-alert-on" checked onchange="pushHealingConfig()"> Alarme HP</label>
+          <label><input type="checkbox" id="low-hp-alert-on" onchange="pushHealingConfig()"> Alarme HP</label>
           <div class="step-ctrl">
             <button type="button" class="step-btn" onclick="adjHeal('lowHpAlertThr', -5)">-</button>
             <strong id="val-lowHpAlertThr">30%</strong>
@@ -431,9 +460,9 @@
         </div>
       </div>
 
-      <!-- ABA CAVE (WAYPOINTS) -->
+      <!-- ABA CAVE (WAYPOINTS POR POSIÇÃO NO MINIMAPA) -->
       <div id="tab-cave" class="panel hidden">
-        <small><strong>Waypoints (Hunts):</strong></small>
+        <small><strong>Waypoints (Posição Exata):</strong></small>
         <div class="row" style="margin-top:4px;">
           <select id="hunt-select" onchange="onSelectHunt()" style="flex:1; background:#20202e; color:#fff; border:1px solid #4a5568; border-radius:4px; padding:3px; font-size:11px;">
             <option value="">-- Nova Hunt --</option>
@@ -443,14 +472,17 @@
         <div class="row">
           <input id="hunt-name" type="text" placeholder="Nome da Hunt..." onfocus="setFocusable(true)" onblur="setFocusable(false)" style="flex:1; background:#20202e; color:#fff; border:1px solid #4a5568; border-radius:4px; padding:4px; font-size:11px;">
         </div>
+
+        <button type="button" style="width:100%; background:#2f855a; padding:8px 6px; margin-bottom:5px; font-size:12px;" onclick="captureCurrentPosition()">📍 Salvar Posição (<span id="wp-count">0</span>)</button>
+
+        <div class="wp-preview" id="wp-preview">Ande no jogo e toque em Salvar Posição a cada 8-15 sqm.</div>
+
         <div class="spell-row">
-          <button type="button" style="flex:1; background:#2f855a;" onclick="addWaypoint()">+ Add WP (<span id="wp-count">0</span>)</button>
-          <button type="button" style="flex:1; background:#2b6cb0;" onclick="saveCurrentHunt()">Salvar</button>
+          <button type="button" style="flex:1; background:#2b6cb0;" onclick="saveCurrentHunt()">Salvar Hunt</button>
+          <button type="button" style="background:#742a2a; padding:4px 7px;" onclick="undoWaypointStep()">↩</button>
+          <button type="button" style="background:#4a5568; padding:4px 7px;" onclick="clearDraftWaypoints()">Limpar</button>
         </div>
-        <div class="spell-row">
-          <button type="button" id="wp-toggle-btn" class="spell-main-btn" onclick="toggleWaypoints()">Waypoints: OFF</button>
-          <button type="button" style="background:#4a5568; padding:4px 6px;" onclick="clearDraftWaypoints()">Limpar</button>
-        </div>
+        <button type="button" id="wp-toggle-btn" class="spell-main-btn" style="width:100%;" onclick="toggleWaypoints()">Waypoints: OFF</button>
       </div>
 
       <!-- ABA TASK -->
@@ -496,6 +528,8 @@
           <button id="cal-atkSBtn" onclick="calibratePoint('atkSBtn')">Botão AtkS</button>
           <button id="cal-chaseBtn" onclick="calibratePoint('chaseBtn')">Botão Perseguir</button>
           <button id="cal-attackBtn" onclick="calibratePoint('attackBtn')">Botão Ataque</button>
+          <button id="cal-touchpadCenter" onclick="calibratePoint('touchpadCenter')">Centro Touchpad</button>
+          <button id="cal-minimapCenter" onclick="calibratePoint('minimapCenter')">Centro Minimapa</button>
         </div>
       </div>
     </div>
@@ -608,7 +642,7 @@
         document.getElementById('heal-spell-on').checked = !!cfg.healSpellOn;
         document.getElementById('hp-pot-on').checked = !!cfg.hpPotOn;
         document.getElementById('mp-pot-on').checked = !!cfg.mpPotOn;
-        document.getElementById('low-hp-alert-on').checked = cfg.lowHpAlertOn !== false;
+        document.getElementById('low-hp-alert-on').checked = !!cfg.lowHpAlertOn;
 
         healState.healSpellThr = cfg.healSpellThr || 75;
         healState.hpPotThr = cfg.hpPotThr || 50;
@@ -764,21 +798,41 @@
       }
     }
 
-    function addWaypoint() {
-      if (window.AndroidBridge && window.AndroidBridge.pickWaypoint) {
-        window.AndroidBridge.pickWaypoint();
+    function renderWpPreview() {
+      document.getElementById('wp-count').innerText = draftWaypoints.length;
+      const box = document.getElementById('wp-preview');
+      if (!box) return;
+      if (draftWaypoints.length === 0) {
+        box.innerText = 'Ande no jogo e toque em Salvar Posição a cada 8-15 sqm.';
+      } else {
+        const labels = draftWaypoints.map((w, i) => `WP${i + 1}`).join(' → ');
+        box.innerText = `${draftWaypoints.length} pontos: ${labels}`;
       }
     }
 
-    function onWaypointPicked(x, y) {
-      draftWaypoints.push({ x, y });
-      document.getElementById('wp-count').innerText = draftWaypoints.length;
-      updateBestiaryStatus(`WP #${draftWaypoints.length} marcado (${x},${y})`);
+    function captureCurrentPosition() {
+      if (window.AndroidBridge && window.AndroidBridge.captureMinimapWaypoint) {
+        window.AndroidBridge.captureMinimapWaypoint();
+      }
+    }
+
+    function onMinimapWpCaptured(tplEncoded) {
+      const idx = draftWaypoints.length + 1;
+      draftWaypoints.push({ label: `WP #${idx}`, tpl: tplEncoded });
+      renderWpPreview();
+      updateBestiaryStatus(`Posição WP #${idx} salva!`);
+    }
+
+    function undoWaypointStep() {
+      if (draftWaypoints.length === 0) return;
+      draftWaypoints.pop();
+      renderWpPreview();
+      updateBestiaryStatus('Última posição removida');
     }
 
     function clearDraftWaypoints() {
       draftWaypoints = [];
-      document.getElementById('wp-count').innerText = '0';
+      renderWpPreview();
       updateBestiaryStatus('Waypoints limpos');
     }
 
@@ -786,7 +840,7 @@
       const nameEl = document.getElementById('hunt-name');
       const name = (nameEl.value || '').trim() || ('Hunt ' + (Object.keys(savedHunts).length + 1));
       if (draftWaypoints.length === 0) {
-        updateBestiaryStatus('Adicione ao menos 1 WP!');
+        updateBestiaryStatus('Salve ao menos 1 posição!');
         return;
       }
       setFocusable(false);
@@ -814,30 +868,31 @@
       const sel = document.getElementById('hunt-select');
       sel.innerHTML = '<option value="">-- Nova Hunt --</option>';
       Object.keys(savedHunts).forEach((name) => {
+        const validWps = (savedHunts[name] || []).filter((w) => w && w.tpl);
         const opt = document.createElement('option');
         opt.value = name;
-        opt.innerText = `${name} (${savedHunts[name].length} pts)`;
+        opt.innerText = `${name} (${validWps.length} pts)`;
         if (name === selectedName) opt.selected = true;
         sel.appendChild(opt);
       });
       if (selectedName && savedHunts[selectedName]) {
-        draftWaypoints = savedHunts[selectedName].slice();
+        draftWaypoints = (savedHunts[selectedName] || []).filter((w) => w && w.tpl);
         document.getElementById('hunt-name').value = selectedName;
-        document.getElementById('wp-count').innerText = draftWaypoints.length;
+        renderWpPreview();
       }
     }
 
     function onSelectHunt() {
       const name = document.getElementById('hunt-select').value;
       if (name && savedHunts[name]) {
-        draftWaypoints = savedHunts[name].slice();
+        draftWaypoints = (savedHunts[name] || []).filter((w) => w && w.tpl);
         document.getElementById('hunt-name').value = name;
-        document.getElementById('wp-count').innerText = draftWaypoints.length;
+        renderWpPreview();
         updateBestiaryStatus(`Hunt "${name}" carregada`);
       } else {
         draftWaypoints = [];
         document.getElementById('hunt-name').value = '';
-        document.getElementById('wp-count').innerText = '0';
+        renderWpPreview();
       }
     }
 
