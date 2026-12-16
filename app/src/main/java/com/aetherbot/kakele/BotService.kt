@@ -56,7 +56,7 @@ class BotService : AccessibilityService() {
     private var isMinimized = false
     private var expandedHeightPx = 0
 
-    private val engine by lazy {
+    private val engine: BestiaryEngine by lazy {
         BestiaryEngine(
             onTap = { x, y, durationMs -> performTap(x, y, durationMs) },
             onKillCountUpdated = { current, goal ->
@@ -81,7 +81,7 @@ class BotService : AccessibilityService() {
         )
     }
 
-    private val frameLoop = object : Runnable {
+    private val frameLoop: Runnable = object : Runnable {
         override fun run() {
             if (!isLoopActive || (!engine.isRunning && !engine.isAutoHurEnabled)) return
             captureAndProcess()
