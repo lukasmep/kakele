@@ -118,6 +118,36 @@
       color: #ffffff;
       border-color: #68d391;
     }
+    .pause-pill {
+      background-color: #3a3a4d;
+      color: #ffffff;
+      padding: 3px 7px;
+      border-radius: 4px;
+      font-size: 10px;
+      font-weight: bold;
+      border: 1px solid #555;
+    }
+    .pause-pill.paused {
+      background-color: #d69e2e;
+      color: #1a202c;
+      border-color: #f6e05e;
+    }
+    .pause-main-btn {
+      width: 100%;
+      background-color: #4a5568;
+      color: #ffffff;
+      border: 1px solid #718096;
+      padding: 6px;
+      border-radius: 5px;
+      font-size: 11px;
+      font-weight: bold;
+      margin-bottom: 6px;
+    }
+    .pause-main-btn.paused {
+      background-color: #d69e2e;
+      color: #1a202c;
+      border-color: #f6e05e;
+    }
     .spell-main-btn {
       flex: 1;
       background-color: #3a3a4d;
@@ -183,6 +213,7 @@
       <div style="display:flex; gap:3px; align-items:center;">
         <button class="spell-pill" id="hur-mini-btn" onclick="toggleHur()">Hur</button>
         <button class="spell-pill" id="atks-mini-btn" onclick="toggleAtkS()">AtkS</button>
+        <button class="pause-pill" id="pause-mini-btn" onclick="togglePause()">⏸</button>
         <button class="min-btn" id="min-btn" onclick="toggleMinimize()">—</button>
         <button class="min-btn" id="close-btn" style="background-color:#9b2c2c;" onclick="closeHud()">✕</button>
       </div>
@@ -193,6 +224,7 @@
         <button class="spell-main-btn" id="hur-main-btn" onclick="toggleHur()">Hur: OFF</button>
         <button class="spell-main-btn" id="atks-main-btn" onclick="toggleAtkS()">AtkS: OFF</button>
       </div>
+      <button class="pause-main-btn" id="pause-main-btn" onclick="togglePause()">⏸ Pausar Bot</button>
 
       <div class="row">
         <label><strong>Bestiário: Porco</strong></label>
@@ -235,6 +267,7 @@
     const dpr = window.devicePixelRatio || 1;
     let hurEnabled = false;
     let atkSEnabled = false;
+    let isPaused = false;
 
     const dragHandle = document.getElementById('drag-handle');
     let dragLastX = 0, dragLastY = 0;
@@ -304,6 +337,17 @@
       mainBtn.classList.toggle('active', atkSEnabled);
       mainBtn.innerText = atkSEnabled ? 'AtkS: ON' : 'AtkS: OFF';
       if (window.AndroidBridge) window.AndroidBridge.toggleAtkS(atkSEnabled);
+    }
+
+    function togglePause() {
+      isPaused = !isPaused;
+      const miniBtn = document.getElementById('pause-mini-btn');
+      const mainBtn = document.getElementById('pause-main-btn');
+      miniBtn.classList.toggle('paused', isPaused);
+      mainBtn.classList.toggle('paused', isPaused);
+      miniBtn.innerText = isPaused ? '▶' : '⏸';
+      mainBtn.innerText = isPaused ? '▶ Retomar Bot' : '⏸ Pausar Bot';
+      if (window.AndroidBridge) window.AndroidBridge.togglePause(isPaused);
     }
 
     function closeHud() {
