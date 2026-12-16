@@ -36,7 +36,7 @@
       align-items: center;
       flex-shrink: 0;
       padding-bottom: 4px;
-      margin-bottom: 5px;
+      margin-bottom: 4px;
       border-bottom: 1px solid #2d2d3d;
       touch-action: none;
       gap: 4px;
@@ -54,6 +54,37 @@
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+
+    /* Barra de abas estilo Tibia Bot */
+    .tabs-bar {
+      display: flex;
+      gap: 3px;
+      margin-bottom: 6px;
+      flex-shrink: 0;
+    }
+    .tab-btn {
+      flex: 1;
+      background-color: #262636;
+      color: #a0aec0;
+      border: 1px solid #3a3a4d;
+      padding: 4px 2px;
+      border-radius: 4px;
+      font-size: 10px;
+      font-weight: bold;
+      text-align: center;
+    }
+    .tab-btn.active {
+      background-color: #2b6cb0;
+      color: #ffffff;
+      border-color: #63b3ed;
+    }
+
+    .body-wrap {
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+      min-height: 0;
     }
     .panel {
       flex: 1;
@@ -80,6 +111,40 @@
       margin-bottom: 6px;
       border: 1px solid #323246;
       line-height: 1.35;
+    }
+    .vitals-box {
+      display: flex;
+      justify-content: space-between;
+      background-color: #1a1a26;
+      padding: 5px 7px;
+      border-radius: 5px;
+      border: 1px solid #323246;
+      margin-bottom: 6px;
+      font-weight: bold;
+      font-size: 11px;
+    }
+    .heal-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background-color: #20202e;
+      border: 1px solid #323246;
+      border-radius: 5px;
+      padding: 5px 6px;
+      margin-bottom: 5px;
+      gap: 4px;
+    }
+    .step-ctrl {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .step-btn {
+      background-color: #3a3a4d;
+      color: #fff;
+      padding: 2px 7px;
+      border-radius: 4px;
+      font-size: 11px;
     }
     .btn-group {
       display: flex;
@@ -132,6 +197,37 @@
       color: #1a202c;
       border-color: #f6e05e;
     }
+    .spell-main-btn {
+      flex: 1;
+      background-color: #3a3a4d;
+      color: #e2e8f0;
+      border: 1px solid #555;
+      padding: 6px 4px;
+      border-radius: 5px;
+      font-size: 11px;
+      font-weight: bold;
+    }
+    .spell-main-btn.active {
+      background-color: #2f855a;
+      color: #ffffff;
+      border-color: #68d391;
+    }
+    .autoatk-btn {
+      width: 100%;
+      background-color: #3a3a4d;
+      color: #e2e8f0;
+      border: 1px solid #555;
+      padding: 6px;
+      border-radius: 5px;
+      font-size: 11px;
+      font-weight: bold;
+      margin-bottom: 6px;
+    }
+    .autoatk-btn.active {
+      background-color: #c53030;
+      color: #ffffff;
+      border-color: #fc8181;
+    }
     .pause-main-btn {
       width: 100%;
       background-color: #4a5568;
@@ -148,21 +244,51 @@
       color: #1a202c;
       border-color: #f6e05e;
     }
-    .spell-main-btn {
-      flex: 1;
-      background-color: #3a3a4d;
-      color: #e2e8f0;
-      border: 1px solid #555;
-      padding: 6px 4px;
+
+    /* Cards da aba Task */
+    .task-card {
+      background-color: #242434;
+      border: 1px solid #38384e;
       border-radius: 5px;
+      padding: 6px;
+      margin-bottom: 6px;
+    }
+    .task-card-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 4px;
       font-size: 11px;
       font-weight: bold;
     }
-    .spell-main-btn.active {
-      background-color: #2f855a;
-      color: #ffffff;
-      border-color: #68d391;
+    .task-stars {
+      color: #f6ad55;
+      letter-spacing: 1px;
+      font-size: 12px;
     }
+    .task-progress-track {
+      width: 100%;
+      height: 10px;
+      background-color: #14141c;
+      border: 1px solid #4a5568;
+      border-radius: 5px;
+      overflow: hidden;
+      margin-bottom: 4px;
+    }
+    .task-progress-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #dd6b20, #f6ad55);
+      transition: width 0.25s ease;
+    }
+    .task-card-bottom {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 10px;
+      color: #fbd38d;
+    }
+
     hr {
       border: none;
       border-top: 1px solid #2d2d3d;
@@ -219,42 +345,158 @@
       </div>
     </div>
 
-    <div id="tab-bestiary" class="panel">
-      <div class="spell-row">
-        <button class="spell-main-btn" id="hur-main-btn" onclick="toggleHur()">Hur: OFF</button>
-        <button class="spell-main-btn" id="atks-main-btn" onclick="toggleAtkS()">AtkS: OFF</button>
-      </div>
-      <button class="pause-main-btn" id="pause-main-btn" onclick="togglePause()">⏸ Pausar Bot</button>
-
-      <div class="row">
-        <label><strong>Bestiário: Porco</strong></label>
-        <input type="checkbox" id="bestiary-toggle" onchange="toggleBestiary(this.checked)">
+    <div id="body-wrap" class="body-wrap">
+      <div class="tabs-bar">
+        <button class="tab-btn active" id="tabbtn-heal" onclick="switchTab('heal')">Heal</button>
+        <button class="tab-btn" id="tabbtn-atk" onclick="switchTab('atk')">Atk</button>
+        <button class="tab-btn" id="tabbtn-cave" onclick="switchTab('cave')">Cave</button>
+        <button class="tab-btn" id="tabbtn-task" onclick="switchTab('task')">Task</button>
+        <button class="tab-btn" id="tabbtn-calib" onclick="switchTab('calib')">Calib</button>
       </div>
 
-      <div class="row">
-        <label>Meta:</label>
-        <div style="display:flex; align-items:center; gap:4px;">
-          <button type="button" style="padding:2px 7px;" onclick="changeGoal(-10)">-</button>
-          <strong id="bestiary-goal-val" style="min-width:28px; text-align:center;">10</strong>
-          <button type="button" style="padding:2px 7px;" onclick="changeGoal(10)">+</button>
+      <!-- ABA HEAL -->
+      <div id="tab-heal" class="panel">
+        <div class="vitals-box">
+          <span style="color:#fc8181;">HP: <span id="vital-hp">--%</span></span>
+          <span style="color:#63b3ed;">MP: <span id="vital-mp">--%</span></span>
+        </div>
+
+        <div class="heal-row">
+          <label><input type="checkbox" id="heal-spell-on" onchange="pushHealingConfig()"> Cura</label>
+          <div class="step-ctrl">
+            <button type="button" class="step-btn" onclick="adjHeal('healSpellThr', -5)">-</button>
+            <strong id="val-healSpellThr">75%</strong>
+            <button type="button" class="step-btn" onclick="adjHeal('healSpellThr', 5)">+</button>
+          </div>
+        </div>
+
+        <div class="heal-row">
+          <label><input type="checkbox" id="hp-pot-on" onchange="pushHealingConfig()"> Poção HP</label>
+          <div class="step-ctrl">
+            <button type="button" class="step-btn" onclick="adjHeal('hpPotThr', -5)">-</button>
+            <strong id="val-hpPotThr">50%</strong>
+            <button type="button" class="step-btn" onclick="adjHeal('hpPotThr', 5)">+</button>
+          </div>
+        </div>
+
+        <div class="heal-row">
+          <label><input type="checkbox" id="mp-pot-on" onchange="pushHealingConfig()"> Poção MP</label>
+          <div class="step-ctrl">
+            <button type="button" class="step-btn" onclick="adjHeal('mpPotThr', -5)">-</button>
+            <strong id="val-mpPotThr">45%</strong>
+            <button type="button" class="step-btn" onclick="adjHeal('mpPotThr', 5)">+</button>
+          </div>
+        </div>
+
+        <div class="heal-row">
+          <label><input type="checkbox" id="low-hp-alert-on" checked onchange="pushHealingConfig()"> Alarme HP</label>
+          <div class="step-ctrl">
+            <button type="button" class="step-btn" onclick="adjHeal('lowHpAlertThr', -5)">-</button>
+            <strong id="val-lowHpAlertThr">30%</strong>
+            <button type="button" class="step-btn" onclick="adjHeal('lowHpAlertThr', 5)">+</button>
+          </div>
+        </div>
+
+        <small style="color:#a0aec0;">Calibre os botões na aba <strong>Calib</strong>.</small>
+      </div>
+
+      <!-- ABA ATK -->
+      <div id="tab-atk" class="panel hidden">
+        <div class="spell-row">
+          <button class="spell-main-btn" id="hur-main-btn" onclick="toggleHur()">Hur: OFF</button>
+          <button class="spell-main-btn" id="atks-main-btn" onclick="toggleAtkS()">AtkS: OFF</button>
+        </div>
+
+        <button class="autoatk-btn" id="autoatk-btn" onclick="toggleAutoAtk()">⚔ Auto Atk: OFF</button>
+        <button class="pause-main-btn" id="pause-main-btn" onclick="togglePause()">⏸ Pausar Bot</button>
+
+        <div class="row">
+          <label><strong>Bestiário: Porco</strong></label>
+          <input type="checkbox" id="bestiary-toggle" onchange="toggleBestiary(this.checked)">
+        </div>
+
+        <div class="row">
+          <label>Meta:</label>
+          <div class="step-ctrl">
+            <button type="button" class="step-btn" onclick="changeGoal(-10)">-</button>
+            <strong id="bestiary-goal-val" style="min-width:28px; text-align:center;">10</strong>
+            <button type="button" class="step-btn" onclick="changeGoal(10)">+</button>
+          </div>
+        </div>
+
+        <div class="status-box">
+          <span>Progresso: <strong id="bestiary-progress">0 / 10</strong></span><br>
+          <small id="bestiary-status">Parado</small><br>
+          <small style="color:#90cdf4;">Hur: <span id="hur-status">OFF</span> | AtkS: <span id="atks-status">OFF</span></small>
         </div>
       </div>
 
-      <div class="status-box">
-        <span>Progresso: <strong id="bestiary-progress">0 / 10</strong></span><br>
-        <small id="bestiary-status">Parado</small><br>
-        <small style="color:#90cdf4;">Hur: <span id="hur-status">OFF</span> | AtkS: <span id="atks-status">OFF</span></small>
+      <!-- ABA CAVE (WAYPOINTS) -->
+      <div id="tab-cave" class="panel hidden">
+        <small><strong>Waypoints (Hunts):</strong></small>
+        <div class="row" style="margin-top:4px;">
+          <select id="hunt-select" onchange="onSelectHunt()" style="flex:1; background:#20202e; color:#fff; border:1px solid #4a5568; border-radius:4px; padding:3px; font-size:11px;">
+            <option value="">-- Nova Hunt --</option>
+          </select>
+          <button type="button" style="background:#9b2c2c; padding:3px 6px;" onclick="deleteCurrentHunt()">🗑</button>
+        </div>
+        <div class="row">
+          <input id="hunt-name" type="text" placeholder="Nome da Hunt..." onfocus="setFocusable(true)" onblur="setFocusable(false)" style="flex:1; background:#20202e; color:#fff; border:1px solid #4a5568; border-radius:4px; padding:4px; font-size:11px;">
+        </div>
+        <div class="spell-row">
+          <button type="button" style="flex:1; background:#2f855a;" onclick="addWaypoint()">+ Add WP (<span id="wp-count">0</span>)</button>
+          <button type="button" style="flex:1; background:#2b6cb0;" onclick="saveCurrentHunt()">Salvar</button>
+        </div>
+        <div class="spell-row">
+          <button type="button" id="wp-toggle-btn" class="spell-main-btn" onclick="toggleWaypoints()">Waypoints: OFF</button>
+          <button type="button" style="background:#4a5568; padding:4px 6px;" onclick="clearDraftWaypoints()">Limpar</button>
+        </div>
       </div>
 
-      <hr>
-      <small>Calibração (salva automático):</small>
-      <div class="btn-group">
-        <button id="cal-hurBtn" onclick="calibratePoint('hurBtn')">Botão Hur</button>
-        <button id="cal-atkSBtn" onclick="calibratePoint('atkSBtn')">Botão AtkS</button>
-        <button id="cal-chaseBtn" onclick="calibratePoint('chaseBtn')">Botão Perseguir</button>
-        <button id="cal-patrolA" onclick="calibratePoint('patrolA')">Ponto A (Chão)</button>
-        <button id="cal-patrolB" onclick="calibratePoint('patrolB')">Ponto B (Chão)</button>
-        <button id="cal-attackBtn" onclick="calibratePoint('attackBtn')">Botão Ataque</button>
+      <!-- ABA TASK -->
+      <div id="tab-task" class="panel hidden">
+        <div class="task-card">
+          <div class="task-card-top">
+            <span>Porco</span>
+            <span class="task-stars" id="task-porco-stars">☆☆☆</span>
+          </div>
+          <div class="task-progress-track">
+            <div class="task-progress-fill" id="task-porco-bar"></div>
+          </div>
+          <div class="task-card-bottom">
+            <span id="task-porco-count">0 / 100</span>
+            <span id="task-porco-level">★ 0/3 (0%)</span>
+          </div>
+        </div>
+
+        <div class="task-card">
+          <div class="task-card-top">
+            <span>Alvos (Auto Atk)</span>
+            <span class="task-stars" id="task-autoatk-stars">☆☆☆</span>
+          </div>
+          <div class="task-progress-track">
+            <div class="task-progress-fill" id="task-autoatk-bar"></div>
+          </div>
+          <div class="task-card-bottom">
+            <span id="task-autoatk-count">0 / 100</span>
+            <span id="task-autoatk-level">★ 0/3 (0%)</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- ABA CALIB -->
+      <div id="tab-calib" class="panel hidden">
+        <small>Calibração (salva automático):</small>
+        <div class="btn-group">
+          <button id="cal-healSpellBtn" onclick="calibratePoint('healSpellBtn')">Botão Cura (Magia)</button>
+          <button id="cal-hpPotBtn" onclick="calibratePoint('hpPotBtn')">Botão Poção HP</button>
+          <button id="cal-mpPotBtn" onclick="calibratePoint('mpPotBtn')">Botão Poção MP</button>
+          <hr>
+          <button id="cal-hurBtn" onclick="calibratePoint('hurBtn')">Botão Hur</button>
+          <button id="cal-atkSBtn" onclick="calibratePoint('atkSBtn')">Botão AtkS</button>
+          <button id="cal-chaseBtn" onclick="calibratePoint('chaseBtn')">Botão Perseguir</button>
+          <button id="cal-attackBtn" onclick="calibratePoint('attackBtn')">Botão Ataque</button>
+        </div>
       </div>
     </div>
 
@@ -267,7 +509,15 @@
     const dpr = window.devicePixelRatio || 1;
     let hurEnabled = false;
     let atkSEnabled = false;
+    let autoAtkEnabled = false;
     let isPaused = false;
+
+    const healState = {
+      healSpellThr: 75,
+      hpPotThr: 50,
+      mpPotThr: 45,
+      lowHpAlertThr: 30
+    };
 
     const dragHandle = document.getElementById('drag-handle');
     let dragLastX = 0, dragLastY = 0;
@@ -321,6 +571,93 @@
     bindResize('resize-bottom', false, true);
     bindResize('resize-corner', true, true);
 
+    function switchTab(tabName) {
+      ['heal', 'atk', 'cave', 'task', 'calib'].forEach((t) => {
+        const panel = document.getElementById('tab-' + t);
+        const btn = document.getElementById('tabbtn-' + t);
+        if (panel) panel.classList.toggle('hidden', t !== tabName);
+        if (btn) btn.classList.toggle('active', t === tabName);
+      });
+    }
+
+    function adjHeal(key, delta) {
+      const maxVal = key === 'lowHpAlertThr' ? 80 : 95;
+      healState[key] = Math.max(10, Math.min(maxVal, healState[key] + delta));
+      document.getElementById('val-' + key).innerText = healState[key] + '%';
+      pushHealingConfig();
+    }
+
+    function pushHealingConfig() {
+      if (window.AndroidBridge && window.AndroidBridge.updateHealingConfig) {
+        window.AndroidBridge.updateHealingConfig(
+          document.getElementById('heal-spell-on').checked,
+          healState.healSpellThr,
+          document.getElementById('hp-pot-on').checked,
+          healState.hpPotThr,
+          document.getElementById('mp-pot-on').checked,
+          healState.mpPotThr,
+          document.getElementById('low-hp-alert-on').checked,
+          healState.lowHpAlertThr
+        );
+      }
+    }
+
+    function applyHealingConfig(jsonStr) {
+      try {
+        const cfg = JSON.parse(jsonStr || '{}');
+        document.getElementById('heal-spell-on').checked = !!cfg.healSpellOn;
+        document.getElementById('hp-pot-on').checked = !!cfg.hpPotOn;
+        document.getElementById('mp-pot-on').checked = !!cfg.mpPotOn;
+        document.getElementById('low-hp-alert-on').checked = cfg.lowHpAlertOn !== false;
+
+        healState.healSpellThr = cfg.healSpellThr || 75;
+        healState.hpPotThr = cfg.hpPotThr || 50;
+        healState.mpPotThr = cfg.mpPotThr || 45;
+        healState.lowHpAlertThr = cfg.lowHpAlertThr || 30;
+
+        document.getElementById('val-healSpellThr').innerText = healState.healSpellThr + '%';
+        document.getElementById('val-hpPotThr').innerText = healState.hpPotThr + '%';
+        document.getElementById('val-mpPotThr').innerText = healState.mpPotThr + '%';
+        document.getElementById('val-lowHpAlertThr').innerText = healState.lowHpAlertThr + '%';
+      } catch (e) {}
+    }
+
+    function updateVitalsUi(hpPct, mpPct) {
+      document.getElementById('vital-hp').innerText = hpPct >= 0 ? (hpPct + '%') : '--%';
+      document.getElementById('vital-mp').innerText = mpPct >= 0 ? (mpPct + '%') : '--%';
+    }
+
+    function renderTaskCard(key, totalKills) {
+      const kills = Math.max(0, Number(totalKills) || 0);
+      let stars = 0, prevTier = 0, nextTier = 100;
+      if (kills >= 500) { stars = 3; prevTier = 500; nextTier = 500; }
+      else if (kills >= 250) { stars = 2; prevTier = 250; nextTier = 500; }
+      else if (kills >= 100) { stars = 1; prevTier = 100; nextTier = 250; }
+
+      const pct = stars === 3 ? 100 : Math.min(100, Math.round(((kills - prevTier) / (nextTier - prevTier)) * 100));
+      const starIcons = '★'.repeat(stars) + '☆'.repeat(3 - stars);
+      const countText = stars === 3 ? `${kills} / 500 (MAX)` : `${kills} / ${nextTier}`;
+      const levelText = stars === 3 ? `★★★ 3/3 (100%)` : `★ ${stars}/3 (${pct}%)`;
+
+      const starsEl = document.getElementById(`task-${key}-stars`);
+      const barEl = document.getElementById(`task-${key}-bar`);
+      const countEl = document.getElementById(`task-${key}-count`);
+      const levelEl = document.getElementById(`task-${key}-level`);
+
+      if (starsEl) starsEl.innerText = starIcons;
+      if (barEl) barEl.style.width = `${pct}%`;
+      if (countEl) countEl.innerText = countText;
+      if (levelEl) levelEl.innerText = levelText;
+    }
+
+    function updateTasksUi(jsonStr) {
+      try {
+        const data = JSON.parse(jsonStr || '{}');
+        renderTaskCard('porco', data.porco || 0);
+        renderTaskCard('autoatk', data.autoatk || 0);
+      } catch (e) {}
+    }
+
     function toggleHur() {
       hurEnabled = !hurEnabled;
       document.getElementById('hur-mini-btn').classList.toggle('active', hurEnabled);
@@ -339,6 +676,16 @@
       if (window.AndroidBridge) window.AndroidBridge.toggleAtkS(atkSEnabled);
     }
 
+    function toggleAutoAtk() {
+      autoAtkEnabled = !autoAtkEnabled;
+      const btn = document.getElementById('autoatk-btn');
+      btn.classList.toggle('active', autoAtkEnabled);
+      btn.innerText = autoAtkEnabled ? '⚔ Auto Atk: ON' : '⚔ Auto Atk: OFF';
+      if (window.AndroidBridge && window.AndroidBridge.toggleAutoAtk) {
+        window.AndroidBridge.toggleAutoAtk(autoAtkEnabled);
+      }
+    }
+
     function togglePause() {
       isPaused = !isPaused;
       const miniBtn = document.getElementById('pause-mini-btn');
@@ -355,10 +702,10 @@
     }
 
     function toggleMinimize() {
-      const panel = document.getElementById('tab-bestiary');
+      const bodyWrap = document.getElementById('body-wrap');
       const header = document.getElementById('drag-handle');
       const btn = document.getElementById('min-btn');
-      const isHidden = panel.classList.toggle('hidden');
+      const isHidden = bodyWrap.classList.toggle('hidden');
       header.classList.toggle('minimized', isHidden);
       btn.innerText = isHidden ? '+' : '—';
       if (window.AndroidBridge) window.AndroidBridge.setMinimized(isHidden);
@@ -406,9 +753,113 @@
       document.getElementById('atks-status').innerText = text;
     }
 
+    let savedHunts = {};
+    let draftWaypoints = [];
+    let wpEnabled = false;
+
+    function setFocusable(val) {
+      if (window.AndroidBridge && window.AndroidBridge.setHudFocusable) {
+        window.AndroidBridge.setHudFocusable(val);
+      }
+    }
+
+    function addWaypoint() {
+      if (window.AndroidBridge && window.AndroidBridge.pickWaypoint) {
+        window.AndroidBridge.pickWaypoint();
+      }
+    }
+
+    function onWaypointPicked(x, y) {
+      draftWaypoints.push({ x, y });
+      document.getElementById('wp-count').innerText = draftWaypoints.length;
+      updateBestiaryStatus(`WP #${draftWaypoints.length} marcado (${x},${y})`);
+    }
+
+    function clearDraftWaypoints() {
+      draftWaypoints = [];
+      document.getElementById('wp-count').innerText = '0';
+      updateBestiaryStatus('Waypoints limpos');
+    }
+
+    function saveCurrentHunt() {
+      const nameEl = document.getElementById('hunt-name');
+      const name = (nameEl.value || '').trim() || ('Hunt ' + (Object.keys(savedHunts).length + 1));
+      if (draftWaypoints.length === 0) {
+        updateBestiaryStatus('Adicione ao menos 1 WP!');
+        return;
+      }
+      setFocusable(false);
+      nameEl.blur();
+      if (window.AndroidBridge && window.AndroidBridge.saveHunt) {
+        window.AndroidBridge.saveHunt(name, JSON.stringify(draftWaypoints));
+      }
+    }
+
+    function deleteCurrentHunt() {
+      const sel = document.getElementById('hunt-select');
+      const name = sel.value;
+      if (!name) return;
+      if (window.AndroidBridge && window.AndroidBridge.deleteHunt) {
+        window.AndroidBridge.deleteHunt(name);
+      }
+    }
+
+    function refreshHuntsList(jsonStr, selectedName) {
+      try {
+        savedHunts = JSON.parse(jsonStr || '{}');
+      } catch (e) {
+        savedHunts = {};
+      }
+      const sel = document.getElementById('hunt-select');
+      sel.innerHTML = '<option value="">-- Nova Hunt --</option>';
+      Object.keys(savedHunts).forEach((name) => {
+        const opt = document.createElement('option');
+        opt.value = name;
+        opt.innerText = `${name} (${savedHunts[name].length} pts)`;
+        if (name === selectedName) opt.selected = true;
+        sel.appendChild(opt);
+      });
+      if (selectedName && savedHunts[selectedName]) {
+        draftWaypoints = savedHunts[selectedName].slice();
+        document.getElementById('hunt-name').value = selectedName;
+        document.getElementById('wp-count').innerText = draftWaypoints.length;
+      }
+    }
+
+    function onSelectHunt() {
+      const name = document.getElementById('hunt-select').value;
+      if (name && savedHunts[name]) {
+        draftWaypoints = savedHunts[name].slice();
+        document.getElementById('hunt-name').value = name;
+        document.getElementById('wp-count').innerText = draftWaypoints.length;
+        updateBestiaryStatus(`Hunt "${name}" carregada`);
+      } else {
+        draftWaypoints = [];
+        document.getElementById('hunt-name').value = '';
+        document.getElementById('wp-count').innerText = '0';
+      }
+    }
+
+    function toggleWaypoints() {
+      if (!wpEnabled && draftWaypoints.length === 0) {
+        updateBestiaryStatus('Selecione ou crie uma Hunt!');
+        return;
+      }
+      wpEnabled = !wpEnabled;
+      const btn = document.getElementById('wp-toggle-btn');
+      btn.classList.toggle('active', wpEnabled);
+      btn.innerText = wpEnabled ? 'Waypoints: ON' : 'Waypoints: OFF';
+      if (window.AndroidBridge && window.AndroidBridge.toggleWaypoints) {
+        window.AndroidBridge.toggleWaypoints(wpEnabled, JSON.stringify(draftWaypoints));
+      }
+    }
+
     window.addEventListener('load', () => {
       if (window.AndroidBridge && window.AndroidBridge.onHudReady) {
         window.AndroidBridge.onHudReady();
+      }
+      if (window.AndroidBridge && window.AndroidBridge.requestHuntsList) {
+        window.AndroidBridge.requestHuntsList();
       }
     });
   </script>
