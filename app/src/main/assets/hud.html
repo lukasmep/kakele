@@ -39,6 +39,7 @@
       margin-bottom: 5px;
       border-bottom: 1px solid #2d2d3d;
       touch-action: none;
+      gap: 4px;
     }
     .header.minimized {
       border-bottom: none;
@@ -73,7 +74,7 @@
       border-radius: 5px;
       margin-bottom: 6px;
       border: 1px solid #323246;
-      line-height: 1.3;
+      line-height: 1.35;
     }
     .btn-group {
       display: flex;
@@ -95,15 +96,35 @@
       padding: 2px 8px;
       font-size: 12px;
     }
-    input[type="number"] {
-      background-color: #20202e;
-      color: #ffffff;
-      border: 1px solid #555;
+    .hur-pill {
+      background-color: #3a3a4d;
+      color: #e2e8f0;
+      padding: 3px 8px;
       border-radius: 4px;
-      padding: 2px;
-      width: 52px;
       font-size: 11px;
-      text-align: center;
+      font-weight: bold;
+      border: 1px solid #555;
+    }
+    .hur-pill.active {
+      background-color: #2f855a;
+      color: #ffffff;
+      border-color: #68d391;
+    }
+    .hur-main-btn {
+      width: 100%;
+      background-color: #3a3a4d;
+      color: #e2e8f0;
+      border: 1px solid #555;
+      padding: 6px;
+      border-radius: 5px;
+      font-size: 12px;
+      font-weight: bold;
+      margin-bottom: 6px;
+    }
+    .hur-main-btn.active {
+      background-color: #2f855a;
+      color: #ffffff;
+      border-color: #68d391;
     }
     hr {
       border: none;
@@ -112,7 +133,6 @@
     }
     .hidden { display: none; }
 
-    /* Áreas de redimensionamento pelas bordas e canto inferior direito */
     .resize-right {
       position: absolute;
       top: 0;
@@ -153,13 +173,16 @@
   <div class="container">
     <div class="header" id="drag-handle">
       <span class="drag-title">⠿ KakeleBot</span>
-      <div style="display:flex; gap:4px;">
+      <div style="display:flex; gap:4px; align-items:center;">
+        <button class="hur-pill" id="hur-mini-btn" onclick="toggleHur()">Hur</button>
         <button class="min-btn" id="min-btn" onclick="toggleMinimize()">—</button>
         <button class="min-btn" id="close-btn" style="background-color:#9b2c2c;" onclick="closeHud()">✕</button>
       </div>
     </div>
 
     <div id="tab-bestiary" class="panel">
+      <button class="hur-main-btn" id="hur-main-btn" onclick="toggleHur()">Hur: OFF</button>
+
       <div class="row">
         <label><strong>Bestiário: Porco</strong></label>
         <input type="checkbox" id="bestiary-toggle" onchange="toggleBestiary(this.checked)">
@@ -176,12 +199,15 @@
 
       <div class="status-box">
         <span>Progresso: <strong id="bestiary-progress">0 / 10</strong></span><br>
-        <small id="bestiary-status">Parado</small>
+        <small id="bestiary-status">Parado</small><br>
+        <small style="color:#90cdf4;">Hur: <span id="hur-status">Desligado</span></small>
       </div>
 
       <hr>
       <small>Calibração (opcional):</small>
       <div class="btn-group">
+        <button onclick="calibratePoint('hurBtn')">Botão Hur</button>
+        <button onclick="calibratePoint('chaseBtn')">Botão Perseguir</button>
         <button onclick="calibratePoint('patrolA')">Ponto A (Chão)</button>
         <button onclick="calibratePoint('patrolB')">Ponto B (Chão)</button>
         <button onclick="calibratePoint('attackBtn')">Botão Ataque</button>
@@ -195,13 +221,13 @@
 
   <script>
     const dpr = window.devicePixelRatio || 1;
+    let hurEnabled = false;
 
-    // 1. Arrastar livremente em todas as direções (cima, baixo, lados)
     const dragHandle = document.getElementById('drag-handle');
     let dragLastX = 0, dragLastY = 0;
 
     dragHandle.addEventListener('touchstart', (e) => {
-      if (e.target.id === 'min-btn' || e.target.id === 'close-btn') return;
+      if (e.target.closest('button')) return;
       e.preventDefault();
       const t = e.touches[0];
       dragLastX = t.screenX;
@@ -209,7 +235,7 @@
     }, { passive: false });
 
     dragHandle.addEventListener('touchmove', (e) => {
-      if (e.target.id === 'min-btn' || e.target.id === 'close-btn') return;
+      if (e.target.closest('button')) return;
       e.preventDefault();
       const t = e.touches[0];
       const dx = Math.round((t.screenX - dragLastX) * dpr);
@@ -221,7 +247,6 @@
       }
     }, { passive: false });
 
-    // 2. Redimensionar arrastando a borda direita, borda inferior ou canto inferior direito
     function bindResize(elementId, resizeX, resizeY) {
       const el = document.getElementById(elementId);
       let rLastX = 0, rLastY = 0;
@@ -249,6 +274,18 @@
     bindResize('resize-right', true, false);
     bindResize('resize-bottom', false, true);
     bindResize('resize-corner', true, true);
+
+    function toggleHur() {
+      hurEnabled = !hurEnabled;
+      const miniBtn = document.getElementById('hur-mini-btn');
+      const mainBtn = document.getElementById('hur-main-btn');
+      miniBtn.classList.toggle('active', hurEnabled);
+      mainBtn.classList.toggle('active', hurEnabled);
+      mainBtn.innerText = hurEnabled ? 'Hur: ON' : 'Hur: OFF';
+      if (window.AndroidBridge) {
+        window.AndroidBridge.toggleHur(hurEnabled);
+      }
+    }
 
     function closeHud() {
       if (window.AndroidBridge) window.AndroidBridge.closeHud();
@@ -292,6 +329,10 @@
 
     function updateBestiaryStatus(text) {
       document.getElementById('bestiary-status').innerText = text;
+    }
+
+    function updateHurStatus(text) {
+      document.getElementById('hur-status').innerText = text;
     }
   </script>
 </body>
