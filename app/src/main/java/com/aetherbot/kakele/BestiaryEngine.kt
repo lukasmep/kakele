@@ -13,7 +13,10 @@ class BestiaryEngine(
     private val onGoalReached: () -> Unit,
     private val onStatusChanged: (status: String) -> Unit,
     private val onHurStatusChanged: (status: String) -> Unit = {},
-    private val onAtkSStatusChanged: (status: String) -> Unit = {}
+    private val onAtkSStatusChanged: (status: String) -> Unit = {},
+    private val onTaskKill: (taskKey: String) -> Unit = {},
+    private val onVitalsUpdated: (hpPct: Int, mpPct: Int) -> Unit = { _, _ -> },
+    private val onLowHpAlert: () -> Unit = {}
 ) {
 
     enum class State { IDLE, HUNTING, PATROL }
@@ -24,6 +27,13 @@ class BestiaryEngine(
         val dist: Float,
         val isLocked: Boolean,
         val behindFence: Boolean
+    )
+
+    private data class AnyTarget(
+        val x: Float,
+        val y: Float,
+        val dist: Float,
+        val isLocked: Boolean
     )
 
     private data class IgnoredSpot(
@@ -38,20 +48,32 @@ class BestiaryEngine(
         get() = pausedFlag
     var isAutoHurEnabled = false
     var isAutoAtkSEnabled = false
-    var currentState = State.IDLE
+    var isAutoAtkEnabled = false
+    var isWaypointsEnabled = false
 
+    // Módulo Healing (HP + Mana — sem Food)
+    var isHealSpellEnabled = false
+    var healSpellThreshold = 75
+    var isHpPotEnabled = false
+    var hpPotThreshold = 50
+    var isMpPotEnabled = false
+    var mpPotThreshold = 45
+    var isLowHpAlertEnabled = true
+    var lowHpAlertThreshold = 30
+
+    var currentState = State.IDLE
     var killGoal = 10
     var currentKills = 0
 
     // Pontos calibrados (salvos permanentemente no BotService via SharedPreferences)
-    var patrolPointA = PointF(0f, 0f)
-    var patrolPointB = PointF(0f, 0f)
     var attackButton = PointF(0f, 0f)
     var chaseButton = PointF(0f, 0f)
     var hurButton = PointF(0f, 0f)
     var atkSButton = PointF(0f, 0f)
+    var healSpellButton = PointF(0f, 0f)
+    var hpPotButton = PointF(0f, 0f)
+    var mpPotButton = PointF(0f, 0f)
 
-    private var goingToB = true
     private var lastTapTime = 0L
     private var lastLockTapTime = 0L
     private var lastChaseTapTime = 0L
@@ -59,32 +81,60 @@ class BestiaryEngine(
     private var lastActionTime = 0L
     private var lastCaptchaTapTime = 0L
 
+    // Cooldowns de Healing & Poções
+    private var lastHealSpellTime = 0L
+    private var lastHpPotTime = 0L
+    private var lastMpPotTime = 0L
+    private var lastLowHpAlertTime = 0L
+    private var lastReportedHp = -1
+    private var lastReportedMp = -1
+    private val healSpellCooldownMs = 1900L
+    private val potionCooldownMs = 1300L
+    private val lowHpAlertCooldownMs = 4000L
+
     // Controle do Auto-Hur (espera até faltar ~1s para renovar, nunca spamma)
     private var lastHurCastTime = 0L
     private var lastHurUiText = ""
-    private val hurDurationMs = 24000L // ~25s de duração -> renova faltando ~1s
+    private val hurDurationMs = 24000L
 
     // Controle do Auto-AtkS (mesma lógica segura sem spam)
     private var lastAtkSCastTime = 0L
     private var lastAtkSUiText = ""
     private val atkSDurationMs = 24000L
 
-    // Cooldown global entre magias (evita "Você está exausto." ao ativar Hur + AtkS juntos)
+    // Cooldown global entre magias (evita "Você está exausto.")
     private var lastAnySpellCastTime = 0L
     private val spellGlobalCooldownMs = 2300L
 
     // Retorno automático ao chiqueirinho pelo minimapa após 30s sem atacar porco
     private var lastPigAttackTime = 0L
     private val noPigReturnTimeoutMs = 30000L
-    private var returnViaMapStep = 0 // 0=normal, 1=mapa aberto aguardando clique, 2=caminhando de volta
+    private var returnViaMapStep = 0
     private var returnViaMapTime = 0L
 
+    // Controle de alvo do Bestiário: Porco
     private var hadLockedTarget = false
+    private var confirmedRedBox = false
     private var lastLockedDist = Float.MAX_VALUE
     private var bestApproachDist = Float.MAX_VALUE
     private var lastProgressTime = 0L
     private var meleeSince = 0L
     private var noPigSince = 0L
+
+    // Controle de alvo do Auto Atk (ataca todos os targets próximos)
+    private var hadAnyLockedTarget = false
+    private var lastAnyLockedDist = Float.MAX_VALUE
+    private var bestAnyDist = Float.MAX_VALUE
+    private var lastAnyProgressTime = 0L
+    private var lastAutoAtkTapTime = 0L
+    private var noAnyTargetSince = 0L
+
+    // Waypoints estilo ElfBot NG (lista de pontos no mapa grande)
+    private val activeWaypoints = mutableListOf<PointF>()
+    private var currentWpIndex = 0
+    private var wpStep = 0
+    private var wpStepTime = 0L
+    private var wpStillFrames = 0
 
     private val ignoredSpots = mutableListOf<IgnoredSpot>()
 
@@ -117,6 +167,10 @@ class BestiaryEngine(
     private val mapTapDurationMs = 60L
     private val noPigPatrolDelayMs = 2800L
 
+    fun isHealingActive(): Boolean {
+        return isHealSpellEnabled || isHpPotEnabled || isMpPotEnabled || isLowHpAlertEnabled
+    }
+
     fun start(goal: Int) {
         killGoal = goal
         currentKills = 0
@@ -129,6 +183,7 @@ class BestiaryEngine(
         lastChaseTapTime = 0L
         lastPatrolTapTime = 0L
         hadLockedTarget = false
+        confirmedRedBox = false
         lastLockedDist = Float.MAX_VALUE
         bestApproachDist = Float.MAX_VALUE
         lastProgressTime = now
@@ -154,6 +209,7 @@ class BestiaryEngine(
         pausedFlag = false
         currentState = State.IDLE
         hadLockedTarget = false
+        confirmedRedBox = false
         returnViaMapStep = 0
         prevFrameSig = null
         ignoredSpots.clear()
@@ -164,11 +220,13 @@ class BestiaryEngine(
         pausedFlag = paused
         if (paused) {
             onStatusChanged("Pausado")
-        } else if (isRunning) {
+        } else if (isRunning || isAutoAtkEnabled || isWaypointsEnabled) {
             val now = System.currentTimeMillis()
             lastProgressTime = now
             lastPigAttackTime = now
+            lastAnyProgressTime = now
             returnViaMapStep = 0
+            wpStep = 0
             onStatusChanged("Retomando...")
         }
     }
@@ -190,6 +248,47 @@ class BestiaryEngine(
             emitAtkSStatus("Ativando...")
         } else {
             emitAtkSStatus("OFF")
+        }
+    }
+
+    fun setAutoAtk(enabled: Boolean) {
+        isAutoAtkEnabled = enabled
+        val now = System.currentTimeMillis()
+        hadAnyLockedTarget = false
+        lastAnyLockedDist = Float.MAX_VALUE
+        bestAnyDist = Float.MAX_VALUE
+        lastAnyProgressTime = now
+        lastAutoAtkTapTime = 0L
+        noAnyTargetSince = 0L
+        if (enabled) {
+            onStatusChanged("Auto Atk ON: buscando alvos...")
+        } else if (!isRunning && !isWaypointsEnabled) {
+            onStatusChanged("Parado")
+        }
+    }
+
+    fun loadWaypoints(points: List<PointF>) {
+        activeWaypoints.clear()
+        activeWaypoints.addAll(points)
+        currentWpIndex = 0
+        wpStep = 0
+        wpStillFrames = 0
+    }
+
+    fun setWaypointsEnabled(enabled: Boolean) {
+        isWaypointsEnabled = enabled
+        wpStep = 0
+        wpStillFrames = 0
+        wpStepTime = 0L
+        if (enabled) {
+            if (activeWaypoints.isEmpty()) {
+                isWaypointsEnabled = false
+                onStatusChanged("Nenhum waypoint na Hunt!")
+            } else {
+                onStatusChanged("Waypoints ON (${activeWaypoints.size} pts)")
+            }
+        } else if (!isRunning && !isAutoAtkEnabled) {
+            onStatusChanged("Parado")
         }
     }
 
@@ -225,13 +324,18 @@ class BestiaryEngine(
 
     fun processFrame(frame: Bitmap) {
         if (isPaused) return
-        if (!isRunning && !isAutoHurEnabled && !isAutoAtkSEnabled) return
+        if (!isRunning && !isAutoHurEnabled && !isAutoAtkSEnabled && !isAutoAtkEnabled && !isWaypointsEnabled && !isHealingActive()) return
         val now = System.currentTimeMillis()
 
         // -1) Prioridade máxima: detectar e clicar no Captcha ("Não Estou Trapaceando")
         if (checkAndDismissCaptcha(frame, now)) return
 
-        // 0) Magias automáticas (Hur e AtkS) com trava de tempo real para nunca spammar
+        // 0) Módulo Healing (leitura real de HP% e Mana%, Poção HP, Magia de Cura, Poção MP e Alarme)
+        if (isHealingActive()) {
+            if (processHealing(frame, now)) return
+        }
+
+        // 0.2) Buffs automáticos (Hur e AtkS) com trava de tempo real para nunca spammar
         if (isAutoHurEnabled) {
             if (checkAndRenewHur(frame, now)) return
         }
@@ -239,20 +343,38 @@ class BestiaryEngine(
             if (checkAndRenewAtkS(frame, now)) return
         }
 
-        if (!isRunning) return
-
-        // 0.5) Se passou de 30s sem atacar nenhum porco, abre o minimapa e clica no meio do chiqueirinho
-        if (handleReturnToPenViaMinimap(frame, now)) return
-
         val tileSize = frame.height * 0.0914f
         val charX = frame.width * 0.50f
         val charY = frame.height * 0.50f
 
-        ignoredSpots.removeAll { it.untilMs <= now }
-
         val currSig = captureFrameSignature(frame)
         val cameraMoved = prevFrameSig?.let { hasCameraMoved(it, currSig) } ?: true
         prevFrameSig = currSig
+
+        // Se está no meio de abrir o mapa para clicar no próximo Waypoint, conclui o clique antes
+        if (isWaypointsEnabled && wpStep == 1) {
+            handleWaypointStep(frame, now, cameraMoved = false)
+            return
+        }
+
+        // Modo Auto Atk (ataca todos os targets próximos) quando o Bestiário: Porco não está ativo
+        if (isAutoAtkEnabled && !isRunning) {
+            processAutoAtkFrame(frame, now, charX, charY, tileSize, cameraMoved)
+            return
+        }
+
+        // Se Waypoints está ligado sozinho (sem Bestiário e sem Auto Atk), executa o percurso contínuo
+        if (!isRunning) {
+            if (isWaypointsEnabled && activeWaypoints.isNotEmpty()) {
+                handleWaypointStep(frame, now, cameraMoved)
+            }
+            return
+        }
+
+        // 0.5) Se passou de 30s sem atacar nenhum porco (e Waypoints não está ativo), volta ao chiqueirinho pelo minimapa
+        if (!isWaypointsEnabled && handleReturnToPenViaMinimap(frame, now)) return
+
+        ignoredSpots.removeAll { it.untilMs <= now }
 
         if (lastPatrolTapTime > 0L && now - lastPatrolTapTime in 700L..2200L && !cameraMoved) {
             patrolDirIdx = nextNonOppositeDir(patrolDirIdx)
@@ -278,6 +400,7 @@ class BestiaryEngine(
             noPigSince = 0L
             lastPigAttackTime = now
             hadLockedTarget = true
+            confirmedRedBox = true
             lastLockedDist = lockedPig.dist
             currentState = State.HUNTING
 
@@ -294,6 +417,7 @@ class BestiaryEngine(
                     blacklistSpot(lockedPig.x, lockedPig.y, now + 3000L)
                     meleeSince = 0L
                     hadLockedTarget = false
+                    confirmedRedBox = false
                     pickAndLockNextPig(frame, allPigs, now, charX, charY, tileSize, exclude = lockedPig)
                 } else {
                     onStatusChanged("Atacando Porco...")
@@ -312,6 +436,7 @@ class BestiaryEngine(
             if (now - lastProgressTime > 2400L) {
                 blacklistSpot(lockedPig.x, lockedPig.y, now + 4000L)
                 hadLockedTarget = false
+                confirmedRedBox = false
                 lastProgressTime = now
                 bestApproachDist = Float.MAX_VALUE
                 onStatusChanged("Alvo inacessível, trocando...")
@@ -331,13 +456,15 @@ class BestiaryEngine(
         }
 
         var justKilled = false
-        if (hadLockedTarget && lastLockedDist <= tileSize * 3.0f) {
+        if (hadLockedTarget && confirmedRedBox && lastLockedDist <= tileSize * 3.0f) {
             hadLockedTarget = false
+            confirmedRedBox = false
             lastLockedDist = Float.MAX_VALUE
             meleeSince = 0L
             registerKill()
             currentKills++
             onKillCountUpdated(currentKills, killGoal)
+            onTaskKill("porco")
             justKilled = true
 
             if (currentKills >= killGoal) {
@@ -347,6 +474,7 @@ class BestiaryEngine(
             }
         } else {
             hadLockedTarget = false
+            confirmedRedBox = false
             meleeSince = 0L
         }
 
@@ -367,7 +495,17 @@ class BestiaryEngine(
             return
         }
 
-        // 5) Nenhum Porco disponível na tela: patrulha
+        // 5) Nenhum Porco disponível na tela: Auto Atk / Waypoints / patrulha
+        if (isAutoAtkEnabled) {
+            processAutoAtkFrame(frame, now, charX, charY, tileSize, cameraMoved)
+            return
+        }
+
+        if (isWaypointsEnabled && activeWaypoints.isNotEmpty()) {
+            handleWaypointStep(frame, now, cameraMoved)
+            return
+        }
+
         if (noPigSince == 0L) noPigSince = now
         if (now - noPigSince >= noPigPatrolDelayMs) {
             if (cameraMoved && now - lastPatrolTapTime < 1300L) return
@@ -380,9 +518,407 @@ class BestiaryEngine(
     }
 
     /**
-     * Se ficar mais de 30s sem atacar nenhum porco, abre o minimapa (canto superior direito)
-     * e clica exatamente no meio do retângulo marrom do chiqueirinho no mapa grande.
+     * Lê a porcentagem real das barras de Vida (vermelha) e Mana (azul) no canto superior esquerdo
+     * e executa Poção de Vida, Magia de Cura, Poção de Mana e Alarme de HP Crítico.
      */
+    private fun processHealing(frame: Bitmap, now: Long): Boolean {
+        val hpPct = readBarPercent(frame, isHp = true)
+        val mpPct = readBarPercent(frame, isHp = false)
+
+        if (hpPct != lastReportedHp || mpPct != lastReportedMp) {
+            lastReportedHp = hpPct
+            lastReportedMp = mpPct
+            onVitalsUpdated(hpPct, mpPct)
+        }
+
+        // Alarme sonoro se HP cair abaixo do limite crítico
+        if (isLowHpAlertEnabled && hpPct in 1..lowHpAlertThreshold) {
+            if (now - lastLowHpAlertTime >= lowHpAlertCooldownMs) {
+                lastLowHpAlertTime = now
+                onLowHpAlert()
+            }
+        }
+
+        // 1) Prioridade de emergência: Poção de Vida (não depende de exaustão de magia)
+        if (isHpPotEnabled && hpPct in 1..hpPotThreshold && hpPotButton.x > 0f && hpPotButton.y > 0f) {
+            if (now - lastHpPotTime >= potionCooldownMs && canTap(now)) {
+                tapUiButton(now, hpPotButton.x, hpPotButton.y)
+                lastHpPotTime = now
+                onStatusChanged("Usando Poção HP ($hpPct%)!")
+                return true
+            }
+        }
+
+        // 2) Magia de Cura (respeita cooldown próprio e global de magia)
+        if (isHealSpellEnabled && hpPct in 1..healSpellThreshold && healSpellButton.x > 0f && healSpellButton.y > 0f) {
+            if (now - lastHealSpellTime >= healSpellCooldownMs && now - lastAnySpellCastTime >= 1600L && canTap(now)) {
+                tapUiButton(now, healSpellButton.x, healSpellButton.y)
+                lastHealSpellTime = now
+                lastAnySpellCastTime = now
+                onStatusChanged("Usando Magia Cura ($hpPct%)!")
+                return true
+            }
+        }
+
+        // 3) Poção de Mana
+        if (isMpPotEnabled && mpPct in 1..mpPotThreshold && mpPotButton.x > 0f && mpPotButton.y > 0f) {
+            if (now - lastMpPotTime >= potionCooldownMs && canTap(now)) {
+                tapUiButton(now, mpPotButton.x, mpPotButton.y)
+                lastMpPotTime = now
+                onStatusChanged("Usando Poção MP ($mpPct%)!")
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /**
+     * Mede a porcentagem preenchida da barra de HP (vermelha, topo) ou Mana (azul, logo abaixo)
+     * no canto superior esquerdo do Kakele. Retorna -1 se a barra não estiver visível (ex.: tela de menu/mapa).
+     */
+    private fun readBarPercent(frame: Bitmap, isHp: Boolean): Int {
+        val w = frame.width
+        val h = frame.height
+
+        // Faixa horizontal das barras de status no Kakele (canto superior esquerdo)
+        val xStart = (w * 0.095f).toInt().coerceIn(0, w - 1)
+        val xEnd = (w * 0.255f).toInt().coerceIn(xStart + 10, w - 1)
+
+        // Faixa vertical: HP fica em ~2.5%..7.5%, Mana fica em ~6.5%..12.5%
+        val yStart = (h * if (isHp) 0.025f else 0.065f).toInt().coerceIn(0, h - 1)
+        val yEnd = (h * if (isHp) 0.075f else 0.125f).toInt().coerceIn(yStart + 2, h - 1)
+
+        var bestRowY = -1
+        var bestRowScore = 0
+
+        for (y in yStart..yEnd step 2) {
+            var filled = 0
+            var emptyDark = 0
+            for (x in xStart..xEnd step 4) {
+                val p = frame.getPixel(x, y)
+                if (isHp && isHpBarRed(p)) filled++
+                else if (!isHp && isMpBarBlue(p)) filled++
+                else if (isBarEmptyDark(p)) emptyDark++
+            }
+            val score = filled * 2 + emptyDark
+            if (filled >= 3 && score > bestRowScore) {
+                bestRowScore = score
+                bestRowY = y
+            }
+        }
+
+        if (bestRowY == -1) return -1
+
+        // Na linha detectada, mede onde começa e termina a barra (preenchida + fundo escuro)
+        var barLeft = -1
+        var barRight = -1
+        var lastFilledX = -1
+
+        for (x in xStart..xEnd step 2) {
+            val p = frame.getPixel(x, bestRowY)
+            val isFilled = if (isHp) isHpBarRed(p) else isMpBarBlue(p)
+            val isEmpty = isBarEmptyDark(p)
+            if (isFilled || isEmpty) {
+                if (barLeft == -1) barLeft = x
+                barRight = x
+                if (isFilled) lastFilledX = x
+            }
+        }
+
+        val totalWidth = barRight - barLeft
+        if (barLeft == -1 || totalWidth < (w * 0.05f).toInt()) return -1
+        if (lastFilledX <= barLeft) return 1
+
+        val pct = (((lastFilledX - barLeft).toFloat() / totalWidth.toFloat()) * 100f).toInt()
+        return pct.coerceIn(1, 100)
+    }
+
+    private fun isHpBarRed(pixel: Int): Boolean {
+        val r = Color.red(pixel)
+        val g = Color.green(pixel)
+        val b = Color.blue(pixel)
+        return r > 155 && g < 65 && b < 65 && (r - g) > 100
+    }
+
+    private fun isMpBarBlue(pixel: Int): Boolean {
+        val r = Color.red(pixel)
+        val g = Color.green(pixel)
+        val b = Color.blue(pixel)
+        return b > 155 && r < 75 && g in 55..165 && (b - r) > 95
+    }
+
+    private fun isBarEmptyDark(pixel: Int): Boolean {
+        val r = Color.red(pixel)
+        val g = Color.green(pixel)
+        val b = Color.blue(pixel)
+        return r in 10..65 && g in 10..65 && b in 10..70 && abs(r - g) < 20
+    }
+
+    /**
+     * Auto Atk: ataca automaticamente todos os targets próximos na tela (qualquer criatura).
+     */
+    private fun processAutoAtkFrame(
+        frame: Bitmap,
+        now: Long,
+        charX: Float,
+        charY: Float,
+        tileSize: Float,
+        cameraMoved: Boolean
+    ) {
+        val chaseOn = isChaseModeActive(frame)
+        val lockedTarget = findAnyLockedTarget(frame, charX, charY, tileSize)
+
+        if (lockedTarget != null) {
+            hadAnyLockedTarget = true
+            lastAnyLockedDist = lockedTarget.dist
+            noAnyTargetSince = 0L
+
+            if (!chaseOn && now - lastChaseTapTime >= 2200L && canTap(now)) {
+                tapChaseButton(frame, now)
+                onStatusChanged("Auto Atk: ligando Perseguir...")
+                return
+            }
+
+            if (lockedTarget.dist <= tileSize * 1.65f) {
+                lastAnyProgressTime = now
+                bestAnyDist = lockedTarget.dist
+                onStatusChanged("Auto Atk: atacando alvo...")
+                return
+            }
+
+            if (cameraMoved || lockedTarget.dist < bestAnyDist - tileSize * 0.20f) {
+                lastAnyProgressTime = now
+            }
+            if (lockedTarget.dist < bestAnyDist) {
+                bestAnyDist = lockedTarget.dist
+            }
+
+            if (now - lastAnyProgressTime > 2800L && canTap(now)) {
+                hadAnyLockedTarget = false
+                lastAnyProgressTime = now
+                bestAnyDist = Float.MAX_VALUE
+                tapAttackTargetButton(frame, now)
+                lastAutoAtkTapTime = now
+                onStatusChanged("Auto Atk: trocando alvo...")
+                return
+            }
+
+            onStatusChanged("Auto Atk: perseguindo alvo...")
+            return
+        }
+
+        if (now - lastAutoAtkTapTime < 380L) return
+
+        if (hadAnyLockedTarget && lastAnyLockedDist <= tileSize * 3.0f) {
+            hadAnyLockedTarget = false
+            lastAnyLockedDist = Float.MAX_VALUE
+            bestAnyDist = Float.MAX_VALUE
+            onTaskKill("autoatk")
+        } else {
+            hadAnyLockedTarget = false
+        }
+
+        if (!chaseOn && now - lastChaseTapTime >= 2200L && canTap(now)) {
+            tapChaseButton(frame, now)
+            onStatusChanged("Auto Atk: ligando Perseguir...")
+            return
+        }
+
+        val nearby = findNearestCreatureByHpBar(frame, charX, charY, tileSize)
+        if (nearby != null && canTap(now)) {
+            tapMap(now, nearby.x, nearby.y, jitter = 3f)
+            lastAutoAtkTapTime = now
+            lastAnyProgressTime = now
+            bestAnyDist = nearby.dist
+            noAnyTargetSince = 0L
+            onStatusChanged("Auto Atk: travando alvo!")
+            return
+        }
+
+        if (now - lastAutoAtkTapTime >= 900L && canTap(now)) {
+            tapAttackTargetButton(frame, now)
+            lastAutoAtkTapTime = now
+            lastAnyProgressTime = now
+            bestAnyDist = Float.MAX_VALUE
+            if (noAnyTargetSince == 0L) noAnyTargetSince = now
+            onStatusChanged("Auto Atk: buscando próximo...")
+            return
+        }
+
+        if (isWaypointsEnabled && activeWaypoints.isNotEmpty()) {
+            if (noAnyTargetSince == 0L) noAnyTargetSince = now
+            if (now - noAnyTargetSince >= 2200L) {
+                handleWaypointStep(frame, now, cameraMoved)
+            }
+        }
+    }
+
+    private fun findAnyLockedTarget(
+        bitmap: Bitmap,
+        charX: Float,
+        charY: Float,
+        tileSize: Float
+    ): AnyTarget? {
+        val w = bitmap.width
+        val h = bitmap.height
+        val startX = (w * 0.08f).toInt()
+        val endX = (w * 0.90f).toInt()
+        val startY = (h * 0.06f).toInt()
+        val endY = (h * 0.86f).toInt()
+
+        var best: AnyTarget? = null
+        val step = 10
+
+        var y = startY
+        while (y < endY) {
+            var x = startX
+            while (x < endX) {
+                if (!isInsideUiExclusion(x.toFloat(), y.toFloat(), w, h)) {
+                    if (isTargetRed(bitmap.getPixel(x, y))) {
+                        var horiz = 0
+                        for (dx in -20..20 step 4) {
+                            val px = (x + dx).coerceIn(0, w - 1)
+                            if (isTargetRed(bitmap.getPixel(px, y))) horiz++
+                        }
+                        if (horiz >= 7) {
+                            val cx = x.toFloat()
+                            val cy = (y - tileSize * 0.45f).coerceIn(h * 0.06f, h * 0.85f)
+                            val dist = hypot((cx - charX).toDouble(), (cy - charY).toDouble()).toFloat()
+                            if (dist >= tileSize * 0.40f && hasTrueRedTargetBox(bitmap, cx.toInt(), cy.toInt(), tileSize)) {
+                                if (best == null || dist < best.dist) {
+                                    best = AnyTarget(cx, cy, dist, isLocked = true)
+                                }
+                            }
+                        }
+                    }
+                }
+                x += step
+            }
+            y += step
+        }
+        return best
+    }
+
+    private fun findNearestCreatureByHpBar(
+        bitmap: Bitmap,
+        charX: Float,
+        charY: Float,
+        tileSize: Float
+    ): AnyTarget? {
+        val w = bitmap.width
+        val h = bitmap.height
+        val radiusX = (tileSize * 5.2f).toInt()
+        val radiusY = (tileSize * 4.0f).toInt()
+
+        val startX = (charX.toInt() - radiusX).coerceAtLeast((w * 0.08f).toInt())
+        val endX = (charX.toInt() + radiusX).coerceAtMost((w * 0.88f).toInt())
+        val startY = (charY.toInt() - radiusY).coerceAtLeast((h * 0.06f).toInt())
+        val endY = (charY.toInt() + radiusY).coerceAtMost((h * 0.84f).toInt())
+
+        var best: AnyTarget? = null
+        val stepY = 5
+        val stepX = 8
+
+        var y = startY
+        while (y < endY) {
+            var x = startX
+            while (x < endX) {
+                if (!isInsideUiExclusion(x.toFloat(), y.toFloat(), w, h)) {
+                    val p = bitmap.getPixel(x, y)
+                    if (isMonsterHpBarPixel(p)) {
+                        var barLen = 0
+                        for (dx in -14..14 step 4) {
+                            val px = (x + dx).coerceIn(0, w - 1)
+                            if (isMonsterHpBarPixel(bitmap.getPixel(px, y))) barLen++
+                        }
+                        if (barLen >= 6) {
+                            val topDark = isDarkOutline(bitmap.getPixel(x, (y - 5).coerceAtLeast(0))) ||
+                                isDarkOutline(bitmap.getPixel(x, (y - 3).coerceAtLeast(0)))
+                            val botDark = isDarkOutline(bitmap.getPixel(x, (y + 5).coerceAtMost(h - 1))) ||
+                                isDarkOutline(bitmap.getPixel(x, (y + 3).coerceAtMost(h - 1)))
+                            if (topDark || botDark) {
+                                val tx = x.toFloat()
+                                val ty = (y + tileSize * 0.62f).coerceAtMost(h * 0.85f)
+                                val dist = hypot((tx - charX).toDouble(), (ty - charY).toDouble()).toFloat()
+                                if (dist >= tileSize * 0.72f) {
+                                    if (best == null || dist < best.dist) {
+                                        best = AnyTarget(tx, ty, dist, isLocked = false)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                x += stepX
+            }
+            y += stepY
+        }
+        return best
+    }
+
+    private fun isMonsterHpBarPixel(pixel: Int): Boolean {
+        val r = Color.red(pixel)
+        val g = Color.green(pixel)
+        val b = Color.blue(pixel)
+        val brightHpGreen = g > 215 && r < 65 && b < 65
+        val brightHpRed = r > 215 && g < 45 && b < 45
+        val brightHpYellow = r > 220 && g > 200 && b < 45
+        return brightHpGreen || brightHpRed || brightHpYellow
+    }
+
+    private fun isDarkOutline(pixel: Int): Boolean {
+        return Color.red(pixel) < 40 && Color.green(pixel) < 40 && Color.blue(pixel) < 40
+    }
+
+    private fun tapAttackTargetButton(frame: Bitmap, now: Long) {
+        val tx = if (attackButton.x > 0f) attackButton.x else frame.width * 0.818f
+        val ty = if (attackButton.y > 0f) attackButton.y else frame.height * 0.638f
+        tapUiButton(now, tx, ty)
+    }
+
+    private fun handleWaypointStep(frame: Bitmap, now: Long, cameraMoved: Boolean) {
+        if (activeWaypoints.isEmpty()) return
+        val w = frame.width
+        val h = frame.height
+
+        when (wpStep) {
+            0 -> {
+                if (!canTap(now)) return
+                tapUiButton(now, w * 0.955f, h * 0.145f)
+                wpStep = 1
+                wpStepTime = now
+                wpStillFrames = 0
+                onStatusChanged("WP ${currentWpIndex + 1}/${activeWaypoints.size}: abrindo mapa...")
+            }
+
+            1 -> {
+                if (now - wpStepTime < 850L) return
+                if (!canTap(now)) return
+                val pt = activeWaypoints[currentWpIndex % activeWaypoints.size]
+                tapUiButton(now, pt.x, pt.y)
+                wpStep = 2
+                wpStepTime = now
+                wpStillFrames = 0
+                onStatusChanged("Indo ao WP ${currentWpIndex + 1}/${activeWaypoints.size}...")
+            }
+
+            2 -> {
+                if (now - wpStepTime < 1800L) return
+                if (!cameraMoved) {
+                    wpStillFrames++
+                } else {
+                    wpStillFrames = 0
+                }
+                if (wpStillFrames >= 3 || now - wpStepTime > 12000L) {
+                    currentWpIndex = (currentWpIndex + 1) % activeWaypoints.size
+                    wpStep = 0
+                    wpStillFrames = 0
+                }
+            }
+        }
+    }
+
     private fun handleReturnToPenViaMinimap(frame: Bitmap, now: Long): Boolean {
         val w = frame.width
         val h = frame.height
@@ -391,11 +927,11 @@ class BestiaryEngine(
             0 -> {
                 if (lastPigAttackTime > 0L && now - lastPigAttackTime >= noPigReturnTimeoutMs) {
                     if (!canTap(now)) return true
-                    // Passo 1: clica no minimapa (canto superior direito)
                     tapUiButton(now, w * 0.955f, h * 0.145f)
                     returnViaMapStep = 1
                     returnViaMapTime = now
                     hadLockedTarget = false
+                    confirmedRedBox = false
                     onStatusChanged("30s sem porco: abrindo mapa...")
                     return true
                 }
@@ -403,7 +939,6 @@ class BestiaryEngine(
             }
 
             1 -> {
-                // Aguarda ~900ms para o mapa grande abrir completamente
                 if (now - returnViaMapTime < 900L) return true
                 if (!canTap(now)) return true
 
@@ -412,7 +947,6 @@ class BestiaryEngine(
                     tapUiButton(now, penCenter.x, penCenter.y)
                     onStatusChanged("Voltando ao chiqueirinho...")
                 } else {
-                    // Fallback: fecha o mapa clicando no canto superior direito novamente
                     tapUiButton(now, w * 0.955f, h * 0.145f)
                     onStatusChanged("Chiqueirinho fora do mapa, patrulhando...")
                 }
@@ -427,7 +961,6 @@ class BestiaryEngine(
             }
 
             2 -> {
-                // Aguarda ~3s enquanto o personagem caminha de volta pelo pathfinding do jogo
                 if (now - returnViaMapTime < 3000L) {
                     return true
                 }
@@ -439,22 +972,17 @@ class BestiaryEngine(
         return false
     }
 
-    /**
-     * Procura o retângulo marrom do chiqueirinho no mapa grande aberto (RGB médio ~177, 111, 48)
-     * usando uma janela deslizante para achar exatamente o centro do cercado.
-     */
     private fun findBrownPenCenterOnBigMap(frame: Bitmap): PointF? {
         val w = frame.width
         val h = frame.height
 
-        // Área interna do mapa grande (ignora bordas e HUD)
         val x0 = (w * 0.28f).toInt()
         val x1 = (w * 0.72f).toInt()
         val y0 = (h * 0.18f).toInt()
         val y1 = (h * 0.82f).toInt()
 
         val step = 12
-        val halfWin = 36 // janela 72x72px (~tamanho central do chiqueirinho no mapa grande)
+        val halfWin = 36
 
         var bestScore = 0
         var bestX = 0f
@@ -486,7 +1014,6 @@ class BestiaryEngine(
             y += step * 2
         }
 
-        // Exige pelo menos 22 pontos marrons dentro da janela 7x7 (49 pontos) para confirmar que é o chiqueirinho
         return if (bestScore >= 22) PointF(bestX, bestY) else null
     }
 
@@ -497,15 +1024,10 @@ class BestiaryEngine(
         return r in 140..210 && g in 80..140 && b in 25..78 && (r - g) in 42..85 && (g - b) in 38..82
     }
 
-    /**
-     * Detecta o popup central "Captcha" com o botão amarelo/laranja "Não Estou Trapaceando"
-     * e clica automaticamente no centro do botão.
-     */
     private fun checkAndDismissCaptcha(frame: Bitmap, now: Long): Boolean {
         val w = frame.width
         val h = frame.height
 
-        // 1) Verifica o fundo cinza-escuro do cabeçalho "Captcha" (x: 40%..60%, y: 41%..47%)
         val hx0 = (w * 0.40f).toInt()
         val hx1 = (w * 0.60f).toInt()
         val hy0 = (h * 0.41f).toInt()
@@ -527,7 +1049,6 @@ class BestiaryEngine(
         }
         if (hdrTotal == 0 || (hdrDarkGray.toFloat() / hdrTotal) < 0.50f) return false
 
-        // 2) Verifica o botão amarelo/laranja "Não Estou Trapaceando" (x: 40%..60%, y: 50%..56%)
         val bx0 = (w * 0.40f).toInt()
         val bx1 = (w * 0.60f).toInt()
         val by0 = (h * 0.50f).toInt()
@@ -542,7 +1063,6 @@ class BestiaryEngine(
                 val g = Color.green(p)
                 val b = Color.blue(p)
                 btnTotal++
-                // Botão pulsa entre amarelo vivo e laranja
                 if (r > 195 && g in 95..245 && b < 68) {
                     btnYellowOrange++
                 }
@@ -550,7 +1070,6 @@ class BestiaryEngine(
         }
         if (btnTotal == 0 || (btnYellowOrange.toFloat() / btnTotal) < 0.45f) return false
 
-        // Captcha confirmado na tela! Clica no centro do botão com cooldown de 1,5s
         if (now - lastCaptchaTapTime >= 1500L) {
             tapUiButton(now, w * 0.50f, h * 0.53f)
             lastCaptchaTapTime = now
@@ -559,10 +1078,6 @@ class BestiaryEngine(
         return true
     }
 
-    /**
-     * Renova o Hur respeitando o tempo real da magia (~25s):
-     * Nunca solta novamente antes de passar 24s (faltando ~1 segundo).
-     */
     private fun checkAndRenewHur(frame: Bitmap, now: Long): Boolean {
         val elapsed = now - lastHurCastTime
         if (lastHurCastTime > 0L && elapsed < hurDurationMs) {
@@ -571,14 +1086,12 @@ class BestiaryEngine(
             return false
         }
 
-        // Se ainda não deu o primeiro cast, checa se o buff já está ativo no canto superior esquerdo
         if (lastHurCastTime == 0L && isHurBuffVisible(frame)) {
             lastHurCastTime = now - 5000L
             emitHurStatus("Ativo")
             return false
         }
 
-        // Espera o cooldown global da outra magia (evita "Você está exausto.")
         if (now - lastAnySpellCastTime < spellGlobalCooldownMs) {
             emitHurStatus("CD...")
             return false
@@ -593,9 +1106,6 @@ class BestiaryEngine(
         return false
     }
 
-    /**
-     * Renova o AtkS (botão ao lado do Hur) aguardando o CD global do Hur para não dar "Você está exausto.".
-     */
     private fun checkAndRenewAtkS(frame: Bitmap, now: Long): Boolean {
         val elapsed = now - lastAtkSCastTime
         if (lastAtkSCastTime > 0L && elapsed < atkSDurationMs) {
@@ -604,7 +1114,6 @@ class BestiaryEngine(
             return false
         }
 
-        // Espera o cooldown global da outra magia (evita "Você está exausto.")
         if (now - lastAnySpellCastTime < spellGlobalCooldownMs) {
             emitAtkSStatus("CD...")
             return false
@@ -650,7 +1159,6 @@ class BestiaryEngine(
     }
 
     private fun tapAtkSButton(frame: Bitmap, now: Long) {
-        // Padrão pré-calibrado no segundo botão verde ao lado do Hur (0.644w, 0.892h)
         val tx = if (atkSButton.x > 0f) atkSButton.x else frame.width * 0.644f
         val ty = if (atkSButton.y > 0f) atkSButton.y else frame.height * 0.892f
         tapUiButton(now, tx, ty)
@@ -710,16 +1218,6 @@ class BestiaryEngine(
     ) {
         if (!canTap(now)) return
         currentState = State.PATROL
-
-        if (patrolPointA.x > 0f && patrolPointA.y > 0f && patrolPointB.x > 0f && patrolPointB.y > 0f) {
-            val dest = if (goingToB) patrolPointB else patrolPointA
-            tapMap(now, dest.x, dest.y, jitter = 5f)
-            goingToB = !goingToB
-            lastActionTime = now
-            lastPatrolTapTime = now
-            onStatusChanged(if (goingToB) "Indo ao Ponto A..." else "Indo ao Ponto B...")
-            return
-        }
 
         val dest = findCleanPatrolTile(frame, charX, charY, tileSize)
         if (dest != null) {
@@ -1125,7 +1623,7 @@ class BestiaryEngine(
         val r = Color.red(pixel)
         val g = Color.green(pixel)
         val b = Color.blue(pixel)
-        return r > 195 && g in 90..190 && b in 120..245 && (r - g) > 35 && (b - g) > 10
+        return r > 195 && g in 95..185 && b in 115..200 && r > b + 8 && (r - g) > 35 && (b - g) > 8
     }
 
     private fun isBrownGround(pixel: Int): Boolean {

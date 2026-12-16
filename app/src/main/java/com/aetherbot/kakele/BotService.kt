@@ -22,6 +22,8 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import org.json.JSONArray
+import org.json.JSONObject
 
 class BotService : AccessibilityService() {
 
@@ -78,6 +80,16 @@ class BotService : AccessibilityService() {
             onAtkSStatusChanged = { status ->
                 val safe = status.replace("'", "\\'")
                 evalJs("updateAtkSStatus('$safe')")
+            },
+            onTaskKill = { taskKey ->
+                incrementTaskCount(taskKey)
+            },
+            onVitalsUpdated = { hpPct, mpPct ->
+                evalJs("updateVitalsUi($hpPct, $mpPct)")
+            },
+            onLowHpAlert = {
+                playAlertBeep()
+                evalJs("updateBestiaryStatus('ALERTA: HP CRÍTICO!')")
             }
         )
     }
@@ -90,14 +102,21 @@ class BotService : AccessibilityService() {
     }
 
     private fun isAnyFeatureActive(): Boolean {
-        return !engine.isPaused && (engine.isRunning || engine.isAutoHurEnabled || engine.isAutoAtkSEnabled)
+        return !engine.isPaused && (
+            engine.isRunning ||
+                engine.isAutoHurEnabled ||
+                engine.isAutoAtkSEnabled ||
+                engine.isAutoAtkEnabled ||
+                engine.isWaypointsEnabled ||
+                engine.isHealingActive()
+            )
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        loadSavedCalibrations()
+        loadSavedSettings()
         showHudSafe()
     }
 
@@ -124,7 +143,7 @@ class BotService : AccessibilityService() {
             .apply()
     }
 
-    private fun loadSavedCalibrations() {
+    private fun loadSavedSettings() {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         fun readPoint(name: String): PointF {
             val x = prefs.getFloat("${name}_x", 0f)
@@ -134,9 +153,46 @@ class BotService : AccessibilityService() {
         engine.hurButton = readPoint("hurBtn")
         engine.atkSButton = readPoint("atkSBtn")
         engine.chaseButton = readPoint("chaseBtn")
-        engine.patrolPointA = readPoint("patrolA")
-        engine.patrolPointB = readPoint("patrolB")
         engine.attackButton = readPoint("attackBtn")
+        engine.healSpellButton = readPoint("healSpellBtn")
+        engine.hpPotButton = readPoint("hpPotBtn")
+        engine.mpPotButton = readPoint("mpPotBtn")
+
+        engine.healSpellThreshold = prefs.getInt("heal_spell_thr", 75)
+        engine.hpPotThreshold = prefs.getInt("hp_pot_thr", 50)
+        engine.mpPotThreshold = prefs.getInt("mp_pot_thr", 45)
+        engine.lowHpAlertThreshold = prefs.getInt("low_hp_alert_thr", 30)
+        engine.isLowHpAlertEnabled = prefs.getBoolean("low_hp_alert_on", true)
+    }
+
+    private fun getHealingConfigJson(): String {
+        val obj = JSONObject()
+        obj.put("healSpellOn", engine.isHealSpellEnabled)
+        obj.put("healSpellThr", engine.healSpellThreshold)
+        obj.put("hpPotOn", engine.isHpPotEnabled)
+        obj.put("hpPotThr", engine.hpPotThreshold)
+        obj.put("mpPotOn", engine.isMpPotEnabled)
+        obj.put("mpPotThr", engine.mpPotThreshold)
+        obj.put("lowHpAlertOn", engine.isLowHpAlertEnabled)
+        obj.put("lowHpAlertThr", engine.lowHpAlertThreshold)
+        return obj.toString()
+    }
+
+    private fun getTasksJson(): String {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val obj = JSONObject()
+        obj.put("porco", prefs.getInt("task_count_porco", 0))
+        obj.put("autoatk", prefs.getInt("task_count_autoatk", 0))
+        return obj.toString()
+    }
+
+    private fun incrementTaskCount(taskKey: String) {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefKey = "task_count_$taskKey"
+        val updated = prefs.getInt(prefKey, 0) + 1
+        prefs.edit().putInt(prefKey, updated).apply()
+        val json = getTasksJson()
+        evalJs("updateTasksUi(${JSONObject.quote(json)})")
     }
 
     private fun stopAllInternal() {
@@ -145,6 +201,11 @@ class BotService : AccessibilityService() {
         engine.stop()
         engine.setAutoHur(false)
         engine.setAutoAtkS(false)
+        engine.setAutoAtk(false)
+        engine.setWaypointsEnabled(false)
+        engine.isHealSpellEnabled = false
+        engine.isHpPotEnabled = false
+        engine.isMpPotEnabled = false
     }
 
     private fun ensureLoopRunning() {
@@ -200,8 +261,8 @@ class BotService : AccessibilityService() {
         }
 
         val dm = resources.displayMetrics
-        val initW = dp(255).coerceAtMost((dm.widthPixels * 0.48f).toInt())
-        val initH = dp(265).coerceAtMost((dm.heightPixels * 0.74f).toInt())
+        val initW = dp(265).coerceAtMost((dm.widthPixels * 0.52f).toInt())
+        val initH = dp(295).coerceAtMost((dm.heightPixels * 0.78f).toInt())
         expandedHeightPx = initH
 
         val startX = (dm.widthPixels * 0.27f).toInt().coerceAtMost((dm.widthPixels - initW).coerceAtLeast(0))
@@ -284,12 +345,13 @@ class BotService : AccessibilityService() {
                     if (event.action == MotionEvent.ACTION_DOWN) {
                         val pt = PointF(event.rawX, event.rawY)
                         when (pointName) {
-                            "patrolA" -> engine.patrolPointA = pt
-                            "patrolB" -> engine.patrolPointB = pt
                             "attackBtn" -> engine.attackButton = pt
                             "chaseBtn" -> engine.chaseButton = pt
                             "hurBtn" -> engine.hurButton = pt
                             "atkSBtn" -> engine.atkSButton = pt
+                            "healSpellBtn" -> engine.healSpellButton = pt
+                            "hpPotBtn" -> engine.hpPotButton = pt
+                            "mpPotBtn" -> engine.mpPotButton = pt
                         }
                         saveCalibration(pointName, pt)
                         runCatching { windowManager.removeView(v) }
@@ -315,6 +377,49 @@ class BotService : AccessibilityService() {
         }
     }
 
+    @SuppressLint("ClickableViewAccessibility")
+    private fun openWaypointPickerOverlay() {
+        mainHandler.post {
+            calibrationView?.let { runCatching { windowManager.removeView(it) } }
+
+            val overlay = View(this).apply {
+                setBackgroundColor(Color.argb(45, 72, 187, 120))
+                setOnTouchListener { v, event ->
+                    if (event.action == MotionEvent.ACTION_DOWN) {
+                        val rx = event.rawX
+                        val ry = event.rawY
+                        runCatching { windowManager.removeView(v) }
+                        calibrationView = null
+                        evalJs("onWaypointPicked(${rx.toInt()}, ${ry.toInt()})")
+                    }
+                    true
+                }
+            }
+
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                PixelFormat.TRANSLUCENT
+            )
+
+            calibrationView = overlay
+            windowManager.addView(overlay, params)
+            evalJs("updateBestiaryStatus('Toque no ponto do MAPA para salvar WP!')")
+        }
+    }
+
+    private fun getSavedHuntsJson(): String {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getString("saved_hunts_json", "{}") ?: "{}"
+    }
+
+    private fun saveHuntsJson(jsonStr: String) {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putString("saved_hunts_json", jsonStr).apply()
+    }
+
     private fun evalJs(script: String) {
         mainHandler.post {
             hudWebView?.evaluateJavascript(script, null)
@@ -335,9 +440,46 @@ class BotService : AccessibilityService() {
                 if (engine.hurButton.x > 0f) evalJs("markCalibrated('hurBtn')")
                 if (engine.atkSButton.x > 0f) evalJs("markCalibrated('atkSBtn')")
                 if (engine.chaseButton.x > 0f) evalJs("markCalibrated('chaseBtn')")
-                if (engine.patrolPointA.x > 0f) evalJs("markCalibrated('patrolA')")
-                if (engine.patrolPointB.x > 0f) evalJs("markCalibrated('patrolB')")
                 if (engine.attackButton.x > 0f) evalJs("markCalibrated('attackBtn')")
+                if (engine.healSpellButton.x > 0f) evalJs("markCalibrated('healSpellBtn')")
+                if (engine.hpPotButton.x > 0f) evalJs("markCalibrated('hpPotBtn')")
+                if (engine.mpPotButton.x > 0f) evalJs("markCalibrated('mpPotBtn')")
+                evalJs("updateTasksUi(${JSONObject.quote(getTasksJson())})")
+                evalJs("applyHealingConfig(${JSONObject.quote(getHealingConfigJson())})")
+            }
+        }
+
+        @JavascriptInterface
+        fun updateHealingConfig(
+            healSpellOn: Boolean,
+            healSpellThr: Int,
+            hpPotOn: Boolean,
+            hpPotThr: Int,
+            mpPotOn: Boolean,
+            mpPotThr: Int,
+            lowHpAlertOn: Boolean,
+            lowHpAlertThr: Int
+        ) {
+            mainHandler.post {
+                engine.isHealSpellEnabled = healSpellOn
+                engine.healSpellThreshold = healSpellThr.coerceIn(10, 95)
+                engine.isHpPotEnabled = hpPotOn
+                engine.hpPotThreshold = hpPotThr.coerceIn(10, 95)
+                engine.isMpPotEnabled = mpPotOn
+                engine.mpPotThreshold = mpPotThr.coerceIn(10, 95)
+                engine.isLowHpAlertEnabled = lowHpAlertOn
+                engine.lowHpAlertThreshold = lowHpAlertThr.coerceIn(10, 80)
+
+                val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                prefs.edit()
+                    .putInt("heal_spell_thr", engine.healSpellThreshold)
+                    .putInt("hp_pot_thr", engine.hpPotThreshold)
+                    .putInt("mp_pot_thr", engine.mpPotThreshold)
+                    .putInt("low_hp_alert_thr", engine.lowHpAlertThreshold)
+                    .putBoolean("low_hp_alert_on", engine.isLowHpAlertEnabled)
+                    .apply()
+
+                if (isAnyFeatureActive()) ensureLoopRunning() else stopLoopIfIdle()
             }
         }
 
@@ -362,13 +504,13 @@ class BotService : AccessibilityService() {
                 val view = hudWebView ?: return@post
                 val dm = resources.displayMetrics
 
-                val minW = dp(205)
+                val minW = dp(215)
                 val maxW = (dm.widthPixels * 0.90f).toInt().coerceAtLeast(minW)
                 val newW = (params.width + dw).coerceIn(minW, maxW)
                 params.width = newW
 
                 if (!isMinimized) {
-                    val minH = dp(95)
+                    val minH = dp(110)
                     val maxH = (dm.heightPixels * 0.90f).toInt().coerceAtLeast(minH)
                     val newH = (params.height + dh).coerceIn(minH, maxH)
                     params.height = newH
@@ -397,7 +539,7 @@ class BotService : AccessibilityService() {
                     params.height = dp(38)
                 } else {
                     val dm = resources.displayMetrics
-                    val fallback = dp(265).coerceAtMost((dm.heightPixels * 0.74f).toInt())
+                    val fallback = dp(295).coerceAtMost((dm.heightPixels * 0.78f).toInt())
                     params.height = if (expandedHeightPx > dp(50)) expandedHeightPx else fallback
                 }
                 val dm = resources.displayMetrics
@@ -445,6 +587,14 @@ class BotService : AccessibilityService() {
         }
 
         @JavascriptInterface
+        fun toggleAutoAtk(enabled: Boolean) {
+            mainHandler.post {
+                engine.setAutoAtk(enabled)
+                if (enabled) ensureLoopRunning() else stopLoopIfIdle()
+            }
+        }
+
+        @JavascriptInterface
         fun togglePause(paused: Boolean) {
             mainHandler.post {
                 engine.setPaused(paused)
@@ -460,6 +610,81 @@ class BotService : AccessibilityService() {
         @JavascriptInterface
         fun startPointCalibration(pointName: String) {
             openCalibrationOverlay(pointName)
+        }
+
+        @JavascriptInterface
+        fun pickWaypoint() {
+            openWaypointPickerOverlay()
+        }
+
+        @JavascriptInterface
+        fun setHudFocusable(focusable: Boolean) {
+            mainHandler.post {
+                val params = hudParams ?: return@post
+                val view = hudWebView ?: return@post
+                params.flags = if (focusable) {
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                } else {
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                }
+                runCatching { windowManager.updateViewLayout(view, params) }
+            }
+        }
+
+        @JavascriptInterface
+        fun saveHunt(name: String, pointsJson: String) {
+            mainHandler.post {
+                runCatching {
+                    val root = JSONObject(getSavedHuntsJson())
+                    root.put(name, JSONArray(pointsJson))
+                    saveHuntsJson(root.toString())
+                    evalJs("refreshHuntsList(${JSONObject.quote(root.toString())}, ${JSONObject.quote(name)})")
+                    evalJs("updateBestiaryStatus('Hunt $name salva!')")
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun deleteHunt(name: String) {
+            mainHandler.post {
+                runCatching {
+                    val root = JSONObject(getSavedHuntsJson())
+                    root.remove(name)
+                    saveHuntsJson(root.toString())
+                    evalJs("refreshHuntsList(${JSONObject.quote(root.toString())}, '')")
+                    evalJs("updateBestiaryStatus('Hunt removida')")
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun requestHuntsList() {
+            mainHandler.post {
+                val json = getSavedHuntsJson()
+                evalJs("refreshHuntsList(${JSONObject.quote(json)}, '')")
+            }
+        }
+
+        @JavascriptInterface
+        fun toggleWaypoints(enabled: Boolean, pointsJson: String) {
+            mainHandler.post {
+                if (enabled) {
+                    val list = mutableListOf<PointF>()
+                    runCatching {
+                        val arr = JSONArray(pointsJson)
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.getJSONObject(i)
+                            list.add(PointF(obj.getDouble("x").toFloat(), obj.getDouble("y").toFloat()))
+                        }
+                    }
+                    engine.loadWaypoints(list)
+                    engine.setWaypointsEnabled(true)
+                    if (engine.isWaypointsEnabled) ensureLoopRunning()
+                } else {
+                    engine.setWaypointsEnabled(false)
+                    stopLoopIfIdle()
+                }
+            }
         }
     }
 }
