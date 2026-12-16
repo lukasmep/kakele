@@ -4,6 +4,8 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.res.Configuration
+import android.os.Build
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Path
@@ -112,6 +114,19 @@ class BotService : AccessibilityService() {
         }
     }
 
+    // Mantém o WebView do HUD sempre acordado no HyperOS/MIUI quando o Kakele está em primeiro plano
+    private val hudKeepAlive: Runnable = object : Runnable {
+        override fun run() {
+            val wv = hudWebView ?: return
+            runCatching {
+                wv.onResume()
+                wv.resumeTimers()
+                wv.postInvalidate()
+            }
+            mainHandler.postDelayed(this, 3500L)
+        }
+    }
+
     private fun isAnyFeatureActive(): Boolean {
         return !engine.isPaused && (
             engine.isRunning ||
@@ -132,6 +147,30 @@ class BotService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        mainHandler.post {
+            val view = hudWebView ?: return@post
+            val params = hudParams ?: return@post
+            val dm = resources.displayMetrics
+            params.width = params.width.coerceIn(dp(220), (dm.widthPixels * 0.92f).toInt().coerceAtLeast(dp(220)))
+            if (!isMinimized) {
+                params.height = params.height.coerceIn(dp(120), (dm.heightPixels * 0.90f).toInt().coerceAtLeast(dp(120)))
+                expandedHeightPx = params.height
+            }
+            val maxX = (dm.widthPixels - params.width).coerceAtLeast(0)
+            val maxY = (dm.heightPixels - params.height).coerceAtLeast(0)
+            params.x = params.x.coerceIn(0, maxX)
+            params.y = params.y.coerceIn(0, maxY)
+            runCatching {
+                windowManager.updateViewLayout(view, params)
+                view.onResume()
+                view.resumeTimers()
+                view.invalidate()
+            }
+        }
+    }
 
     override fun onInterrupt() {
         stopAllInternal()
@@ -373,8 +412,16 @@ class BotService : AccessibilityService() {
         engine.isMpPotEnabled = false
     }
 
-    private fun ensureLoopRunning() {
-        if (!isLoopActive) {
+    private fun autoUnpauseIfNeeded() {
+        if (engine.isPaused) {
+            engine.setPaused(false)
+            evalJs("syncPauseUi(false)")
+        }
+    }
+
+    private fun ensureLoopRunning(forceRestart: Boolean = false) {
+        if (engine.isPaused || isCalibrating) return
+        if (!isLoopActive || forceRestart) {
             captureIntervalMs = 350L
             isLoopActive = true
             mainHandler.removeCallbacks(frameLoop)
@@ -403,6 +450,7 @@ class BotService : AccessibilityService() {
 
     private fun hideHudSafe() {
         mainHandler.post {
+            mainHandler.removeCallbacks(hudKeepAlive)
             stopAllInternal()
             hudWebView?.let {
                 runCatching { windowManager.removeView(it) }
@@ -414,39 +462,58 @@ class BotService : AccessibilityService() {
         }
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
+    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     private fun showHud() {
         val webView = WebView(this).apply {
             settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
             setBackgroundColor(Color.TRANSPARENT)
             isVerticalScrollBarEnabled = false
             isHorizontalScrollBarEnabled = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+            }
+            setOnTouchListener { v, event ->
+                if (event.action == MotionEvent.ACTION_DOWN) {
+                    (v as? WebView)?.let { wv ->
+                        wv.onResume()
+                        wv.resumeTimers()
+                    }
+                }
+                false
+            }
             addJavascriptInterface(AndroidBridge(), "AndroidBridge")
             loadUrl("file:///android_asset/hud.html")
+            onResume()
+            resumeTimers()
         }
 
         val dm = resources.displayMetrics
-        val initW = dp(265).coerceAtMost((dm.widthPixels * 0.52f).toInt())
-        val initH = dp(295).coerceAtMost((dm.heightPixels * 0.78f).toInt())
+        val initW = dp(285).coerceAtMost((dm.widthPixels * 0.56f).toInt())
+        val initH = dp(268).coerceAtMost((dm.heightPixels * 0.78f).toInt())
         expandedHeightPx = initH
 
-        val startX = (dm.widthPixels * 0.27f).toInt().coerceAtMost((dm.widthPixels - initW).coerceAtLeast(0))
+        val startX = (dm.widthPixels * 0.24f).toInt().coerceAtMost((dm.widthPixels - initW).coerceAtLeast(0))
 
         val params = WindowManager.LayoutParams(
             initW,
             initH,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             x = startX
-            y = dp(8)
+            y = dp(10)
         }
 
         hudWebView = webView
         hudParams = params
         windowManager.addView(webView, params)
+        mainHandler.removeCallbacks(hudKeepAlive)
+        mainHandler.postDelayed(hudKeepAlive, 3500L)
     }
 
     private fun captureAndProcess() {
@@ -652,7 +719,8 @@ class BotService : AccessibilityService() {
                     .putBoolean("low_hp_alert_on", engine.isLowHpAlertEnabled)
                     .apply()
 
-                if (isAnyFeatureActive()) ensureLoopRunning() else stopLoopIfIdle()
+                if (healSpellOn || hpPotOn || mpPotOn || lowHpAlertOn) autoUnpauseIfNeeded()
+                if (isAnyFeatureActive()) ensureLoopRunning(forceRestart = true) else stopLoopIfIdle()
             }
         }
 
@@ -730,8 +798,9 @@ class BotService : AccessibilityService() {
         @JavascriptInterface
         fun startBestiary(goal: Int) {
             mainHandler.post {
+                autoUnpauseIfNeeded()
                 engine.start(goal)
-                ensureLoopRunning()
+                ensureLoopRunning(forceRestart = true)
             }
         }
 
@@ -746,24 +815,27 @@ class BotService : AccessibilityService() {
         @JavascriptInterface
         fun toggleHur(enabled: Boolean) {
             mainHandler.post {
+                if (enabled) autoUnpauseIfNeeded()
                 engine.setAutoHur(enabled)
-                if (enabled) ensureLoopRunning() else stopLoopIfIdle()
+                if (enabled) ensureLoopRunning(forceRestart = true) else stopLoopIfIdle()
             }
         }
 
         @JavascriptInterface
         fun toggleAtkS(enabled: Boolean) {
             mainHandler.post {
+                if (enabled) autoUnpauseIfNeeded()
                 engine.setAutoAtkS(enabled)
-                if (enabled) ensureLoopRunning() else stopLoopIfIdle()
+                if (enabled) ensureLoopRunning(forceRestart = true) else stopLoopIfIdle()
             }
         }
 
         @JavascriptInterface
         fun toggleAutoAtk(enabled: Boolean) {
             mainHandler.post {
+                if (enabled) autoUnpauseIfNeeded()
                 engine.setAutoAtk(enabled)
-                if (enabled) ensureLoopRunning() else stopLoopIfIdle()
+                if (enabled) ensureLoopRunning(forceRestart = true) else stopLoopIfIdle()
             }
         }
 
@@ -778,7 +850,8 @@ class BotService : AccessibilityService() {
                     mainHandler.removeCallbacksAndMessages(tapToken)
                     evalJs("updateBestiaryStatus('Bot Pausado')")
                 } else if (isAnyFeatureActive()) {
-                    ensureLoopRunning()
+                    isLoopActive = false
+                    ensureLoopRunning(forceRestart = true)
                 }
             }
         }
@@ -811,9 +884,11 @@ class BotService : AccessibilityService() {
                 val params = hudParams ?: return@post
                 val view = hudWebView ?: return@post
                 params.flags = if (focusable) {
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                 } else {
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                 }
                 runCatching { windowManager.updateViewLayout(view, params) }
             }
@@ -873,9 +948,10 @@ class BotService : AccessibilityService() {
                             }
                         }
                     }
+                    autoUnpauseIfNeeded()
                     engine.loadMinimapWaypoints(list)
                     engine.setWaypointsEnabled(true)
-                    if (engine.isWaypointsEnabled) ensureLoopRunning()
+                    if (engine.isWaypointsEnabled) ensureLoopRunning(forceRestart = true)
                 } else {
                     engine.setWaypointsEnabled(false)
                     stopLoopIfIdle()

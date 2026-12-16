@@ -153,6 +153,9 @@ class BestiaryEngine(
     private var wpStartedAt = 0L
     private var wpNotFoundCount = 0
     private var wpStuckFrames = 0
+    private var wpInitialized = false
+    private var lastWpDirX = 0f
+    private var lastWpDirY = 0f
     private val mmGrid = 10
 
     private val ignoredSpots = mutableListOf<IgnoredSpot>()
@@ -528,6 +531,9 @@ class BestiaryEngine(
         wpStartedAt = 0L
         wpNotFoundCount = 0
         wpStuckFrames = 0
+        wpInitialized = false
+        lastWpDirX = 0f
+        lastWpDirY = 0f
     }
 
     fun setWaypointsEnabled(enabled: Boolean) {
@@ -536,6 +542,7 @@ class BestiaryEngine(
         wpStartedAt = System.currentTimeMillis()
         wpNotFoundCount = 0
         wpStuckFrames = 0
+        wpInitialized = false
         if (enabled) {
             if (activeWaypoints.isEmpty()) {
                 waypointsEnabledFlag = false
@@ -681,7 +688,7 @@ class BestiaryEngine(
             lastPatrolVecX = 0f; lastPatrolVecY = 0f
         }
 
-        val chaseOn = isChaseModeActive(frame)
+        val chaseOn = if (chaseButton.x > 0f && chaseButton.y > 0f) isChaseModeActive(frame) else true
         val allPigs = findAllPigs(frame, charX, charY, tileSize)
         val lockedPig = allPigs.firstOrNull { it.isLocked }
 
@@ -974,7 +981,8 @@ class BestiaryEngine(
         tileSize: Float,
         cameraMoved: Boolean
     ) {
-        val chaseOn = isChaseModeActive(frame)
+        val hasChaseCalibrated = chaseButton.x > 0f && chaseButton.y > 0f
+        val chaseOn = if (hasChaseCalibrated) isChaseModeActive(frame) else false
         val lockedTarget = findAnyLockedTarget(frame, charX, charY, tileSize)
 
         if (lockedTarget != null) {
@@ -982,7 +990,8 @@ class BestiaryEngine(
             lastAnyLockedDist = lockedTarget.dist
             noAnyTargetSince = 0L
 
-            if (!chaseOn && now - lastChaseTapTime >= 2200L && canTap(now)) {
+            // Só clica no Botão Perseguir se ele estiver calibrado (evita abrir a Loja do Jogo!)
+            if (hasChaseCalibrated && !chaseOn && now - lastChaseTapTime >= 2200L && canTap(now)) {
                 tapChaseButton(frame, now)
                 onStatusChanged("Auto Atk: ligando Perseguir...")
                 return
@@ -1000,6 +1009,15 @@ class BestiaryEngine(
             }
             if (lockedTarget.dist < bestAnyDist) {
                 bestAnyDist = lockedTarget.dist
+            }
+
+            // Se Perseguir não está calibrado e o boneco está parado longe do alvo, clica no alvo para andar até ele
+            if (!hasChaseCalibrated && now - lastProgressTime > 900L && now - lastAutoAtkTapTime >= 900L && canTap(now)) {
+                tapMap(now, lockedTarget.x, lockedTarget.y, jitter = 3f)
+                lastAutoAtkTapTime = now
+                lastProgressTime = now
+                onStatusChanged("Auto Atk: indo até alvo (calibre Perseguir)")
+                return
             }
 
             if (now - lastAnyProgressTime > 2600L && canTap(now)) {
@@ -1027,7 +1045,7 @@ class BestiaryEngine(
             hadAnyLockedTarget = false
         }
 
-        if (!chaseOn && now - lastChaseTapTime >= 2200L && canTap(now)) {
+        if (hasChaseCalibrated && !chaseOn && now - lastChaseTapTime >= 2200L && canTap(now)) {
             tapChaseButton(frame, now)
             onStatusChanged("Auto Atk: ligando Perseguir...")
             return
@@ -1209,8 +1227,9 @@ class BestiaryEngine(
 
     /**
      * Executa o percurso de Waypoints por posição exata no Minimapa (estilo ElfBot NG):
-     * Localiza a digital do ponto salvo no minimapa atual e guia o boneco pelo Touchpad
-     * até centralizar exatamente no pixel salvo.
+     * 1) Ao ligar, detecta automaticamente em qual WP da Hunt você já está e mira no próximo.
+     * 2) Clica no chão na direção do WP para o próprio pathfinding do Kakele desviar de cercas/árvores.
+     * 3) Se travar, faz desvio lateral ou usa um toque curto no Touchpad.
      */
     private fun handleWaypointStep(frame: Bitmap, now: Long, cameraMoved: Boolean) {
         if (activeWaypoints.isEmpty()) return
@@ -1219,51 +1238,103 @@ class BestiaryEngine(
 
         val w = frame.width
         val h = frame.height
+        val tileSize = h * 0.0914f
+        val charX = w * 0.50f
+        val charY = h * 0.50f
         val mmCenter = getMinimapCenter(w, h)
-        val idx = currentWpIndex % activeWaypoints.size
-        val wp = activeWaypoints[idx]
-
-        if (wpStartedAt == 0L) wpStartedAt = now
-
-        // Timeout de segurança: se ficou > 16s tentando o mesmo ponto, pula para o próximo
-        if (now - wpStartedAt > 16000L) {
-            currentWpIndex = (idx + 1) % activeWaypoints.size
-            wpStartedAt = now
-            wpNotFoundCount = 0
-            wpStuckFrames = 0
-            onStatusChanged("WP ${idx + 1} ignorado (timeout)...")
-            return
-        }
 
         val patchW = (w * 0.046f).toInt().coerceIn(28, 120)
         val patchH = (h * 0.076f).toInt().coerceIn(28, 120)
         val searchHalfW = (w * 0.068f).toInt().coerceIn(44, 190)
         val searchHalfH = (h * 0.082f).toInt().coerceIn(40, 140)
+        val tolX = (w * 0.0095f).coerceAtLeast(6f)
+        val tolY = (h * 0.016f).coerceAtLeast(6f)
+
+        // Inicialização inteligente: descobre qual WP está mais perto de você agora
+        if (!wpInitialized) {
+            wpInitialized = true
+            var bestIdx = -1
+            var bestDist = Float.MAX_VALUE
+            var bestPt: PointF? = null
+            for (i in activeWaypoints.indices) {
+                val pt = findMinimapWaypoint(frame, mmCenter, patchW, patchH, searchHalfW, searchHalfH, activeWaypoints[i].tpl)
+                if (pt != null) {
+                    val d = hypot((pt.x - mmCenter.x).toDouble(), (pt.y - mmCenter.y).toDouble()).toFloat()
+                    if (d < bestDist) {
+                        bestDist = d
+                        bestIdx = i
+                        bestPt = pt
+                    }
+                }
+            }
+            if (bestIdx >= 0 && bestPt != null) {
+                val atPoint = abs(bestPt.x - mmCenter.x) <= tolX * 1.4f && abs(bestPt.y - mmCenter.y) <= tolY * 1.4f
+                currentWpIndex = if (atPoint) (bestIdx + 1) % activeWaypoints.size else bestIdx
+                wpStartedAt = now
+                onStatusChanged("WP inicial → indo ao WP ${currentWpIndex + 1}/${activeWaypoints.size}")
+            }
+        }
+
+        val idx = currentWpIndex % activeWaypoints.size
+        val wp = activeWaypoints[idx]
+        if (wpStartedAt == 0L) wpStartedAt = now
+
+        if (now - wpStartedAt > 18000L) {
+            currentWpIndex = (idx + 1) % activeWaypoints.size
+            wpStartedAt = now
+            wpNotFoundCount = 0
+            wpStuckFrames = 0
+            onStatusChanged("WP ${idx + 1} timeout → próximo...")
+            return
+        }
 
         var found = findMinimapWaypoint(frame, mmCenter, patchW, patchH, searchHalfW, searchHalfH, wp.tpl)
 
-        // Se o ponto atual saiu do minimapa (ex.: Auto Atk puxou longe), tenta achar qualquer outro ponto da Hunt
+        // Se o alvo atual não está no minimapa, tenta localizar outro WP visível da rota (priorizando o próximo)
         if (found == null) {
             wpNotFoundCount++
-            if (wpNotFoundCount >= 2 && activeWaypoints.size > 1) {
+            if (activeWaypoints.size > 1) {
                 for (offset in 1 until activeWaypoints.size) {
                     val altIdx = (idx + offset) % activeWaypoints.size
                     val altFound = findMinimapWaypoint(
                         frame, mmCenter, patchW, patchH, searchHalfW, searchHalfH, activeWaypoints[altIdx].tpl
                     )
                     if (altFound != null) {
-                        currentWpIndex = altIdx
-                        wpStartedAt = now
-                        wpNotFoundCount = 0
-                        wpStuckFrames = 0
-                        found = altFound
-                        onStatusChanged("Recuperado no WP ${altIdx + 1}/${activeWaypoints.size}!")
-                        break
+                        // Se achou um ponto onde já estamos parados, avança para o seguinte dele
+                        val atAlt = abs(altFound.x - mmCenter.x) <= tolX * 1.4f && abs(altFound.y - mmCenter.y) <= tolY * 1.4f
+                        if (atAlt) {
+                            currentWpIndex = (altIdx + 1) % activeWaypoints.size
+                            wpStartedAt = now
+                            wpNotFoundCount = 0
+                            wpStuckFrames = 0
+                            onStatusChanged("No WP ${altIdx + 1} → indo ao WP ${currentWpIndex + 1}")
+                            return
+                        } else {
+                            currentWpIndex = altIdx
+                            wpStartedAt = now
+                            wpNotFoundCount = 0
+                            wpStuckFrames = 0
+                            found = altFound
+                            onStatusChanged("Rota retomada no WP ${altIdx + 1}/${activeWaypoints.size}")
+                            break
+                        }
                     }
                 }
             }
+
             if (found == null) {
-                if (wpNotFoundCount >= 5) {
+                // Se temos uma última direção conhecida, dá um passo nela para reencontrar o caminho
+                if ((lastWpDirX != 0f || lastWpDirY != 0f) && wpNotFoundCount <= 3) {
+                    val tx = (charX + lastWpDirX * tileSize * 2.5f).coerceIn(w * 0.14f, w * 0.84f)
+                    val ty = (charY + lastWpDirY * tileSize * 2.2f).coerceIn(h * 0.14f, h * 0.80f)
+                    if (!isInsideUiExclusion(tx, ty, w, h)) {
+                        tapMap(now, tx, ty, jitter = 4f)
+                        nextWpReadyTime = now + 900L
+                        onStatusChanged("WP ${idx + 1}: procurando rota...")
+                        return
+                    }
+                }
+                if (wpNotFoundCount >= 4) {
                     currentWpIndex = (idx + 1) % activeWaypoints.size
                     wpStartedAt = now
                     wpNotFoundCount = 0
@@ -1276,10 +1347,8 @@ class BestiaryEngine(
         wpNotFoundCount = 0
         val dx = found.x - mmCenter.x
         val dy = found.y - mmCenter.y
-        val tolX = (w * 0.0085f).coerceAtLeast(5f)
-        val tolY = (h * 0.014f).coerceAtLeast(5f)
 
-        // Chegou exatamente no ponto salvo!
+        // Chegou no ponto salvo!
         if (abs(dx) <= tolX && abs(dy) <= tolY) {
             currentWpIndex = (currentWpIndex + 1) % activeWaypoints.size
             wpStartedAt = now
@@ -1291,36 +1360,63 @@ class BestiaryEngine(
 
         if (!cameraMoved) wpStuckFrames++ else wpStuckFrames = 0
 
-        // Escolhe a direção dominante; se encostou em parede/obstáculo, alterna para o eixo secundário
-        val useHorizontal = if (wpStuckFrames >= 2 && abs(dx) > tolX * 0.6f && abs(dy) > tolY * 0.6f) {
-            abs(dx) < abs(dy)
+        val distMm = hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(1f)
+        val ux = dx / distMm
+        val uy = dy / distMm
+        lastWpDirX = ux
+        lastWpDirY = uy
+
+        val arrow = when {
+            abs(ux) >= abs(uy) && ux > 0f -> "➡"
+            abs(ux) >= abs(uy) -> "⬅"
+            uy > 0f -> "⬇"
+            else -> "⬆"
+        }
+
+        // Converte o vetor do minimapa em clique no chão (pathfinding nativo do Kakele desvia de cercas!)
+        val stepTiles = (1.6f + (distMm / searchHalfW.toFloat()) * 2.2f).coerceIn(1.6f, 3.6f)
+        val angleList = if (wpStuckFrames >= 2) {
+            // Se enganchou, tenta desviar 45° para um lado ou outro
+            floatArrayOf(0.78f, -0.78f, 1.35f, -1.35f, 0f)
         } else {
-            abs(dx) >= abs(dy)
+            floatArrayOf(0f, 0.45f, -0.45f)
         }
 
-        val dir: String
-        val distRatio: Float
-        if (useHorizontal) {
-            dir = if (dx > 0f) "R" else "L"
-            distRatio = (abs(dx) / searchHalfW.toFloat()).coerceIn(0.15f, 1.0f)
+        for (ang in angleList) {
+            val cosA = kotlin.math.cos(ang.toDouble()).toFloat()
+            val sinA = kotlin.math.sin(ang.toDouble()).toFloat()
+            val rx = ux * cosA - uy * sinA
+            val ry = ux * sinA + uy * cosA
+            val tx = (charX + rx * tileSize * stepTiles).coerceIn(w * 0.14f, w * 0.84f)
+            val ty = (charY + ry * tileSize * stepTiles).coerceIn(h * 0.14f, h * 0.80f)
+            if (!isInsideUiExclusion(tx, ty, w, h) && isCleanWalkableTile(frame, tx.toInt(), ty.toInt(), preferBrown = false)) {
+                tapMap(now, tx, ty, jitter = 4f)
+                nextWpReadyTime = now + 780L
+                onStatusChanged("WP ${idx + 1}/${activeWaypoints.size}: $arrow")
+                return
+            }
+        }
+
+        // Fallback: clique direto na direção (mesmo se o chão tiver textura diferente) ou Touchpad curto
+        val fallbackX = (charX + ux * tileSize * 2.2f).coerceIn(w * 0.14f, w * 0.84f)
+        val fallbackY = (charY + uy * tileSize * 2.0f).coerceIn(h * 0.14f, h * 0.80f)
+        if (!isInsideUiExclusion(fallbackX, fallbackY, w, h) && wpStuckFrames < 3) {
+            tapMap(now, fallbackX, fallbackY, jitter = 4f)
+            nextWpReadyTime = now + 780L
+            onStatusChanged("WP ${idx + 1}/${activeWaypoints.size}: $arrow")
         } else {
-            dir = if (dy > 0f) "D" else "U"
-            distRatio = (abs(dy) / searchHalfH.toFloat()).coerceIn(0.15f, 1.0f)
+            val dir = if (abs(ux) >= abs(uy)) {
+                if (ux > 0f) "R" else "L"
+            } else {
+                if (uy > 0f) "D" else "U"
+            }
+            val pt = getTouchpadTarget(dir, w, h)
+            onTap(pt.x, pt.y, 420L)
+            lastTapTime = now
+            nextWpReadyTime = now + 680L
+            wpStuckFrames = 0
+            onStatusChanged("WP ${idx + 1}/${activeWaypoints.size}: $arrow (pad)")
         }
-
-        val durMs = (240L + (distRatio * 520L).toLong()).coerceIn(240L, 760L)
-        val pt = getTouchpadTarget(dir, w, h)
-        onTap(pt.x, pt.y, durMs)
-        lastTapTime = now
-        nextWpReadyTime = now + durMs + 220L
-
-        val arrow = when (dir) {
-            "U" -> "⬆"
-            "D" -> "⬇"
-            "L" -> "⬅"
-            else -> "➡"
-        }
-        onStatusChanged("WP ${idx + 1}/${activeWaypoints.size}: $arrow")
     }
 
     /**
