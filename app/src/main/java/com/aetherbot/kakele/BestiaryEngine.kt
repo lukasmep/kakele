@@ -43,7 +43,13 @@ class BestiaryEngine(
         val untilMs: Long
     )
 
+    data class MinimapWaypoint(
+        val label: String,
+        val tpl: IntArray // 10x10 = 100 pixels do recorte do minimapa
+    )
+
     var isRunning = false
+    @Volatile
     private var pausedFlag = false
     val isPaused: Boolean
         get() = pausedFlag
@@ -76,6 +82,8 @@ class BestiaryEngine(
     var healSpellButton = PointF(0f, 0f)
     var hpPotButton = PointF(0f, 0f)
     var mpPotButton = PointF(0f, 0f)
+    var touchpadCenter = PointF(0f, 0f)
+    var minimapCenter = PointF(0f, 0f)
 
     // Reconhecimento por imagem (12x12 pixels do miolo do ícone)
     private val iconTemplates = mutableMapOf<String, IntArray>()
@@ -138,12 +146,14 @@ class BestiaryEngine(
     private var lastAutoAtkTapTime = 0L
     private var noAnyTargetSince = 0L
 
-    // Waypoints estilo ElfBot NG (lista de pontos no mapa grande)
-    private val activeWaypoints = mutableListOf<PointF>()
+    // Waypoints por posição exata no Minimapa (estilo "Stand" do ElfBot NG)
+    private val activeWaypoints = mutableListOf<MinimapWaypoint>()
     private var currentWpIndex = 0
-    private var wpStep = 0
-    private var wpStepTime = 0L
-    private var wpStillFrames = 0
+    private var nextWpReadyTime = 0L
+    private var wpStartedAt = 0L
+    private var wpNotFoundCount = 0
+    private var wpStuckFrames = 0
+    private val mmGrid = 10
 
     private val ignoredSpots = mutableListOf<IgnoredSpot>()
 
@@ -227,7 +237,7 @@ class BestiaryEngine(
             // 1) Checagem instantânea na última posição conhecida
             if (current.x > 0f && current.y > 0f) {
                 val mad = computeTemplateMad(frame, current.x.toInt(), current.y.toInt(), patchSize, template)
-                if (mad < 28f) {
+                if (mad < 34f) {
                     return current
                 }
             }
@@ -323,10 +333,54 @@ class BestiaryEngine(
     ): PointF? {
         val w = frame.width
         val h = frame.height
+        val pixels = IntArray(w * h)
+        frame.getPixels(pixels, 0, w, 0, 0, w, h)
+
         val margin = patchSize / 2 + 4
+        val half = patchSize / 2
+        val stepF = patchSize.toFloat() / templateGrid.toFloat()
         val step = 12
 
-        var bestMad = 28f
+        fun coarseFromBuf(cx: Int, cy: Int): Float {
+            val x0 = cx - half
+            val y0 = cy - half
+            var diff = 0L
+            for (gy in intArrayOf(2, 6, 9)) {
+                val py = (y0 + (gy + 0.5f) * stepF).toInt().coerceIn(0, h - 1)
+                val rowOff = py * w
+                for (gx in intArrayOf(2, 6, 9)) {
+                    val px = (x0 + (gx + 0.5f) * stepF).toInt().coerceIn(0, w - 1)
+                    val p = pixels[rowOff + px]
+                    val t = template[gy * templateGrid + gx]
+                    diff += abs(((p shr 16) and 0xFF) - ((t shr 16) and 0xFF)) +
+                        abs(((p shr 8) and 0xFF) - ((t shr 8) and 0xFF)) +
+                        abs((p and 0xFF) - (t and 0xFF))
+                }
+            }
+            return diff.toFloat() / 27f
+        }
+
+        fun fullFromBuf(cx: Int, cy: Int): Float {
+            val x0 = cx - half
+            val y0 = cy - half
+            var diff = 0L
+            var idx = 0
+            for (gy in 0 until templateGrid) {
+                val py = (y0 + (gy + 0.5f) * stepF).toInt().coerceIn(0, h - 1)
+                val rowOff = py * w
+                for (gx in 0 until templateGrid) {
+                    val px = (x0 + (gx + 0.5f) * stepF).toInt().coerceIn(0, w - 1)
+                    val p = pixels[rowOff + px]
+                    val t = template[idx++]
+                    diff += abs(((p shr 16) and 0xFF) - ((t shr 16) and 0xFF)) +
+                        abs(((p shr 8) and 0xFF) - ((t shr 8) and 0xFF)) +
+                        abs((p and 0xFF) - (t and 0xFF))
+                }
+            }
+            return diff.toFloat() / (templateGrid * templateGrid * 3f)
+        }
+
+        var bestMad = 34f
         var bestX = -1
         var bestY = -1
 
@@ -334,9 +388,8 @@ class BestiaryEngine(
         while (y < h - margin) {
             var x = margin
             while (x < w - margin) {
-                val coarse = computeCoarseMad(frame, x, y, patchSize, template)
-                if (coarse < 36f) {
-                    val full = computeTemplateMad(frame, x, y, patchSize, template)
+                if (coarseFromBuf(x, y) < 44f) {
+                    val full = fullFromBuf(x, y)
                     if (full < bestMad) {
                         bestMad = full
                         bestX = x
@@ -350,14 +403,13 @@ class BestiaryEngine(
 
         if (bestX < 0) return null
 
-        // Refinamento local (+/- 8px com passo 4) para acertar o centro exato do ícone
         var refinedX = bestX
         var refinedY = bestY
         for (dy in -8..8 step 4) {
             for (dx in -8..8 step 4) {
-                val nx = bestX + dx
-                val ny = bestY + dy
-                val mad = computeTemplateMad(frame, nx, ny, patchSize, template)
+                val nx = (bestX + dx).coerceIn(margin, w - margin - 1)
+                val ny = (bestY + dy).coerceIn(margin, h - margin - 1)
+                val mad = fullFromBuf(nx, ny)
                 if (mad < bestMad) {
                     bestMad = mad
                     refinedX = nx
@@ -427,7 +479,7 @@ class BestiaryEngine(
             lastPigAttackTime = now
             lastAnyProgressTime = now
             returnViaMapStep = 0
-            wpStep = 0
+            nextWpReadyTime = 0L
             onStatusChanged("Retomando...")
         }
     }
@@ -468,28 +520,78 @@ class BestiaryEngine(
         }
     }
 
-    fun loadWaypoints(points: List<PointF>) {
+    fun loadMinimapWaypoints(wps: List<MinimapWaypoint>) {
         activeWaypoints.clear()
-        activeWaypoints.addAll(points)
+        activeWaypoints.addAll(wps)
         currentWpIndex = 0
-        wpStep = 0
-        wpStillFrames = 0
+        nextWpReadyTime = 0L
+        wpStartedAt = 0L
+        wpNotFoundCount = 0
+        wpStuckFrames = 0
     }
 
     fun setWaypointsEnabled(enabled: Boolean) {
         waypointsEnabledFlag = enabled
-        wpStep = 0
-        wpStillFrames = 0
-        wpStepTime = 0L
+        nextWpReadyTime = 0L
+        wpStartedAt = System.currentTimeMillis()
+        wpNotFoundCount = 0
+        wpStuckFrames = 0
         if (enabled) {
             if (activeWaypoints.isEmpty()) {
                 waypointsEnabledFlag = false
-                onStatusChanged("Nenhum waypoint na Hunt!")
+                onStatusChanged("Nenhuma posição na Hunt!")
             } else {
-                onStatusChanged("Waypoints ON (${activeWaypoints.size} pts)")
+                onStatusChanged("Waypoints ON (${activeWaypoints.size} pontos)")
             }
         } else if (!isRunning && !isAutoAtkEnabled) {
             onStatusChanged("Parado")
+        }
+    }
+
+    fun getMinimapCenter(screenW: Int, screenH: Int): PointF {
+        val cx = if (minimapCenter.x > 0f) minimapCenter.x else screenW * 0.9235f
+        val cy = if (minimapCenter.y > 0f) minimapCenter.y else screenH * 0.211f
+        return PointF(cx, cy)
+    }
+
+    /**
+     * Captura a "digital visual" (10x10 pixels) do terreno ao redor do personagem no minimapa.
+     * Usado ao clicar em "📍 Salvar Posição".
+     */
+    fun extractMinimapTemplate(frame: Bitmap): IntArray? {
+        val w = frame.width
+        val h = frame.height
+        val center = getMinimapCenter(w, h)
+        val patchW = (w * 0.046f).toInt().coerceIn(28, 120)
+        val patchH = (h * 0.076f).toInt().coerceIn(28, 120)
+        val x0 = center.x.toInt() - patchW / 2
+        val y0 = center.y.toInt() - patchH / 2
+        if (x0 < 0 || y0 < 0 || x0 + patchW >= w || y0 + patchH >= h) return null
+
+        val out = IntArray(mmGrid * mmGrid)
+        val stepX = patchW.toFloat() / mmGrid.toFloat()
+        val stepY = patchH.toFloat() / mmGrid.toFloat()
+        var idx = 0
+        for (gy in 0 until mmGrid) {
+            val py = (y0 + (gy + 0.5f) * stepY).toInt().coerceIn(0, h - 1)
+            for (gx in 0 until mmGrid) {
+                val px = (x0 + (gx + 0.5f) * stepX).toInt().coerceIn(0, w - 1)
+                out[idx++] = frame.getPixel(px, py)
+            }
+        }
+        return out
+    }
+
+    fun getTouchpadTarget(dir: String, screenW: Int, screenH: Int): PointF {
+        val cx = if (touchpadCenter.x > 0f) touchpadCenter.x else screenW * 0.125f
+        val cy = if (touchpadCenter.y > 0f) touchpadCenter.y else screenH * 0.705f
+        val offset = screenH * 0.075f
+        return when (dir) {
+            "U" -> PointF(cx, (cy - offset).coerceAtLeast(10f))
+            "D" -> PointF(cx, (cy + offset).coerceAtMost(screenH - 10f))
+            "L" -> PointF((cx - offset).coerceAtLeast(10f), cy)
+            "R" -> PointF((cx + offset).coerceAtMost(screenW - 10f), cy)
+            else -> PointF(cx, cy)
         }
     }
 
@@ -551,12 +653,6 @@ class BestiaryEngine(
         val currSig = captureFrameSignature(frame)
         val cameraMoved = prevFrameSig?.let { hasCameraMoved(it, currSig) } ?: true
         prevFrameSig = currSig
-
-        // Se está no meio de abrir o mapa para clicar no próximo Waypoint, conclui o clique antes
-        if (isWaypointsEnabled && wpStep == 1) {
-            handleWaypointStep(frame, now, cameraMoved = false)
-            return
-        }
 
         // Modo Auto Atk (ataca todos os targets próximos) quando o Bestiário: Porco não está ativo
         if (isAutoAtkEnabled && !isRunning) {
@@ -867,6 +963,8 @@ class BestiaryEngine(
 
     /**
      * Auto Atk: ataca automaticamente todos os targets próximos na tela (qualquer criatura).
+     * Funciona com ou sem Botão Perseguir calibrado, detectando barras de vida reais do Kakele
+     * e usando o botão de Ataque (espada azul) como apoio.
      */
     private fun processAutoAtkFrame(
         frame: Bitmap,
@@ -876,7 +974,8 @@ class BestiaryEngine(
         tileSize: Float,
         cameraMoved: Boolean
     ) {
-        val chaseOn = isChaseModeActive(frame)
+        val hasChaseCalibrated = chaseButton.x > 0f && chaseButton.y > 0f
+        val chaseOn = if (hasChaseCalibrated) isChaseModeActive(frame) else true
         val lockedTarget = findAnyLockedTarget(frame, charX, charY, tileSize)
 
         if (lockedTarget != null) {
@@ -884,7 +983,7 @@ class BestiaryEngine(
             lastAnyLockedDist = lockedTarget.dist
             noAnyTargetSince = 0L
 
-            if (!chaseOn && now - lastChaseTapTime >= 2200L && canTap(now)) {
+            if (hasChaseCalibrated && !chaseOn && now - lastChaseTapTime >= 2200L && canTap(now)) {
                 tapChaseButton(frame, now)
                 onStatusChanged("Auto Atk: ligando Perseguir...")
                 return
@@ -893,7 +992,7 @@ class BestiaryEngine(
             if (lockedTarget.dist <= tileSize * 1.65f) {
                 lastAnyProgressTime = now
                 bestAnyDist = lockedTarget.dist
-                onStatusChanged("Auto Atk: atacando alvo...")
+                onStatusChanged("Auto Atk: atacando alvo!")
                 return
             }
 
@@ -904,7 +1003,7 @@ class BestiaryEngine(
                 bestAnyDist = lockedTarget.dist
             }
 
-            if (now - lastAnyProgressTime > 2800L && canTap(now)) {
+            if (now - lastAnyProgressTime > 2600L && canTap(now)) {
                 hadAnyLockedTarget = false
                 lastAnyProgressTime = now
                 bestAnyDist = Float.MAX_VALUE
@@ -918,7 +1017,7 @@ class BestiaryEngine(
             return
         }
 
-        if (now - lastAutoAtkTapTime < 380L) return
+        if (now - lastAutoAtkTapTime < 350L) return
 
         if (hadAnyLockedTarget && lastAnyLockedDist <= tileSize * 3.0f) {
             hadAnyLockedTarget = false
@@ -929,7 +1028,7 @@ class BestiaryEngine(
             hadAnyLockedTarget = false
         }
 
-        if (!chaseOn && now - lastChaseTapTime >= 2200L && canTap(now)) {
+        if (hasChaseCalibrated && !chaseOn && now - lastChaseTapTime >= 2200L && canTap(now)) {
             tapChaseButton(frame, now)
             onStatusChanged("Auto Atk: ligando Perseguir...")
             return
@@ -946,19 +1045,20 @@ class BestiaryEngine(
             return
         }
 
-        if (now - lastAutoAtkTapTime >= 900L && canTap(now)) {
+        // Fallback: aciona a espada azul (Botão Ataque) para puxar qualquer alvo próximo
+        if (now - lastAutoAtkTapTime >= 850L && canTap(now)) {
             tapAttackTargetButton(frame, now)
             lastAutoAtkTapTime = now
             lastAnyProgressTime = now
             bestAnyDist = Float.MAX_VALUE
             if (noAnyTargetSince == 0L) noAnyTargetSince = now
-            onStatusChanged("Auto Atk: buscando próximo...")
+            onStatusChanged("Auto Atk: buscando alvo...")
             return
         }
 
         if (isWaypointsEnabled && activeWaypoints.isNotEmpty()) {
             if (noAnyTargetSince == 0L) noAnyTargetSince = now
-            if (now - noAnyTargetSince >= 2200L) {
+            if (now - noAnyTargetSince >= 1800L) {
                 handleWaypointStep(frame, now, cameraMoved)
             }
         }
@@ -978,7 +1078,9 @@ class BestiaryEngine(
         val endY = (h * 0.86f).toInt()
 
         var best: AnyTarget? = null
-        val step = 10
+        val step = (tileSize * 0.14f).toInt().coerceIn(6, 12)
+        val edgeSpan = (tileSize * 0.30f).toInt().coerceIn(10, 28)
+        val edgeStep = (edgeSpan / 5).coerceAtLeast(2)
 
         var y = startY
         while (y < endY) {
@@ -987,11 +1089,13 @@ class BestiaryEngine(
                 if (!isInsideUiExclusion(x.toFloat(), y.toFloat(), w, h)) {
                     if (isTargetRed(bitmap.getPixel(x, y))) {
                         var horiz = 0
-                        for (dx in -20..20 step 4) {
+                        var dx = -edgeSpan
+                        while (dx <= edgeSpan) {
                             val px = (x + dx).coerceIn(0, w - 1)
                             if (isTargetRed(bitmap.getPixel(px, y))) horiz++
+                            dx += edgeStep
                         }
-                        if (horiz >= 7) {
+                        if (horiz >= 6) {
                             val cx = x.toFloat()
                             val cy = (y - tileSize * 0.45f).coerceIn(h * 0.06f, h * 0.85f)
                             val dist = hypot((cx - charX).toDouble(), (cy - charY).toDouble()).toFloat()
@@ -1010,6 +1114,10 @@ class BestiaryEngine(
         return best
     }
 
+    /**
+     * Detecta qualquer criatura próxima na tela pela barra de vida / nome verde-vivo,
+     * amarelo ou vermelho do Kakele, escalando automaticamente pela resolução (tileSize).
+     */
     private fun findNearestCreatureByHpBar(
         bitmap: Bitmap,
         charX: Float,
@@ -1023,12 +1131,16 @@ class BestiaryEngine(
 
         val startX = (charX.toInt() - radiusX).coerceAtLeast((w * 0.08f).toInt())
         val endX = (charX.toInt() + radiusX).coerceAtMost((w * 0.88f).toInt())
-        val startY = (charY.toInt() - radiusY).coerceAtLeast((h * 0.06f).toInt())
-        val endY = (charY.toInt() + radiusY).coerceAtMost((h * 0.84f).toInt())
+        val startY = (charY.toInt() - radiusY).coerceAtLeast((h * 0.14f).toInt())
+        val endY = (charY.toInt() + radiusY).coerceAtMost((h * 0.82f).toInt())
+
+        val stepY = (tileSize * 0.06f).toInt().coerceIn(3, 6)
+        val stepX = (tileSize * 0.09f).toInt().coerceIn(4, 10)
+        val halfBar = (tileSize * 0.22f).toInt().coerceIn(8, 26)
+        val barStep = (halfBar / 4).coerceAtLeast(2)
+        val outlineOff = (tileSize * 0.07f).toInt().coerceIn(2, 7)
 
         var best: AnyTarget? = null
-        val stepY = 5
-        val stepX = 8
 
         var y = startY
         while (y < endY) {
@@ -1037,21 +1149,27 @@ class BestiaryEngine(
                 if (!isInsideUiExclusion(x.toFloat(), y.toFloat(), w, h)) {
                     val p = bitmap.getPixel(x, y)
                     if (isMonsterHpBarPixel(p)) {
-                        var barLen = 0
-                        for (dx in -14..14 step 4) {
+                        var barHits = 0
+                        var dx = -halfBar
+                        while (dx <= halfBar) {
                             val px = (x + dx).coerceIn(0, w - 1)
-                            if (isMonsterHpBarPixel(bitmap.getPixel(px, y))) barLen++
+                            if (isMonsterHpBarPixel(bitmap.getPixel(px, y))) barHits++
+                            dx += barStep
                         }
-                        if (barLen >= 6) {
-                            val topDark = isDarkOutline(bitmap.getPixel(x, (y - 5).coerceAtLeast(0))) ||
-                                isDarkOutline(bitmap.getPixel(x, (y - 3).coerceAtLeast(0)))
-                            val botDark = isDarkOutline(bitmap.getPixel(x, (y + 5).coerceAtMost(h - 1))) ||
-                                isDarkOutline(bitmap.getPixel(x, (y + 3).coerceAtMost(h - 1)))
+                        if (barHits >= 5) {
+                            val topDark = isDarkOutline(bitmap.getPixel(x, (y - outlineOff).coerceAtLeast(0))) ||
+                                isDarkOutline(bitmap.getPixel(x, (y - 2).coerceAtLeast(0)))
+                            val botDark = isDarkOutline(bitmap.getPixel(x, (y + outlineOff).coerceAtMost(h - 1))) ||
+                                isDarkOutline(bitmap.getPixel(x, (y + 2).coerceAtMost(h - 1)))
                             if (topDark || botDark) {
+                                // Sprite da criatura fica ~0.60 tile abaixo da barra de vida
                                 val tx = x.toFloat()
-                                val ty = (y + tileSize * 0.62f).coerceAtMost(h * 0.85f)
+                                val ty = (y + tileSize * 0.60f).coerceAtMost(h * 0.84f)
                                 val dist = hypot((tx - charX).toDouble(), (ty - charY).toDouble()).toFloat()
-                                if (dist >= tileSize * 0.72f) {
+                                // Ignora a barra de vida do próprio personagem no centro da tela
+                                val isPlayerBar = abs(tx - charX) < tileSize * 0.75f &&
+                                    y < charY && y > charY - tileSize * 1.45f
+                                if (!isPlayerBar && dist >= tileSize * 0.65f) {
                                     if (best == null || dist < best.dist) {
                                         best = AnyTarget(tx, ty, dist, isLocked = false)
                                     }
@@ -1071,61 +1189,236 @@ class BestiaryEngine(
         val r = Color.red(pixel)
         val g = Color.green(pixel)
         val b = Color.blue(pixel)
-        val brightHpGreen = g > 215 && r < 65 && b < 65
-        val brightHpRed = r > 215 && g < 45 && b < 45
-        val brightHpYellow = r > 220 && g > 200 && b < 45
+        // Verde vivo real da barra de vida do Kakele (~RGB 25,200,23 — não confunde com grama)
+        val brightHpGreen = g >= 165 && r <= 60 && b <= 60 && (g - r) >= 115 && (g - b) >= 115
+        // Vermelho puro de barra de vida baixa
+        val brightHpRed = r >= 195 && g <= 50 && b <= 50 && (r - g) >= 135
+        // Amarelo puro de barra de vida média
+        val brightHpYellow = r >= 200 && g >= 180 && b <= 55
         return brightHpGreen || brightHpRed || brightHpYellow
     }
 
     private fun isDarkOutline(pixel: Int): Boolean {
-        return Color.red(pixel) < 40 && Color.green(pixel) < 40 && Color.blue(pixel) < 40
+        return Color.red(pixel) < 55 && Color.green(pixel) < 55 && Color.blue(pixel) < 55
     }
 
     private fun tapAttackTargetButton(frame: Bitmap, now: Long) {
-        val pt = resolveButtonPosition(frame, "attackBtn", now, 0.818f, 0.638f)
+        // Espada azul do lado direito (padrão 0.818w, 0.604h medido direto do Kakele)
+        val pt = resolveButtonPosition(frame, "attackBtn", now, 0.818f, 0.604f)
         tapUiButton(now, pt.x, pt.y)
     }
 
+    /**
+     * Executa o percurso de Waypoints por posição exata no Minimapa (estilo ElfBot NG):
+     * Localiza a digital do ponto salvo no minimapa atual e guia o boneco pelo Touchpad
+     * até centralizar exatamente no pixel salvo.
+     */
     private fun handleWaypointStep(frame: Bitmap, now: Long, cameraMoved: Boolean) {
         if (activeWaypoints.isEmpty()) return
+        if (now < nextWpReadyTime) return
+        if (!canTap(now)) return
+
+        val w = frame.width
+        val h = frame.height
+        val mmCenter = getMinimapCenter(w, h)
+        val idx = currentWpIndex % activeWaypoints.size
+        val wp = activeWaypoints[idx]
+
+        if (wpStartedAt == 0L) wpStartedAt = now
+
+        // Timeout de segurança: se ficou > 16s tentando o mesmo ponto, pula para o próximo
+        if (now - wpStartedAt > 16000L) {
+            currentWpIndex = (idx + 1) % activeWaypoints.size
+            wpStartedAt = now
+            wpNotFoundCount = 0
+            wpStuckFrames = 0
+            onStatusChanged("WP ${idx + 1} ignorado (timeout)...")
+            return
+        }
+
+        val patchW = (w * 0.046f).toInt().coerceIn(28, 120)
+        val patchH = (h * 0.076f).toInt().coerceIn(28, 120)
+        val searchHalfW = (w * 0.068f).toInt().coerceIn(44, 190)
+        val searchHalfH = (h * 0.082f).toInt().coerceIn(40, 140)
+
+        var found = findMinimapWaypoint(frame, mmCenter, patchW, patchH, searchHalfW, searchHalfH, wp.tpl)
+
+        // Se o ponto atual saiu do minimapa (ex.: Auto Atk puxou longe), tenta achar qualquer outro ponto da Hunt
+        if (found == null) {
+            wpNotFoundCount++
+            if (wpNotFoundCount >= 2 && activeWaypoints.size > 1) {
+                for (offset in 1 until activeWaypoints.size) {
+                    val altIdx = (idx + offset) % activeWaypoints.size
+                    val altFound = findMinimapWaypoint(
+                        frame, mmCenter, patchW, patchH, searchHalfW, searchHalfH, activeWaypoints[altIdx].tpl
+                    )
+                    if (altFound != null) {
+                        currentWpIndex = altIdx
+                        wpStartedAt = now
+                        wpNotFoundCount = 0
+                        wpStuckFrames = 0
+                        found = altFound
+                        onStatusChanged("Recuperado no WP ${altIdx + 1}/${activeWaypoints.size}!")
+                        break
+                    }
+                }
+            }
+            if (found == null) {
+                if (wpNotFoundCount >= 5) {
+                    currentWpIndex = (idx + 1) % activeWaypoints.size
+                    wpStartedAt = now
+                    wpNotFoundCount = 0
+                }
+                onStatusChanged("WP ${idx + 1}/${activeWaypoints.size}: fora do minimapa")
+                return
+            }
+        }
+
+        wpNotFoundCount = 0
+        val dx = found.x - mmCenter.x
+        val dy = found.y - mmCenter.y
+        val tolX = (w * 0.0085f).coerceAtLeast(5f)
+        val tolY = (h * 0.014f).coerceAtLeast(5f)
+
+        // Chegou exatamente no ponto salvo!
+        if (abs(dx) <= tolX && abs(dy) <= tolY) {
+            currentWpIndex = (currentWpIndex + 1) % activeWaypoints.size
+            wpStartedAt = now
+            wpStuckFrames = 0
+            nextWpReadyTime = now + 220L
+            onStatusChanged("WP ${idx + 1}/${activeWaypoints.size}: chegou! ✓")
+            return
+        }
+
+        if (!cameraMoved) wpStuckFrames++ else wpStuckFrames = 0
+
+        // Escolhe a direção dominante; se encostou em parede/obstáculo, alterna para o eixo secundário
+        val useHorizontal = if (wpStuckFrames >= 2 && abs(dx) > tolX * 0.6f && abs(dy) > tolY * 0.6f) {
+            abs(dx) < abs(dy)
+        } else {
+            abs(dx) >= abs(dy)
+        }
+
+        val dir: String
+        val distRatio: Float
+        if (useHorizontal) {
+            dir = if (dx > 0f) "R" else "L"
+            distRatio = (abs(dx) / searchHalfW.toFloat()).coerceIn(0.15f, 1.0f)
+        } else {
+            dir = if (dy > 0f) "D" else "U"
+            distRatio = (abs(dy) / searchHalfH.toFloat()).coerceIn(0.15f, 1.0f)
+        }
+
+        val durMs = (240L + (distRatio * 520L).toLong()).coerceIn(240L, 760L)
+        val pt = getTouchpadTarget(dir, w, h)
+        onTap(pt.x, pt.y, durMs)
+        lastTapTime = now
+        nextWpReadyTime = now + durMs + 220L
+
+        val arrow = when (dir) {
+            "U" -> "⬆"
+            "D" -> "⬇"
+            "L" -> "⬅"
+            else -> "➡"
+        }
+        onStatusChanged("WP ${idx + 1}/${activeWaypoints.size}: $arrow")
+    }
+
+    /**
+     * Procura o recorte 10x10 do waypoint dentro da janela do minimapa,
+     * ignorando os 4 pixels centrais (onde fica o pontinho do próprio jogador).
+     */
+    private fun findMinimapWaypoint(
+        frame: Bitmap,
+        mmCenter: PointF,
+        patchW: Int,
+        patchH: Int,
+        searchHalfW: Int,
+        searchHalfH: Int,
+        tpl: IntArray
+    ): PointF? {
+        if (tpl.size != mmGrid * mmGrid) return null
         val w = frame.width
         val h = frame.height
 
-        when (wpStep) {
-            0 -> {
-                if (!canTap(now)) return
-                tapUiButton(now, w * 0.955f, h * 0.145f)
-                wpStep = 1
-                wpStepTime = now
-                wpStillFrames = 0
-                onStatusChanged("WP ${currentWpIndex + 1}/${activeWaypoints.size}: abrindo mapa...")
-            }
+        val boxX0 = (mmCenter.x.toInt() - searchHalfW).coerceAtLeast(0)
+        val boxY0 = (mmCenter.y.toInt() - searchHalfH).coerceAtLeast(0)
+        val boxX1 = (mmCenter.x.toInt() + searchHalfW).coerceAtMost(w - 1)
+        val boxY1 = (mmCenter.y.toInt() + searchHalfH).coerceAtMost(h - 1)
+        val boxW = boxX1 - boxX0 + 1
+        val boxH = boxY1 - boxY0 + 1
+        if (boxW <= patchW + 4 || boxH <= patchH + 4) return null
 
-            1 -> {
-                if (now - wpStepTime < 850L) return
-                if (!canTap(now)) return
-                val pt = activeWaypoints[currentWpIndex % activeWaypoints.size]
-                tapUiButton(now, pt.x, pt.y)
-                wpStep = 2
-                wpStepTime = now
-                wpStillFrames = 0
-                onStatusChanged("Indo ao WP ${currentWpIndex + 1}/${activeWaypoints.size}...")
-            }
+        val pixels = IntArray(boxW * boxH)
+        frame.getPixels(pixels, 0, boxW, boxX0, boxY0, boxW, boxH)
 
-            2 -> {
-                if (now - wpStepTime < 1800L) return
-                if (!cameraMoved) {
-                    wpStillFrames++
-                } else {
-                    wpStillFrames = 0
+        val stepX = patchW.toFloat() / mmGrid.toFloat()
+        val stepY = patchH.toFloat() / mmGrid.toFloat()
+        val halfPW = patchW / 2
+        val halfPH = patchH / 2
+        val scanStep = (boxW / 38).coerceIn(2, 5)
+
+        fun evalMad(localCx: Int, localCy: Int): Float {
+            val lx0 = localCx - halfPW
+            val ly0 = localCy - halfPH
+            var diff = 0L
+            var count = 0
+            for (gy in 0 until mmGrid) {
+                val py = (ly0 + (gy + 0.5f) * stepY).toInt().coerceIn(0, boxH - 1)
+                val rowOff = py * boxW
+                for (gx in 0 until mmGrid) {
+                    // Ignora os 4 pixels centrais onde fica o marcador do jogador no minimapa
+                    if (gx in 4..5 && gy in 4..5) continue
+                    val px = (lx0 + (gx + 0.5f) * stepX).toInt().coerceIn(0, boxW - 1)
+                    val p = pixels[rowOff + px]
+                    val t = tpl[gy * mmGrid + gx]
+                    diff += abs(((p shr 16) and 0xFF) - ((t shr 16) and 0xFF)) +
+                        abs(((p shr 8) and 0xFF) - ((t shr 8) and 0xFF)) +
+                        abs((p and 0xFF) - (t and 0xFF))
+                    count++
                 }
-                if (wpStillFrames >= 3 || now - wpStepTime > 12000L) {
-                    currentWpIndex = (currentWpIndex + 1) % activeWaypoints.size
-                    wpStep = 0
-                    wpStillFrames = 0
+            }
+            return diff.toFloat() / (count * 3f)
+        }
+
+        var bestMad = 32f
+        var bestLx = -1
+        var bestLy = -1
+
+        var ly = halfPH
+        while (ly <= boxH - halfPH - 1) {
+            var lx = halfPW
+            while (lx <= boxW - halfPW - 1) {
+                val mad = evalMad(lx, ly)
+                if (mad < bestMad) {
+                    bestMad = mad
+                    bestLx = lx
+                    bestLy = ly
+                }
+                lx += scanStep
+            }
+            ly += scanStep
+        }
+
+        if (bestLx < 0) return null
+
+        // Refinamento fino (+/- scanStep)
+        var refX = bestLx
+        var refY = bestLy
+        for (dy in -scanStep..scanStep step 1) {
+            for (dx in -scanStep..scanStep step 1) {
+                val nx = (bestLx + dx).coerceIn(halfPW, boxW - halfPW - 1)
+                val ny = (bestLy + dy).coerceIn(halfPH, boxH - halfPH - 1)
+                val mad = evalMad(nx, ny)
+                if (mad < bestMad) {
+                    bestMad = mad
+                    refX = nx
+                    refY = ny
                 }
             }
         }
+
+        return PointF((boxX0 + refX).toFloat(), (boxY0 + refY).toFloat())
     }
 
     private fun handleReturnToPenViaMinimap(frame: Bitmap, now: Long): Boolean {
@@ -1237,50 +1530,71 @@ class BestiaryEngine(
         val w = frame.width
         val h = frame.height
 
-        val hx0 = (w * 0.40f).toInt()
-        val hx1 = (w * 0.60f).toInt()
-        val hy0 = (h * 0.41f).toInt()
-        val hy1 = (h * 0.47f).toInt()
+        // Varre a região central procurando o botão amarelo/laranja "Não Estou Trapaceando"
+        val sx0 = (w * 0.34f).toInt()
+        val sx1 = (w * 0.66f).toInt()
+        val sy0 = (h * 0.44f).toInt()
+        val sy1 = (h * 0.64f).toInt()
+
+        var sumX = 0L
+        var sumY = 0L
+        var minY = h
+        var maxY = 0
+        var minX = w
+        var maxX = 0
+        var yoCount = 0
+
+        for (y in sy0 until sy1 step 6) {
+            for (x in sx0 until sx1 step 8) {
+                val p = frame.getPixel(x, y)
+                val r = Color.red(p)
+                val g = Color.green(p)
+                val b = Color.blue(p)
+                // Botão amarelo/laranja vivo do Kakele
+                if (r > 185 && g in 85..245 && b < 78 && (r - b) > 125) {
+                    sumX += x
+                    sumY += y
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    yoCount++
+                }
+            }
+        }
+
+        // Precisa formar uma faixa retangular larga o suficiente (botão do Captcha)
+        if (yoCount < 90 || (maxX - minX) < (w * 0.10f).toInt() || (maxY - minY) < (h * 0.025f).toInt()) {
+            return false
+        }
+
+        val btnCx = (sumX / yoCount).toFloat()
+        val btnCy = (sumY / yoCount).toFloat()
+
+        // Confirma o fundo cinza-escuro da janela "Captcha" logo acima do botão
+        val hdrY0 = (minY - (h * 0.095f).toInt()).coerceAtLeast(0)
+        val hdrY1 = (minY - (h * 0.015f).toInt()).coerceAtLeast(hdrY0 + 2)
+        val hdrX0 = minX.coerceIn(0, w - 1)
+        val hdrX1 = maxX.coerceIn(hdrX0 + 2, w - 1)
 
         var hdrTotal = 0
         var hdrDarkGray = 0
-        for (y in hy0 until hy1 step 6) {
-            for (x in hx0 until hx1 step 8) {
+        for (y in hdrY0 until hdrY1 step 6) {
+            for (x in hdrX0 until hdrX1 step 8) {
                 val p = frame.getPixel(x, y)
                 val r = Color.red(p)
                 val g = Color.green(p)
                 val b = Color.blue(p)
                 hdrTotal++
-                if (r in 20..85 && g in 20..85 && b in 20..85 && abs(r - g) <= 16 && abs(g - b) <= 16) {
+                if (r in 18..92 && g in 18..92 && b in 18..92 && abs(r - g) <= 18 && abs(g - b) <= 18) {
                     hdrDarkGray++
                 }
             }
         }
-        if (hdrTotal == 0 || (hdrDarkGray.toFloat() / hdrTotal) < 0.50f) return false
-
-        val bx0 = (w * 0.40f).toInt()
-        val bx1 = (w * 0.60f).toInt()
-        val by0 = (h * 0.50f).toInt()
-        val by1 = (h * 0.56f).toInt()
-
-        var btnTotal = 0
-        var btnYellowOrange = 0
-        for (y in by0 until by1 step 6) {
-            for (x in bx0 until bx1 step 8) {
-                val p = frame.getPixel(x, y)
-                val r = Color.red(p)
-                val g = Color.green(p)
-                val b = Color.blue(p)
-                btnTotal++
-                if (r > 195 && g in 95..245 && b < 68) {
-                    btnYellowOrange++
-                }
-            }
-        }
-        if (btnTotal == 0 || (btnYellowOrange.toFloat() / btnTotal) < 0.45f) return false
+        if (hdrTotal == 0 || (hdrDarkGray.toFloat() / hdrTotal) < 0.38f) return false
 
         if (now - lastCaptchaTapTime >= 1500L) {
-            tapUiButton(now, w * 0.50f, h * 0.53f)
+            tapUiButton(now, btnCx, btnCy)
             lastCaptchaTapTime = now
             onStatusChanged("Captcha respondido!")
         }

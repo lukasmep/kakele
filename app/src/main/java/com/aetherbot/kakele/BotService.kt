@@ -24,6 +24,8 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class BotService : AccessibilityService() {
 
@@ -51,6 +53,11 @@ class BotService : AccessibilityService() {
     private var calibrationView: View? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val workerExecutor = Executors.newSingleThreadExecutor()
+    private val isProcessingFrame = AtomicBoolean(false)
+    private val tapToken = Any()
+    @Volatile
+    private var isCalibrating = false
     private var isLoopActive = false
     private var nextAvailableTapTime = 0L
     private var captureIntervalMs = 350L
@@ -100,7 +107,7 @@ class BotService : AccessibilityService() {
 
     private val frameLoop: Runnable = object : Runnable {
         override fun run() {
-            if (!isLoopActive || !isAnyFeatureActive()) return
+            if (!isLoopActive || isCalibrating || engine.isPaused || !isAnyFeatureActive()) return
             captureAndProcess()
         }
     }
@@ -133,6 +140,7 @@ class BotService : AccessibilityService() {
     override fun onDestroy() {
         super.onDestroy()
         instance = null
+        runCatching { workerExecutor.shutdownNow() }
         stopAllInternal()
         hideHudSafe()
         calibrationView?.let { runCatching { windowManager.removeView(it) } }
@@ -161,12 +169,14 @@ class BotService : AccessibilityService() {
         engine.healSpellButton = readPoint("healSpellBtn")
         engine.hpPotButton = readPoint("hpPotBtn")
         engine.mpPotButton = readPoint("mpPotBtn")
+        engine.touchpadCenter = readPoint("touchpadCenter")
+        engine.minimapCenter = readPoint("minimapCenter")
 
         engine.healSpellThreshold = prefs.getInt("heal_spell_thr", 75)
         engine.hpPotThreshold = prefs.getInt("hp_pot_thr", 50)
         engine.mpPotThreshold = prefs.getInt("mp_pot_thr", 45)
         engine.lowHpAlertThreshold = prefs.getInt("low_hp_alert_thr", 30)
-        engine.isLowHpAlertEnabled = prefs.getBoolean("low_hp_alert_on", true)
+        engine.isLowHpAlertEnabled = prefs.getBoolean("low_hp_alert_on", false)
 
         // Carrega os desenhos (templates 12x12) salvos de cada magia/poção
         val keys = arrayOf("hurBtn", "atkSBtn", "chaseBtn", "attackBtn", "healSpellBtn", "hpPotBtn", "mpPotBtn")
@@ -196,8 +206,8 @@ class BotService : AccessibilityService() {
         prefs.edit().putString("tpl_$pointName", encodeTemplate(template)).apply()
     }
 
-    private fun captureAndSaveIconTemplate(pointName: String, pt: PointF) {
-        // Aguarda 180ms para o overlay azul sumir completamente antes de fotografar o ícone limpo
+    private fun captureAndSaveIconTemplate(pointName: String, pt: PointF, attempt: Int = 1) {
+        val delayMs = if (attempt == 1) 350L else 700L
         mainHandler.postDelayed({
             takeScreenshot(
                 Display.DEFAULT_DISPLAY,
@@ -220,17 +230,79 @@ class BotService : AccessibilityService() {
                                     saveButtonTemplate(pointName, tpl)
                                     evalJs("markCalibrated('$pointName', true)")
                                     evalJs("updateBestiaryStatus('$pointName + imagem salvos!')")
+                                    finishCalibrationAndResume()
+                                    return
                                 }
                             }
                         }
+                        evalJs("updateBestiaryStatus('$pointName salvo (sem imagem)')")
+                        finishCalibrationAndResume()
                     }
 
                     override fun onFailure(errorCode: Int) {
-                        // Mantém ao menos a coordenada salva
+                        if (attempt < 4) {
+                            evalJs("updateBestiaryStatus('Lendo imagem ($attempt/4)...')")
+                            captureAndSaveIconTemplate(pointName, pt, attempt + 1)
+                        } else {
+                            evalJs("updateBestiaryStatus('$pointName salvo (erro leitura $errorCode)')")
+                            finishCalibrationAndResume()
+                        }
                     }
                 }
             )
-        }, 180L)
+        }, delayMs)
+    }
+
+    private fun finishCalibrationAndResume() {
+        isCalibrating = false
+        if (isAnyFeatureActive()) {
+            ensureLoopRunning()
+        }
+    }
+
+    private fun captureMinimapWaypointWithRetry(attempt: Int = 1) {
+        val delayMs = if (attempt == 1) 180L else 650L
+        mainHandler.postDelayed({
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val hwBitmap = Bitmap.wrapHardwareBuffer(
+                            screenshot.hardwareBuffer,
+                            screenshot.colorSpace
+                        )
+                        screenshot.hardwareBuffer.close()
+                        if (hwBitmap != null) {
+                            val swBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                            hwBitmap.recycle()
+                            if (swBitmap != null) {
+                                val tpl = engine.extractMinimapTemplate(swBitmap)
+                                swBitmap.recycle()
+                                if (tpl != null) {
+                                    val encoded = tpl.joinToString(",")
+                                    evalJs("onMinimapWpCaptured(${JSONObject.quote(encoded)})")
+                                    finishCalibrationAndResume()
+                                    return
+                                }
+                            }
+                        }
+                        evalJs("updateBestiaryStatus('Erro ao ler minimapa!')")
+                        finishCalibrationAndResume()
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        if (attempt < 4) {
+                            evalJs("updateBestiaryStatus('Salvando posição ($attempt/4)...')")
+                            captureMinimapWaypointWithRetry(attempt + 1)
+                        } else {
+                            evalJs("updateBestiaryStatus('Erro ao capturar posição ($errorCode)')")
+                            finishCalibrationAndResume()
+                        }
+                    }
+                }
+            )
+        }, delayMs)
     }
 
     private fun extractIconTemplate(frame: Bitmap, cx: Int, cy: Int): IntArray? {
@@ -288,7 +360,9 @@ class BotService : AccessibilityService() {
 
     private fun stopAllInternal() {
         isLoopActive = false
+        nextAvailableTapTime = 0L
         mainHandler.removeCallbacks(frameLoop)
+        mainHandler.removeCallbacksAndMessages(tapToken)
         engine.stop()
         engine.setAutoHur(false)
         engine.setAutoAtkS(false)
@@ -376,6 +450,14 @@ class BotService : AccessibilityService() {
     }
 
     private fun captureAndProcess() {
+        if (isCalibrating || engine.isPaused) return
+        if (!isProcessingFrame.compareAndSet(false, true)) {
+            if (isLoopActive && isAnyFeatureActive()) {
+                mainHandler.postDelayed(frameLoop, 150L)
+            }
+            return
+        }
+
         takeScreenshot(
             Display.DEFAULT_DISPLAY,
             mainExecutor,
@@ -391,21 +473,37 @@ class BotService : AccessibilityService() {
                         val swBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
                         hwBitmap.recycle()
                         if (swBitmap != null) {
-                            engine.processFrame(swBitmap)
-                            swBitmap.recycle()
+                            workerExecutor.execute {
+                                try {
+                                    if (!engine.isPaused && !isCalibrating) {
+                                        engine.processFrame(swBitmap)
+                                    }
+                                } finally {
+                                    swBitmap.recycle()
+                                    isProcessingFrame.set(false)
+                                    mainHandler.post {
+                                        if (isLoopActive && !isCalibrating && !engine.isPaused && isAnyFeatureActive()) {
+                                            mainHandler.postDelayed(frameLoop, captureIntervalMs)
+                                        }
+                                    }
+                                }
+                            }
+                            return
                         }
                     }
-                    if (isLoopActive && isAnyFeatureActive()) {
+                    isProcessingFrame.set(false)
+                    if (isLoopActive && !isCalibrating && !engine.isPaused && isAnyFeatureActive()) {
                         mainHandler.postDelayed(frameLoop, captureIntervalMs)
                     }
                 }
 
                 override fun onFailure(errorCode: Int) {
+                    isProcessingFrame.set(false)
                     if (errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
                         captureIntervalMs = (captureIntervalMs + 100L).coerceAtMost(1050L)
                     }
-                    if (isLoopActive && isAnyFeatureActive()) {
-                        mainHandler.postDelayed(frameLoop, 220L)
+                    if (isLoopActive && !isCalibrating && !engine.isPaused && isAnyFeatureActive()) {
+                        mainHandler.postDelayed(frameLoop, 250L)
                     }
                 }
             }
@@ -413,21 +511,27 @@ class BotService : AccessibilityService() {
     }
 
     private fun performTap(x: Float, y: Float, durationMs: Long = 60L) {
+        if (engine.isPaused || isCalibrating) return
         val now = System.currentTimeMillis()
         val delay = (nextAvailableTapTime - now).coerceAtLeast(0L)
         nextAvailableTapTime = maxOf(now, nextAvailableTapTime) + durationMs + 120L
 
-        mainHandler.postDelayed({
+        mainHandler.postAtTime({
+            if (engine.isPaused || isCalibrating) return@postAtTime
             val path = Path().apply { moveTo(x, y) }
             val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
             val gesture = GestureDescription.Builder().addStroke(stroke).build()
             dispatchGesture(gesture, null, null)
-        }, delay)
+        }, tapToken, android.os.SystemClock.uptimeMillis() + delay)
     }
 
     @SuppressLint("ClickableViewAccessibility")
     private fun openCalibrationOverlay(pointName: String) {
         mainHandler.post {
+            isCalibrating = true
+            isLoopActive = false
+            mainHandler.removeCallbacks(frameLoop)
+            mainHandler.removeCallbacksAndMessages(tapToken)
             calibrationView?.let { runCatching { windowManager.removeView(it) } }
 
             val overlay = View(this).apply {
@@ -443,13 +547,21 @@ class BotService : AccessibilityService() {
                             "healSpellBtn" -> engine.healSpellButton = pt
                             "hpPotBtn" -> engine.hpPotButton = pt
                             "mpPotBtn" -> engine.mpPotButton = pt
+                            "touchpadCenter" -> engine.touchpadCenter = pt
+                            "minimapCenter" -> engine.minimapCenter = pt
                         }
                         saveCalibration(pointName, pt)
                         runCatching { windowManager.removeView(v) }
                         calibrationView = null
-                        evalJs("markCalibrated('$pointName', false)")
-                        evalJs("updateBestiaryStatus('Salvando desenho de $pointName...')")
-                        captureAndSaveIconTemplate(pointName, pt)
+                        if (pointName == "touchpadCenter" || pointName == "minimapCenter") {
+                            evalJs("markCalibrated('$pointName', false)")
+                            evalJs("updateBestiaryStatus('$pointName salvo!')")
+                            finishCalibrationAndResume()
+                        } else {
+                            evalJs("markCalibrated('$pointName', false)")
+                            evalJs("updateBestiaryStatus('Salvando desenho de $pointName...')")
+                            captureAndSaveIconTemplate(pointName, pt)
+                        }
                     }
                     true
                 }
@@ -466,39 +578,6 @@ class BotService : AccessibilityService() {
             calibrationView = overlay
             windowManager.addView(overlay, params)
             evalJs("updateBestiaryStatus('Toque no botão $pointName na tela!')")
-        }
-    }
-
-    @SuppressLint("ClickableViewAccessibility")
-    private fun openWaypointPickerOverlay() {
-        mainHandler.post {
-            calibrationView?.let { runCatching { windowManager.removeView(it) } }
-
-            val overlay = View(this).apply {
-                setBackgroundColor(Color.argb(45, 72, 187, 120))
-                setOnTouchListener { v, event ->
-                    if (event.action == MotionEvent.ACTION_DOWN) {
-                        val rx = event.rawX
-                        val ry = event.rawY
-                        runCatching { windowManager.removeView(v) }
-                        calibrationView = null
-                        evalJs("onWaypointPicked(${rx.toInt()}, ${ry.toInt()})")
-                    }
-                    true
-                }
-            }
-
-            val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-                PixelFormat.TRANSLUCENT
-            )
-
-            calibrationView = overlay
-            windowManager.addView(overlay, params)
-            evalJs("updateBestiaryStatus('Toque no ponto do MAPA para salvar WP!')")
         }
     }
 
@@ -536,6 +615,8 @@ class BotService : AccessibilityService() {
                 if (engine.healSpellButton.x > 0f) evalJs("markCalibrated('healSpellBtn', ${engine.hasButtonTemplate("healSpellBtn")})")
                 if (engine.hpPotButton.x > 0f) evalJs("markCalibrated('hpPotBtn', ${engine.hasButtonTemplate("hpPotBtn")})")
                 if (engine.mpPotButton.x > 0f) evalJs("markCalibrated('mpPotBtn', ${engine.hasButtonTemplate("mpPotBtn")})")
+                if (engine.touchpadCenter.x > 0f) evalJs("markCalibrated('touchpadCenter', false)")
+                if (engine.minimapCenter.x > 0f) evalJs("markCalibrated('minimapCenter', false)")
                 evalJs("updateTasksUi(${JSONObject.quote(getTasksJson())})")
                 evalJs("applyHealingConfig(${JSONObject.quote(getHealingConfigJson())})")
             }
@@ -692,7 +773,10 @@ class BotService : AccessibilityService() {
                 engine.setPaused(paused)
                 if (paused) {
                     isLoopActive = false
+                    nextAvailableTapTime = 0L
                     mainHandler.removeCallbacks(frameLoop)
+                    mainHandler.removeCallbacksAndMessages(tapToken)
+                    evalJs("updateBestiaryStatus('Bot Pausado')")
                 } else if (isAnyFeatureActive()) {
                     ensureLoopRunning()
                 }
@@ -705,8 +789,15 @@ class BotService : AccessibilityService() {
         }
 
         @JavascriptInterface
-        fun pickWaypoint() {
-            openWaypointPickerOverlay()
+        fun captureMinimapWaypoint() {
+            mainHandler.post {
+                isCalibrating = true
+                isLoopActive = false
+                mainHandler.removeCallbacks(frameLoop)
+                mainHandler.removeCallbacksAndMessages(tapToken)
+                evalJs("updateBestiaryStatus('Salvando posição atual...')")
+                captureMinimapWaypointWithRetry(1)
+            }
         }
 
         @JavascriptInterface
@@ -758,18 +849,26 @@ class BotService : AccessibilityService() {
         }
 
         @JavascriptInterface
-        fun toggleWaypoints(enabled: Boolean, pointsJson: String) {
+        fun toggleWaypoints(enabled: Boolean, wpsJson: String) {
             mainHandler.post {
                 if (enabled) {
-                    val list = mutableListOf<PointF>()
+                    val list = mutableListOf<BestiaryEngine.MinimapWaypoint>()
                     runCatching {
-                        val arr = JSONArray(pointsJson)
+                        val arr = JSONArray(wpsJson)
                         for (i in 0 until arr.length()) {
                             val obj = arr.getJSONObject(i)
-                            list.add(PointF(obj.getDouble("x").toFloat(), obj.getDouble("y").toFloat()))
+                            val label = obj.optString("label", "WP #${i + 1}")
+                            val tplStr = obj.optString("tpl", "")
+                            if (tplStr.isNotEmpty()) {
+                                val parts = tplStr.split(",")
+                                if (parts.size == 100) {
+                                    val tplArr = IntArray(100) { idx -> parts[idx].toInt() }
+                                    list.add(BestiaryEngine.MinimapWaypoint(label, tplArr))
+                                }
+                            }
                         }
                     }
-                    engine.loadWaypoints(list)
+                    engine.loadMinimapWaypoints(list)
                     engine.setWaypointsEnabled(true)
                     if (engine.isWaypointsEnabled) ensureLoopRunning()
                 } else {
