@@ -12,127 +12,214 @@
       height: 100%;
       overflow: hidden;
       background-color: transparent;
-      color: #ffffff;
-      font-family: sans-serif;
+      color: #f1f5f9;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       font-size: 11px;
       user-select: none;
       -webkit-user-select: none;
     }
+
     .container {
       position: relative;
       display: flex;
       flex-direction: column;
       width: 100%;
       height: 100%;
-      padding: 6px 8px;
-      background-color: rgba(20, 20, 28, 0.94);
-      border: 2px solid #2b6cb0;
-      border-radius: 8px;
+      background: rgba(15, 20, 32, 0.94);
+      border: 1.5px solid rgba(56, 189, 248, 0.45);
+      border-radius: 10px;
       overflow: hidden;
+      transition: background 0.18s ease;
     }
+    .container.translucent {
+      background: rgba(15, 20, 32, 0.72);
+    }
+
+    /* Topo compacto com arraste + atalhos rápidos */
     .header {
       display: flex;
       justify-content: space-between;
       align-items: center;
       flex-shrink: 0;
-      padding-bottom: 4px;
-      margin-bottom: 4px;
-      border-bottom: 1px solid #2d2d3d;
+      height: 34px;
+      padding: 0 6px 0 8px;
+      background: linear-gradient(90deg, rgba(30, 41, 59, 0.95), rgba(15, 23, 42, 0.95));
+      border-bottom: 1px solid rgba(148, 163, 184, 0.18);
       touch-action: none;
       gap: 4px;
     }
     .header.minimized {
       border-bottom: none;
-      margin-bottom: 0;
-      padding-bottom: 0;
+      height: 100%;
     }
     .drag-title {
       flex: 1;
-      padding: 2px 0;
-      font-weight: bold;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      font-weight: 700;
       font-size: 11px;
+      color: #38bdf8;
+      letter-spacing: 0.2px;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
-
-    /* Barra de abas estilo Tibia Bot */
-    .tabs-bar {
+    .header-actions {
       display: flex;
+      align-items: center;
       gap: 3px;
-      margin-bottom: 6px;
-      flex-shrink: 0;
-    }
-    .tab-btn {
-      flex: 1;
-      background-color: #262636;
-      color: #a0aec0;
-      border: 1px solid #3a3a4d;
-      padding: 4px 2px;
-      border-radius: 4px;
-      font-size: 10px;
-      font-weight: bold;
-      text-align: center;
-    }
-    .tab-btn.active {
-      background-color: #2b6cb0;
-      color: #ffffff;
-      border-color: #63b3ed;
     }
 
+    .pill-btn {
+      background: rgba(51, 65, 85, 0.9);
+      color: #cbd5e1;
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      border-radius: 5px;
+      padding: 3px 6px;
+      font-size: 10px;
+      font-weight: 700;
+      line-height: 1.1;
+    }
+    .pill-btn.active {
+      background: #16a34a;
+      color: #ffffff;
+      border-color: #4ade80;
+    }
+    .pill-btn.paused {
+      background: #eab308;
+      color: #0f172a;
+      border-color: #fde047;
+    }
+    .icon-btn {
+      background: rgba(51, 65, 85, 0.85);
+      color: #e2e8f0;
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      border-radius: 5px;
+      padding: 3px 6px;
+      font-size: 11px;
+      font-weight: 700;
+      line-height: 1.1;
+    }
+    .icon-btn.close {
+      background: rgba(185, 28, 28, 0.9);
+      border-color: rgba(248, 113, 113, 0.4);
+    }
+
+    /* Corpo Dock Lateral: Barra vertical esquerda + Conteúdo à direita */
     .body-wrap {
       display: flex;
-      flex-direction: column;
       flex: 1;
       min-height: 0;
+      overflow: hidden;
+    }
+
+    .dock-rail {
+      width: 46px;
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      padding: 5px 4px;
+      background: rgba(10, 14, 24, 0.85);
+      border-right: 1px solid rgba(148, 163, 184, 0.16);
+    }
+    .dock-tab {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 1px;
+      padding: 5px 2px;
+      background: transparent;
+      color: #94a3b8;
+      border: 1px solid transparent;
+      border-radius: 7px;
+      font-size: 9px;
+      font-weight: 700;
+    }
+    .dock-tab .ico {
+      font-size: 13px;
+      line-height: 1.1;
+    }
+    .dock-tab.active {
+      background: rgba(56, 189, 248, 0.16);
+      color: #38bdf8;
+      border-color: rgba(56, 189, 248, 0.45);
+    }
+
+    .content-area {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
     }
     .panel {
       flex: 1;
       overflow-y: auto;
-      padding-right: 4px;
-      padding-bottom: 10px;
+      padding: 7px 8px 14px 8px;
+    }
+
+    /* Cards e controles internos */
+    .card {
+      background: rgba(30, 41, 59, 0.72);
+      border: 1px solid rgba(148, 163, 184, 0.16);
+      border-radius: 7px;
+      padding: 6px 7px;
+      margin-bottom: 6px;
+    }
+    .section-title {
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+      color: #94a3b8;
+      margin-bottom: 5px;
+    }
+    .vitals-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 5px;
+      margin-bottom: 6px;
+    }
+    .vital-pill {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid rgba(148, 163, 184, 0.18);
+      border-radius: 6px;
+      padding: 4px 7px;
+      font-weight: 700;
+      font-size: 11px;
     }
     .row {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-bottom: 6px;
-      gap: 4px;
-    }
-    .spell-row {
-      display: flex;
       gap: 5px;
-      margin-bottom: 6px;
+      margin-bottom: 5px;
     }
-    .status-box {
-      background-color: #20202e;
-      padding: 5px 6px;
-      border-radius: 5px;
-      margin-bottom: 6px;
-      border: 1px solid #323246;
-      line-height: 1.35;
-    }
-    .vitals-box {
-      display: flex;
-      justify-content: space-between;
-      background-color: #1a1a26;
-      padding: 5px 7px;
-      border-radius: 5px;
-      border: 1px solid #323246;
-      margin-bottom: 6px;
-      font-weight: bold;
-      font-size: 11px;
-    }
+    .row:last-child { margin-bottom: 0; }
+
     .heal-row {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      background-color: #20202e;
-      border: 1px solid #323246;
-      border-radius: 5px;
+      background: rgba(30, 41, 59, 0.72);
+      border: 1px solid rgba(148, 163, 184, 0.16);
+      border-radius: 6px;
       padding: 5px 6px;
       margin-bottom: 5px;
       gap: 4px;
+    }
+    .heal-row label {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      font-weight: 600;
+      font-size: 11px;
     }
     .step-ctrl {
       display: flex;
@@ -140,396 +227,384 @@
       gap: 4px;
     }
     .step-btn {
-      background-color: #3a3a4d;
-      color: #fff;
+      background: #334155;
+      color: #f8fafc;
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      border-radius: 4px;
       padding: 2px 7px;
-      border-radius: 4px;
       font-size: 11px;
-    }
-    .btn-group {
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-      margin-top: 4px;
-    }
-    button {
-      background-color: #2b6cb0;
-      color: #ffffff;
-      border: none;
-      padding: 5px 6px;
-      border-radius: 4px;
-      font-size: 11px;
-      font-weight: bold;
-    }
-    button.calibrated {
-      background-color: #276749;
-    }
-    .min-btn {
-      background-color: #3a3a4d;
-      padding: 2px 7px;
-      font-size: 12px;
-    }
-    .spell-pill {
-      background-color: #3a3a4d;
-      color: #e2e8f0;
-      padding: 3px 6px;
-      border-radius: 4px;
-      font-size: 10px;
-      font-weight: bold;
-      border: 1px solid #555;
-    }
-    .spell-pill.active {
-      background-color: #2f855a;
-      color: #ffffff;
-      border-color: #68d391;
-    }
-    .pause-pill {
-      background-color: #3a3a4d;
-      color: #ffffff;
-      padding: 3px 7px;
-      border-radius: 4px;
-      font-size: 10px;
-      font-weight: bold;
-      border: 1px solid #555;
-    }
-    .pause-pill.paused {
-      background-color: #d69e2e;
-      color: #1a202c;
-      border-color: #f6e05e;
-    }
-    .spell-main-btn {
-      flex: 1;
-      background-color: #3a3a4d;
-      color: #e2e8f0;
-      border: 1px solid #555;
-      padding: 6px 4px;
-      border-radius: 5px;
-      font-size: 11px;
-      font-weight: bold;
-    }
-    .spell-main-btn.active {
-      background-color: #2f855a;
-      color: #ffffff;
-      border-color: #68d391;
-    }
-    .autoatk-btn {
-      width: 100%;
-      background-color: #3a3a4d;
-      color: #e2e8f0;
-      border: 1px solid #555;
-      padding: 6px;
-      border-radius: 5px;
-      font-size: 11px;
-      font-weight: bold;
-      margin-bottom: 6px;
-    }
-    .autoatk-btn.active {
-      background-color: #c53030;
-      color: #ffffff;
-      border-color: #fc8181;
-    }
-    .pause-main-btn {
-      width: 100%;
-      background-color: #4a5568;
-      color: #ffffff;
-      border: 1px solid #718096;
-      padding: 6px;
-      border-radius: 5px;
-      font-size: 11px;
-      font-weight: bold;
-      margin-bottom: 6px;
-    }
-    .pause-main-btn.paused {
-      background-color: #d69e2e;
-      color: #1a202c;
-      border-color: #f6e05e;
+      font-weight: 700;
     }
 
-    /* Cards da aba Task */
-    .task-card {
-      background-color: #242434;
-      border: 1px solid #38384e;
-      border-radius: 5px;
-      padding: 6px;
+    .btn-row {
+      display: flex;
+      gap: 5px;
       margin-bottom: 6px;
     }
-    .task-card-top {
+    .action-btn {
+      flex: 1;
+      background: #1e293b;
+      color: #e2e8f0;
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      border-radius: 6px;
+      padding: 6px 6px;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .action-btn.active {
+      background: #16a34a;
+      color: #ffffff;
+      border-color: #4ade80;
+    }
+    .action-btn.danger-active {
+      background: #dc2626;
+      color: #ffffff;
+      border-color: #f87171;
+    }
+    .action-btn.primary {
+      background: #0284c7;
+      color: #ffffff;
+      border-color: #38bdf8;
+    }
+    .action-btn.green {
+      background: #15803d;
+      color: #ffffff;
+      border-color: #4ade80;
+    }
+    .action-btn.paused {
+      background: #eab308;
+      color: #0f172a;
+      border-color: #fde047;
+    }
+
+    .status-bar {
+      background: rgba(15, 23, 42, 0.9);
+      border-top: 1px solid rgba(148, 163, 184, 0.16);
+      padding: 4px 8px;
+      font-size: 10px;
+      color: #cbd5e1;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .status-text {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      color: #38bdf8;
+      font-weight: 600;
+    }
+
+    input[type="text"], select {
+      background: rgba(15, 23, 42, 0.9);
+      color: #f8fafc;
+      border: 1px solid rgba(148, 163, 184, 0.3);
+      border-radius: 5px;
+      padding: 4px 6px;
+      font-size: 11px;
+      outline: none;
+    }
+
+    .wp-preview {
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid rgba(148, 163, 184, 0.18);
+      border-radius: 5px;
+      padding: 5px 6px;
+      font-size: 10px;
+      color: #7dd3fc;
+      margin-bottom: 6px;
+      line-height: 1.35;
+      word-break: break-word;
+    }
+
+    /* Task Cards */
+    .task-card {
+      background: rgba(30, 41, 59, 0.78);
+      border: 1px solid rgba(251, 146, 60, 0.25);
+      border-radius: 7px;
+      padding: 7px;
+      margin-bottom: 6px;
+    }
+    .task-top {
       display: flex;
       justify-content: space-between;
       align-items: center;
       margin-bottom: 4px;
-      font-size: 11px;
-      font-weight: bold;
+      font-weight: 700;
     }
     .task-stars {
-      color: #f6ad55;
+      color: #fb923c;
       letter-spacing: 1px;
       font-size: 12px;
     }
-    .task-progress-track {
+    .task-track {
       width: 100%;
-      height: 10px;
-      background-color: #14141c;
-      border: 1px solid #4a5568;
+      height: 9px;
+      background: #0f172a;
+      border: 1px solid rgba(148, 163, 184, 0.25);
       border-radius: 5px;
       overflow: hidden;
       margin-bottom: 4px;
     }
-    .task-progress-fill {
+    .task-fill {
       height: 100%;
       width: 0%;
-      background: linear-gradient(90deg, #dd6b20, #f6ad55);
+      background: linear-gradient(90deg, #ea580c, #fb923c);
       transition: width 0.25s ease;
     }
-    .task-card-bottom {
+    .task-bottom {
       display: flex;
       justify-content: space-between;
-      align-items: center;
       font-size: 10px;
-      color: #fbd38d;
+      color: #fed7aa;
     }
 
-    .dpad-grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr 1fr;
+    /* Calib grid */
+    .calib-list {
+      display: flex;
+      flex-direction: column;
       gap: 4px;
-      margin: 5px 0;
     }
-    .dpad-btn {
-      background-color: #2d3748;
-      color: #ffffff;
-      border: 1px solid #4a5568;
-      padding: 8px 4px;
-      border-radius: 5px;
-      font-size: 14px;
-      font-weight: bold;
-    }
-    .dpad-btn:active {
-      background-color: #2f855a;
-    }
-    .wp-preview {
-      background-color: #1a1a26;
-      border: 1px solid #323246;
-      border-radius: 4px;
-      padding: 4px 6px;
+    .calib-btn {
+      width: 100%;
+      text-align: left;
+      background: rgba(30, 41, 59, 0.85);
+      color: #e2e8f0;
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      border-radius: 6px;
+      padding: 6px 8px;
       font-size: 11px;
-      color: #90cdf4;
-      margin-bottom: 6px;
-      word-break: break-all;
-      min-height: 22px;
+      font-weight: 600;
     }
-    hr {
-      border: none;
-      border-top: 1px solid #2d2d3d;
-      margin: 5px 0;
+    .calib-btn.calibrated {
+      background: rgba(21, 128, 61, 0.85);
+      border-color: #4ade80;
+      color: #ffffff;
     }
-    .hidden { display: none; }
 
+    .hidden { display: none !important; }
+
+    /* Alças de redimensionamento */
     .resize-right {
       position: absolute;
-      top: 0;
-      right: 0;
+      top: 0; right: 0;
       width: 10px;
-      height: calc(100% - 18px);
+      height: calc(100% - 20px);
       touch-action: none;
       z-index: 20;
     }
     .resize-bottom {
       position: absolute;
-      left: 0;
-      bottom: 0;
-      width: calc(100% - 18px);
+      left: 0; bottom: 0;
+      width: calc(100% - 20px);
       height: 10px;
       touch-action: none;
       z-index: 20;
     }
     .resize-corner {
       position: absolute;
-      right: 0;
-      bottom: 0;
-      width: 22px;
-      height: 22px;
+      right: 0; bottom: 0;
+      width: 22px; height: 22px;
       touch-action: none;
       z-index: 30;
       display: flex;
       align-items: flex-end;
       justify-content: flex-end;
       padding: 2px 3px;
-      color: #63b3ed;
+      color: #38bdf8;
       font-size: 11px;
       line-height: 1;
     }
   </style>
 </head>
 <body>
-  <div class="container">
+  <div class="container" id="hud-root">
+    <!-- TOPO -->
     <div class="header" id="drag-handle">
-      <span class="drag-title">⠿ Bot v30</span>
-      <div style="display:flex; gap:3px; align-items:center;">
-        <button class="spell-pill" id="hur-mini-btn" onclick="toggleHur()">Hur</button>
-        <button class="spell-pill" id="atks-mini-btn" onclick="toggleAtkS()">AtkS</button>
-        <button class="pause-pill" id="pause-mini-btn" onclick="togglePause()">⏸</button>
-        <button class="min-btn" id="min-btn" onclick="toggleMinimize()">—</button>
-        <button class="min-btn" id="close-btn" style="background-color:#9b2c2c;" onclick="closeHud()">✕</button>
+      <span class="drag-title">⠿ Bot v31</span>
+      <div class="header-actions">
+        <button class="pill-btn" id="hur-mini-btn" onclick="toggleHur()">Hur</button>
+        <button class="pill-btn" id="atks-mini-btn" onclick="toggleAtkS()">AtkS</button>
+        <button class="pill-btn" id="pause-mini-btn" onclick="togglePause()">⏸</button>
+        <button class="icon-btn" id="opacity-btn" onclick="toggleOpacity()" title="Opacidade">◐</button>
+        <button class="icon-btn" id="min-btn" onclick="toggleMinimize()">—</button>
+        <button class="icon-btn close" onclick="closeHud()">✕</button>
       </div>
     </div>
 
+    <!-- DOCK LATERAL + CONTEÚDO -->
     <div id="body-wrap" class="body-wrap">
-      <div class="tabs-bar">
-        <button class="tab-btn active" id="tabbtn-heal" onclick="switchTab('heal')">Heal</button>
-        <button class="tab-btn" id="tabbtn-atk" onclick="switchTab('atk')">Atk</button>
-        <button class="tab-btn" id="tabbtn-cave" onclick="switchTab('cave')">Cave</button>
-        <button class="tab-btn" id="tabbtn-task" onclick="switchTab('task')">Task</button>
-        <button class="tab-btn" id="tabbtn-calib" onclick="switchTab('calib')">Calib</button>
+      <div class="dock-rail">
+        <button class="dock-tab active" id="tabbtn-atk" onclick="switchTab('atk')">
+          <span class="ico">⚔️</span><span>Atk</span>
+        </button>
+        <button class="dock-tab" id="tabbtn-heal" onclick="switchTab('heal')">
+          <span class="ico">❤️</span><span>Heal</span>
+        </button>
+        <button class="dock-tab" id="tabbtn-cave" onclick="switchTab('cave')">
+          <span class="ico">🗺️</span><span>Cave</span>
+        </button>
+        <button class="dock-tab" id="tabbtn-task" onclick="switchTab('task')">
+          <span class="ico">★</span><span>Task</span>
+        </button>
+        <button class="dock-tab" id="tabbtn-calib" onclick="switchTab('calib')">
+          <span class="ico">🎯</span><span>Calib</span>
+        </button>
       </div>
 
-      <!-- ABA HEAL -->
-      <div id="tab-heal" class="panel">
-        <div class="vitals-box">
-          <span style="color:#fc8181;">HP: <span id="vital-hp">--%</span></span>
-          <span style="color:#63b3ed;">MP: <span id="vital-mp">--%</span></span>
-        </div>
+      <div class="content-area">
+        <!-- ABA ATK -->
+        <div id="tab-atk" class="panel">
+          <div class="btn-row">
+            <button class="action-btn" id="hur-main-btn" onclick="toggleHur()">Hur: OFF</button>
+            <button class="action-btn" id="atks-main-btn" onclick="toggleAtkS()">AtkS: OFF</button>
+          </div>
 
-        <div class="heal-row">
-          <label><input type="checkbox" id="heal-spell-on" onchange="pushHealingConfig()"> Cura</label>
-          <div class="step-ctrl">
-            <button type="button" class="step-btn" onclick="adjHeal('healSpellThr', -5)">-</button>
-            <strong id="val-healSpellThr">75%</strong>
-            <button type="button" class="step-btn" onclick="adjHeal('healSpellThr', 5)">+</button>
+          <button class="action-btn" style="width:100%; margin-bottom:6px;" id="autoatk-btn" onclick="toggleAutoAtk()">⚔ Auto Atk: OFF</button>
+          <button class="action-btn" style="width:100%; margin-bottom:6px;" id="pause-main-btn" onclick="togglePause()">⏸ Pausar Bot</button>
+
+          <div class="card">
+            <div class="row">
+              <strong>Bestiário: Porco</strong>
+              <input type="checkbox" id="bestiary-toggle" onchange="toggleBestiary(this.checked)">
+            </div>
+            <div class="row">
+              <span style="color:#94a3b8;">Meta:</span>
+              <div class="step-ctrl">
+                <button type="button" class="step-btn" onclick="changeGoal(-10)">-</button>
+                <strong id="bestiary-goal-val" style="min-width:26px; text-align:center;">10</strong>
+                <button type="button" class="step-btn" onclick="changeGoal(10)">+</button>
+              </div>
+            </div>
+            <div class="row" style="font-size:10px; color:#94a3b8;">
+              <span>Abates: <strong id="bestiary-progress" style="color:#f8fafc;">0 / 10</strong></span>
+              <span>Hur <span id="hur-status" style="color:#38bdf8;">OFF</span> · AtkS <span id="atks-status" style="color:#38bdf8;">OFF</span></span>
+            </div>
           </div>
         </div>
 
-        <div class="heal-row">
-          <label><input type="checkbox" id="hp-pot-on" onchange="pushHealingConfig()"> Poção HP</label>
-          <div class="step-ctrl">
-            <button type="button" class="step-btn" onclick="adjHeal('hpPotThr', -5)">-</button>
-            <strong id="val-hpPotThr">50%</strong>
-            <button type="button" class="step-btn" onclick="adjHeal('hpPotThr', 5)">+</button>
+        <!-- ABA HEAL -->
+        <div id="tab-heal" class="panel hidden">
+          <div class="vitals-grid">
+            <div class="vital-pill"><span style="color:#f87171;">HP</span><span id="vital-hp">--%</span></div>
+            <div class="vital-pill"><span style="color:#60a5fa;">MP</span><span id="vital-mp">--%</span></div>
+          </div>
+
+          <div class="heal-row">
+            <label><input type="checkbox" id="heal-spell-on" onchange="pushHealingConfig()"> Cura</label>
+            <div class="step-ctrl">
+              <button type="button" class="step-btn" onclick="adjHeal('healSpellThr', -5)">-</button>
+              <strong id="val-healSpellThr">75%</strong>
+              <button type="button" class="step-btn" onclick="adjHeal('healSpellThr', 5)">+</button>
+            </div>
+          </div>
+
+          <div class="heal-row">
+            <label><input type="checkbox" id="hp-pot-on" onchange="pushHealingConfig()"> Poção HP</label>
+            <div class="step-ctrl">
+              <button type="button" class="step-btn" onclick="adjHeal('hpPotThr', -5)">-</button>
+              <strong id="val-hpPotThr">50%</strong>
+              <button type="button" class="step-btn" onclick="adjHeal('hpPotThr', 5)">+</button>
+            </div>
+          </div>
+
+          <div class="heal-row">
+            <label><input type="checkbox" id="mp-pot-on" onchange="pushHealingConfig()"> Poção MP</label>
+            <div class="step-ctrl">
+              <button type="button" class="step-btn" onclick="adjHeal('mpPotThr', -5)">-</button>
+              <strong id="val-mpPotThr">45%</strong>
+              <button type="button" class="step-btn" onclick="adjHeal('mpPotThr', 5)">+</button>
+            </div>
+          </div>
+
+          <div class="heal-row">
+            <label><input type="checkbox" id="low-hp-alert-on" onchange="pushHealingConfig()"> Alarme</label>
+            <div class="step-ctrl">
+              <button type="button" class="step-btn" onclick="adjHeal('lowHpAlertThr', -5)">-</button>
+              <strong id="val-lowHpAlertThr">30%</strong>
+              <button type="button" class="step-btn" onclick="adjHeal('lowHpAlertThr', 5)">+</button>
+            </div>
           </div>
         </div>
 
-        <div class="heal-row">
-          <label><input type="checkbox" id="mp-pot-on" onchange="pushHealingConfig()"> Poção MP</label>
-          <div class="step-ctrl">
-            <button type="button" class="step-btn" onclick="adjHeal('mpPotThr', -5)">-</button>
-            <strong id="val-mpPotThr">45%</strong>
-            <button type="button" class="step-btn" onclick="adjHeal('mpPotThr', 5)">+</button>
+        <!-- ABA CAVE (WAYPOINTS) -->
+        <div id="tab-cave" class="panel hidden">
+          <div class="section-title">Waypoints (Posição Exata)</div>
+          <div class="row">
+            <select id="hunt-select" onchange="onSelectHunt()" style="flex:1;">
+              <option value="">-- Nova Hunt --</option>
+            </select>
+            <button type="button" class="icon-btn close" onclick="deleteCurrentHunt()">🗑</button>
+          </div>
+          <div class="row">
+            <input id="hunt-name" type="text" placeholder="Nome da Hunt..." onfocus="setFocusable(true)" onblur="setFocusable(false)" style="flex:1;">
+          </div>
+
+          <button type="button" class="action-btn green" style="width:100%; margin-bottom:5px; padding:7px;" onclick="captureCurrentPosition()">📍 Salvar Posição (<span id="wp-count">0</span>)</button>
+
+          <div class="wp-preview" id="wp-preview">Ande no jogo e salve pontos a cada 8-15 sqm.</div>
+
+          <div class="btn-row">
+            <button type="button" class="action-btn primary" onclick="saveCurrentHunt()">Salvar Hunt</button>
+            <button type="button" class="icon-btn" style="background:#7f1d1d;" onclick="undoWaypointStep()">↩</button>
+            <button type="button" class="icon-btn" onclick="clearDraftWaypoints()">Limpar</button>
+          </div>
+          <button type="button" id="wp-toggle-btn" class="action-btn" style="width:100%;" onclick="toggleWaypoints()">Waypoints: OFF</button>
+        </div>
+
+        <!-- ABA TASK -->
+        <div id="tab-task" class="panel hidden">
+          <div class="section-title">Progresso de Bestiário</div>
+          <div class="task-card">
+            <div class="task-top">
+              <span>Porco</span>
+              <span class="task-stars" id="task-porco-stars">☆☆☆</span>
+            </div>
+            <div class="task-track">
+              <div class="task-fill" id="task-porco-bar"></div>
+            </div>
+            <div class="task-bottom">
+              <span id="task-porco-count">0 / 80</span>
+              <span id="task-porco-level">★ 0/3 (0%)</span>
+            </div>
+          </div>
+
+          <div class="task-card">
+            <div class="task-top">
+              <span>Alvos (Auto Atk)</span>
+              <span class="task-stars" id="task-autoatk-stars">☆☆☆</span>
+            </div>
+            <div class="task-track">
+              <div class="task-fill" id="task-autoatk-bar"></div>
+            </div>
+            <div class="task-bottom">
+              <span id="task-autoatk-count">0 / 100</span>
+              <span id="task-autoatk-level">★ 0/3 (0%)</span>
+            </div>
           </div>
         </div>
 
-        <div class="heal-row">
-          <label><input type="checkbox" id="low-hp-alert-on" onchange="pushHealingConfig()"> Alarme HP</label>
-          <div class="step-ctrl">
-            <button type="button" class="step-btn" onclick="adjHeal('lowHpAlertThr', -5)">-</button>
-            <strong id="val-lowHpAlertThr">30%</strong>
-            <button type="button" class="step-btn" onclick="adjHeal('lowHpAlertThr', 5)">+</button>
+        <!-- ABA CALIB -->
+        <div id="tab-calib" class="panel hidden">
+          <div class="section-title">Calibração (salva c/ imagem)</div>
+          <div class="calib-list">
+            <button class="calib-btn" id="cal-chaseBtn" onclick="calibratePoint('chaseBtn')">Botão Perseguir</button>
+            <button class="calib-btn" id="cal-attackBtn" onclick="calibratePoint('attackBtn')">Botão Ataque (Espada)</button>
+            <button class="calib-btn" id="cal-hurBtn" onclick="calibratePoint('hurBtn')">Botão Hur</button>
+            <button class="calib-btn" id="cal-atkSBtn" onclick="calibratePoint('atkSBtn')">Botão AtkS</button>
+            <button class="calib-btn" id="cal-healSpellBtn" onclick="calibratePoint('healSpellBtn')">Botão Cura (Magia)</button>
+            <button class="calib-btn" id="cal-hpPotBtn" onclick="calibratePoint('hpPotBtn')">Botão Poção HP</button>
+            <button class="calib-btn" id="cal-mpPotBtn" onclick="calibratePoint('mpPotBtn')">Botão Poção MP</button>
+            <button class="calib-btn" id="cal-touchpadCenter" onclick="calibratePoint('touchpadCenter')">Centro Touchpad</button>
+            <button class="calib-btn" id="cal-minimapCenter" onclick="calibratePoint('minimapCenter')">Centro Minimapa</button>
           </div>
         </div>
 
-        <small style="color:#a0aec0;">Calibre os botões na aba <strong>Calib</strong>.</small>
-      </div>
-
-      <!-- ABA ATK -->
-      <div id="tab-atk" class="panel hidden">
-        <div class="spell-row">
-          <button class="spell-main-btn" id="hur-main-btn" onclick="toggleHur()">Hur: OFF</button>
-          <button class="spell-main-btn" id="atks-main-btn" onclick="toggleAtkS()">AtkS: OFF</button>
-        </div>
-
-        <button class="autoatk-btn" id="autoatk-btn" onclick="toggleAutoAtk()">⚔ Auto Atk: OFF</button>
-        <button class="pause-main-btn" id="pause-main-btn" onclick="togglePause()">⏸ Pausar Bot</button>
-
-        <div class="row">
-          <label><strong>Bestiário: Porco</strong></label>
-          <input type="checkbox" id="bestiary-toggle" onchange="toggleBestiary(this.checked)">
-        </div>
-
-        <div class="row">
-          <label>Meta:</label>
-          <div class="step-ctrl">
-            <button type="button" class="step-btn" onclick="changeGoal(-10)">-</button>
-            <strong id="bestiary-goal-val" style="min-width:28px; text-align:center;">10</strong>
-            <button type="button" class="step-btn" onclick="changeGoal(10)">+</button>
-          </div>
-        </div>
-
-        <div class="status-box">
-          <span>Progresso: <strong id="bestiary-progress">0 / 10</strong></span><br>
-          <small id="bestiary-status">Parado</small><br>
-          <small style="color:#90cdf4;">Hur: <span id="hur-status">OFF</span> | AtkS: <span id="atks-status">OFF</span></small>
-        </div>
-      </div>
-
-      <!-- ABA CAVE (WAYPOINTS POR POSIÇÃO NO MINIMAPA) -->
-      <div id="tab-cave" class="panel hidden">
-        <small><strong>Waypoints (Posição Exata):</strong></small>
-        <div class="row" style="margin-top:4px;">
-          <select id="hunt-select" onchange="onSelectHunt()" style="flex:1; background:#20202e; color:#fff; border:1px solid #4a5568; border-radius:4px; padding:3px; font-size:11px;">
-            <option value="">-- Nova Hunt --</option>
-          </select>
-          <button type="button" style="background:#9b2c2c; padding:3px 6px;" onclick="deleteCurrentHunt()">🗑</button>
-        </div>
-        <div class="row">
-          <input id="hunt-name" type="text" placeholder="Nome da Hunt..." onfocus="setFocusable(true)" onblur="setFocusable(false)" style="flex:1; background:#20202e; color:#fff; border:1px solid #4a5568; border-radius:4px; padding:4px; font-size:11px;">
-        </div>
-
-        <button type="button" style="width:100%; background:#2f855a; padding:8px 6px; margin-bottom:5px; font-size:12px;" onclick="captureCurrentPosition()">📍 Salvar Posição (<span id="wp-count">0</span>)</button>
-
-        <div class="wp-preview" id="wp-preview">Ande no jogo e toque em Salvar Posição a cada 8-15 sqm.</div>
-
-        <div class="spell-row">
-          <button type="button" style="flex:1; background:#2b6cb0;" onclick="saveCurrentHunt()">Salvar Hunt</button>
-          <button type="button" style="background:#742a2a; padding:4px 7px;" onclick="undoWaypointStep()">↩</button>
-          <button type="button" style="background:#4a5568; padding:4px 7px;" onclick="clearDraftWaypoints()">Limpar</button>
-        </div>
-        <button type="button" id="wp-toggle-btn" class="spell-main-btn" style="width:100%;" onclick="toggleWaypoints()">Waypoints: OFF</button>
-      </div>
-
-      <!-- ABA TASK -->
-      <div id="tab-task" class="panel hidden">
-        <div class="task-card">
-          <div class="task-card-top">
-            <span>Porco</span>
-            <span class="task-stars" id="task-porco-stars">☆☆☆</span>
-          </div>
-          <div class="task-progress-track">
-            <div class="task-progress-fill" id="task-porco-bar"></div>
-          </div>
-          <div class="task-card-bottom">
-            <span id="task-porco-count">0 / 100</span>
-            <span id="task-porco-level">★ 0/3 (0%)</span>
-          </div>
-        </div>
-
-        <div class="task-card">
-          <div class="task-card-top">
-            <span>Alvos (Auto Atk)</span>
-            <span class="task-stars" id="task-autoatk-stars">☆☆☆</span>
-          </div>
-          <div class="task-progress-track">
-            <div class="task-progress-fill" id="task-autoatk-bar"></div>
-          </div>
-          <div class="task-card-bottom">
-            <span id="task-autoatk-count">0 / 100</span>
-            <span id="task-autoatk-level">★ 0/3 (0%)</span>
-          </div>
-        </div>
-      </div>
-
-      <!-- ABA CALIB -->
-      <div id="tab-calib" class="panel hidden">
-        <small>Calibre com o ícone <strong>colorido</strong> (bot acha pela imagem mesmo se mover):</small>
-        <div class="btn-group">
-          <button id="cal-healSpellBtn" onclick="calibratePoint('healSpellBtn')">Botão Cura (Magia)</button>
-          <button id="cal-hpPotBtn" onclick="calibratePoint('hpPotBtn')">Botão Poção HP</button>
-          <button id="cal-mpPotBtn" onclick="calibratePoint('mpPotBtn')">Botão Poção MP</button>
-          <hr>
-          <button id="cal-hurBtn" onclick="calibratePoint('hurBtn')">Botão Hur</button>
-          <button id="cal-atkSBtn" onclick="calibratePoint('atkSBtn')">Botão AtkS</button>
-          <button id="cal-chaseBtn" onclick="calibratePoint('chaseBtn')">Botão Perseguir</button>
-          <button id="cal-attackBtn" onclick="calibratePoint('attackBtn')">Botão Ataque</button>
-          <button id="cal-touchpadCenter" onclick="calibratePoint('touchpadCenter')">Centro Touchpad</button>
-          <button id="cal-minimapCenter" onclick="calibratePoint('minimapCenter')">Centro Minimapa</button>
+        <!-- RODAPÉ DE STATUS -->
+        <div class="status-bar">
+          <span class="status-text" id="bestiary-status">Pronto</span>
         </div>
       </div>
     </div>
@@ -545,6 +620,7 @@
     let atkSEnabled = false;
     let autoAtkEnabled = false;
     let isPaused = false;
+    let isTranslucent = false;
 
     const healState = {
       healSpellThr: 75,
@@ -606,12 +682,18 @@
     bindResize('resize-corner', true, true);
 
     function switchTab(tabName) {
-      ['heal', 'atk', 'cave', 'task', 'calib'].forEach((t) => {
+      setFocusable(false);
+      ['atk', 'heal', 'cave', 'task', 'calib'].forEach((t) => {
         const panel = document.getElementById('tab-' + t);
         const btn = document.getElementById('tabbtn-' + t);
         if (panel) panel.classList.toggle('hidden', t !== tabName);
         if (btn) btn.classList.toggle('active', t === tabName);
       });
+    }
+
+    function toggleOpacity() {
+      isTranslucent = !isTranslucent;
+      document.getElementById('hud-root').classList.toggle('translucent', isTranslucent);
     }
 
     function adjHeal(key, delta) {
@@ -661,16 +743,16 @@
       document.getElementById('vital-mp').innerText = mpPct >= 0 ? (mpPct + '%') : '--%';
     }
 
-    function renderTaskCard(key, totalKills) {
+    function renderTaskCard(key, totalKills, t1, t2, t3) {
       const kills = Math.max(0, Number(totalKills) || 0);
-      let stars = 0, prevTier = 0, nextTier = 100;
-      if (kills >= 500) { stars = 3; prevTier = 500; nextTier = 500; }
-      else if (kills >= 250) { stars = 2; prevTier = 250; nextTier = 500; }
-      else if (kills >= 100) { stars = 1; prevTier = 100; nextTier = 250; }
+      let stars = 0, prevTier = 0, nextTier = t1;
+      if (kills >= t3) { stars = 3; prevTier = t3; nextTier = t3; }
+      else if (kills >= t2) { stars = 2; prevTier = t2; nextTier = t3; }
+      else if (kills >= t1) { stars = 1; prevTier = t1; nextTier = t2; }
 
       const pct = stars === 3 ? 100 : Math.min(100, Math.round(((kills - prevTier) / (nextTier - prevTier)) * 100));
       const starIcons = '★'.repeat(stars) + '☆'.repeat(3 - stars);
-      const countText = stars === 3 ? `${kills} / 500 (MAX)` : `${kills} / ${nextTier}`;
+      const countText = stars === 3 ? `${kills} / ${t3} (MAX)` : `${kills} / ${nextTier}`;
       const levelText = stars === 3 ? `★★★ 3/3 (100%)` : `★ ${stars}/3 (${pct}%)`;
 
       const starsEl = document.getElementById(`task-${key}-stars`);
@@ -687,8 +769,8 @@
     function updateTasksUi(jsonStr) {
       try {
         const data = JSON.parse(jsonStr || '{}');
-        renderTaskCard('porco', data.porco || 0);
-        renderTaskCard('autoatk', data.autoatk || 0);
+        renderTaskCard('porco', data.porco || 0, 80, 250, 500);
+        renderTaskCard('autoatk', data.autoatk || 0, 100, 250, 500);
       } catch (e) {}
     }
 
@@ -713,21 +795,25 @@
     function toggleAutoAtk() {
       autoAtkEnabled = !autoAtkEnabled;
       const btn = document.getElementById('autoatk-btn');
-      btn.classList.toggle('active', autoAtkEnabled);
+      btn.classList.toggle('danger-active', autoAtkEnabled);
       btn.innerText = autoAtkEnabled ? '⚔ Auto Atk: ON' : '⚔ Auto Atk: OFF';
       if (window.AndroidBridge && window.AndroidBridge.toggleAutoAtk) {
         window.AndroidBridge.toggleAutoAtk(autoAtkEnabled);
       }
     }
 
-    function togglePause() {
-      isPaused = !isPaused;
+    function syncPauseUi(paused) {
+      isPaused = !!paused;
       const miniBtn = document.getElementById('pause-mini-btn');
       const mainBtn = document.getElementById('pause-main-btn');
       miniBtn.classList.toggle('paused', isPaused);
       mainBtn.classList.toggle('paused', isPaused);
       miniBtn.innerText = isPaused ? '▶' : '⏸';
       mainBtn.innerText = isPaused ? '▶ Retomar Bot' : '⏸ Pausar Bot';
+    }
+
+    function togglePause() {
+      syncPauseUi(!isPaused);
       if (window.AndroidBridge) window.AndroidBridge.togglePause(isPaused);
     }
 
@@ -736,6 +822,7 @@
     }
 
     function toggleMinimize() {
+      setFocusable(false);
       const bodyWrap = document.getElementById('body-wrap');
       const header = document.getElementById('drag-handle');
       const btn = document.getElementById('min-btn');
@@ -803,7 +890,7 @@
       const box = document.getElementById('wp-preview');
       if (!box) return;
       if (draftWaypoints.length === 0) {
-        box.innerText = 'Ande no jogo e toque em Salvar Posição a cada 8-15 sqm.';
+        box.innerText = 'Ande no jogo e salve pontos a cada 8-15 sqm.';
       } else {
         const labels = draftWaypoints.map((w, i) => `WP${i + 1}`).join(' → ');
         box.innerText = `${draftWaypoints.length} pontos: ${labels}`;
