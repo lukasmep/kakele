@@ -558,21 +558,21 @@ class BestiaryEngine(
     }
 
     fun getMinimapCenter(screenW: Int, screenH: Int): PointF {
-        val cx = if (minimapCenter.x > 0f) minimapCenter.x else screenW * 0.955f
-        val cy = if (minimapCenter.y > 0f) minimapCenter.y else screenH * 0.200f
+        val cx = if (minimapCenter.x > 0f) minimapCenter.x else screenW * 0.959f
+        val cy = if (minimapCenter.y > 0f) minimapCenter.y else screenH * 0.100f
         return PointF(cx, cy)
     }
 
     /**
      * Captura a "digital visual" (10x10 pixels) do terreno ao redor do personagem no minimapa.
-     * Mantém o recorte estritamente dentro do quadrado do minimapa.
+     * Mantém o recorte estritamente dentro do quadrado real do minimapa (topo direito).
      */
     fun extractMinimapTemplate(frame: Bitmap): IntArray? {
         val w = frame.width
         val h = frame.height
         val center = getMinimapCenter(w, h)
-        val patchW = (w * 0.034f).toInt().coerceIn(24, 92)
-        val patchH = (h * 0.062f).toInt().coerceIn(24, 92)
+        val patchW = (w * 0.034f).toInt().coerceIn(24, 96)
+        val patchH = (h * 0.068f).toInt().coerceIn(24, 96)
         val x0 = center.x.toInt() - patchW / 2
         val y0 = center.y.toInt() - patchH / 2
         if (x0 < 0 || y0 < 0 || x0 + patchW >= w || y0 + patchH >= h) return null
@@ -897,12 +897,12 @@ class BestiaryEngine(
         val h = frame.height
 
         // Faixa horizontal das barras de status no Kakele (canto superior esquerdo)
-        val xStart = (w * 0.095f).toInt().coerceIn(0, w - 1)
-        val xEnd = (w * 0.255f).toInt().coerceIn(xStart + 10, w - 1)
+        val xStart = (w * 0.112f).toInt().coerceIn(0, w - 1)
+        val xEnd = (w * 0.262f).toInt().coerceIn(xStart + 10, w - 1)
 
-        // Faixa vertical: HP fica em ~2.5%..7.5%, Mana fica em ~6.5%..12.5%
-        val yStart = (h * if (isHp) 0.025f else 0.065f).toInt().coerceIn(0, h - 1)
-        val yEnd = (h * if (isHp) 0.075f else 0.125f).toInt().coerceIn(yStart + 2, h - 1)
+        // Faixa vertical real na tela do celular: HP em ~1.2%..5.5%, Mana em ~5.8%..10.5%
+        val yStart = (h * if (isHp) 0.012f else 0.058f).toInt().coerceIn(0, h - 1)
+        val yEnd = (h * if (isHp) 0.055f else 0.105f).toInt().coerceIn(yStart + 2, h - 1)
 
         var bestRowY = -1
         var bestRowScore = 0
@@ -912,7 +912,7 @@ class BestiaryEngine(
             var emptyDark = 0
             for (x in xStart..xEnd step 4) {
                 val p = frame.getPixel(x, y)
-                if (isHp && isHpBarRed(p)) filled++
+                if (isHp && isHpBarFilled(p)) filled++
                 else if (!isHp && isMpBarBlue(p)) filled++
                 else if (isBarEmptyDark(p)) emptyDark++
             }
@@ -925,14 +925,13 @@ class BestiaryEngine(
 
         if (bestRowY == -1) return -1
 
-        // Na linha detectada, mede onde começa e termina a barra (preenchida + fundo escuro)
         var barLeft = -1
         var barRight = -1
         var lastFilledX = -1
 
         for (x in xStart..xEnd step 2) {
             val p = frame.getPixel(x, bestRowY)
-            val isFilled = if (isHp) isHpBarRed(p) else isMpBarBlue(p)
+            val isFilled = if (isHp) isHpBarFilled(p) else isMpBarBlue(p)
             val isEmpty = isBarEmptyDark(p)
             if (isFilled || isEmpty) {
                 if (barLeft == -1) barLeft = x
@@ -949,18 +948,22 @@ class BestiaryEngine(
         return pct.coerceIn(1, 100)
     }
 
-    private fun isHpBarRed(pixel: Int): Boolean {
+    private fun isHpBarFilled(pixel: Int): Boolean {
         val r = Color.red(pixel)
         val g = Color.green(pixel)
         val b = Color.blue(pixel)
-        return r > 155 && g < 65 && b < 65 && (r - g) > 100
+        // No Kakele a barra de HP cheia é VERDE (fica amarela/vermelha ao baixar)
+        val isGreen = g >= 85 && (g - r) >= 14 && (g - b) >= 8
+        val isYellow = r >= 165 && g >= 140 && b <= 70
+        val isRed = r >= 145 && g <= 75 && b <= 75 && (r - g) >= 75
+        return isGreen || isYellow || isRed
     }
 
     private fun isMpBarBlue(pixel: Int): Boolean {
         val r = Color.red(pixel)
         val g = Color.green(pixel)
         val b = Color.blue(pixel)
-        return b > 155 && r < 75 && g in 55..165 && (b - r) > 95
+        return b >= 130 && r <= 95 && (b - r) >= 60
     }
 
     private fun isBarEmptyDark(pixel: Int): Boolean {
@@ -983,6 +986,8 @@ class BestiaryEngine(
         tileSize: Float,
         cameraMoved: Boolean
     ) {
+        ignoredSpots.removeAll { it.untilMs <= now }
+
         val hasChaseCalibrated = chaseButton.x > 0f && chaseButton.y > 0f
         val chaseOn = if (hasChaseCalibrated) isChaseModeActive(frame) else false
         val lockedTarget = findAnyLockedTarget(frame, charX, charY, tileSize)
@@ -1015,9 +1020,10 @@ class BestiaryEngine(
                 return
             }
 
-            // 3) Se o boneco não está chegando perto após 900ms, clica no CHÃO AO LADO do bicho
-            //    (no Kakele clicar no chão adjacente faz o personagem andar até o alvo sem destravar!)
-            if (now - lastAnyProgressTime >= 900L && now - lastApproachWalkTime >= 950L && canTap(now)) {
+            val behindFence = hasFenceBetween(frame, charX, charY, lockedTarget.x, lockedTarget.y, tileSize)
+
+            // 3) Se o boneco não está chegando perto após 850ms, anda para um chão LIVRE ao lado do bicho
+            if (!behindFence && now - lastAnyProgressTime >= 850L && now - lastApproachWalkTime >= 900L && canTap(now)) {
                 val walkPt = findAdjacentWalkTile(frame, charX, charY, lockedTarget.x, lockedTarget.y, tileSize)
                 if (walkPt != null) {
                     tapMap(now, walkPt.x, walkPt.y, jitter = 3f)
@@ -1027,18 +1033,27 @@ class BestiaryEngine(
                 }
             }
 
-            // 4) Se passou de 3.8s sem conseguir se aproximar (bloqueado), troca de alvo
-            if (now - lastAnyProgressTime > 3800L && canTap(now)) {
+            // 4) Se o alvo está atrás de cerca sem progresso (> 2.2s) ou travado (> 3.2s), coloca na blacklist e troca!
+            val stuckLimit = if (behindFence) 2100L else 3200L
+            if (now - lastAnyProgressTime > stuckLimit && canTap(now)) {
+                blacklistSpot(lockedTarget.x, lockedTarget.y, now + 5000L)
                 hadAnyLockedTarget = false
                 lastAnyProgressTime = now
                 bestAnyDist = Float.MAX_VALUE
-                tapAttackTargetButton(frame, now)
-                lastAutoAtkTapTime = now
-                onStatusChanged("Auto Atk: trocando alvo...")
+                val alt = findNearestCreatureByHpBar(frame, charX, charY, tileSize)
+                if (alt != null) {
+                    tapMap(now, alt.x, alt.y, jitter = 3f)
+                    lastAutoAtkTapTime = now
+                    onStatusChanged("Auto Atk: trocando para alvo livre!")
+                } else {
+                    tapAttackTargetButton(frame, now)
+                    lastAutoAtkTapTime = now
+                    onStatusChanged("Auto Atk: alvo bloqueado, trocando...")
+                }
                 return
             }
 
-            onStatusChanged("Auto Atk: perseguindo alvo...")
+            onStatusChanged(if (behindFence) "Auto Atk: contornando cerca..." else "Auto Atk: perseguindo alvo...")
             return
         }
 
@@ -1072,7 +1087,7 @@ class BestiaryEngine(
         }
 
         // Fallback: aciona a espada azul (Botão Ataque) para puxar qualquer alvo próximo
-        if (now - lastAutoAtkTapTime >= 850L && canTap(now)) {
+        if (now - lastAutoAtkTapTime >= 900L && canTap(now)) {
             tapAttackTargetButton(frame, now)
             lastAutoAtkTapTime = now
             lastAnyProgressTime = now
@@ -1092,8 +1107,8 @@ class BestiaryEngine(
     }
 
     /**
-     * Encontra um quadrado de chão livre imediatamente ao lado do alvo travado
-     * (entre o personagem e o monstro) para caminhar até o alcance corpo-a-corpo sem destravar.
+     * Encontra um quadrado de chão LIVRE (sem cerca, sem água, sem sombra de árvore)
+     * imediatamente ao lado do alvo travado para aproximar o personagem sem destravar.
      */
     private fun findAdjacentWalkTile(
         frame: Bitmap,
@@ -1111,8 +1126,7 @@ class BestiaryEngine(
         val ux = dx / dist
         val uy = dy / dist
 
-        // Testa primeiro o tile entre o alvo e o jogador, depois ângulos laterais (45°, 90°)
-        val angles = floatArrayOf(0f, 0.78f, -0.78f, 1.57f, -1.57f)
+        val angles = floatArrayOf(0f, 0.78f, -0.78f, 1.57f, -1.57f, 2.35f, -2.35f)
         for (ang in angles) {
             val cosA = kotlin.math.cos(ang.toDouble()).toFloat()
             val sinA = kotlin.math.sin(ang.toDouble()).toFloat()
@@ -1120,9 +1134,11 @@ class BestiaryEngine(
             val ry = ux * sinA + uy * cosA
             val wx = (targetX + rx * tileSize * 0.98f).coerceIn(w * 0.12f, w * 0.86f)
             val wy = (targetY + ry * tileSize * 0.98f).coerceIn(h * 0.12f, h * 0.82f)
-            if (!isInsideUiExclusion(wx, wy, w, h) && !isWater(frame.getPixel(wx.toInt(), wy.toInt()))) {
-                return PointF(wx, wy)
-            }
+            if (isInsideUiExclusion(wx, wy, w, h)) continue
+            val p = frame.getPixel(wx.toInt(), wy.toInt())
+            if (isWater(p) || isWoodenFence(p) || isTreeShadowOrDark(p)) continue
+            if (hasFenceBetween(frame, charX, charY, wx, wy, tileSize)) continue
+            return PointF(wx, wy)
         }
         return null
     }
@@ -1189,13 +1205,13 @@ class BestiaryEngine(
     ): AnyTarget? {
         val w = bitmap.width
         val h = bitmap.height
-        val radiusX = (tileSize * 5.2f).toInt()
-        val radiusY = (tileSize * 4.0f).toInt()
+        val radiusX = (tileSize * 5.8f).toInt()
+        val radiusY = (tileSize * 4.4f).toInt()
 
         val startX = (charX.toInt() - radiusX).coerceAtLeast((w * 0.08f).toInt())
-        val endX = (charX.toInt() + radiusX).coerceAtMost((w * 0.88f).toInt())
-        val startY = (charY.toInt() - radiusY).coerceAtLeast((h * 0.14f).toInt())
-        val endY = (charY.toInt() + radiusY).coerceAtMost((h * 0.82f).toInt())
+        val endX = (charX.toInt() + radiusX).coerceAtMost((w * 0.90f).toInt())
+        val startY = (charY.toInt() - radiusY).coerceAtLeast((h * 0.10f).toInt())
+        val endY = (charY.toInt() + radiusY).coerceAtMost((h * 0.86f).toInt())
 
         val stepY = (tileSize * 0.06f).toInt().coerceIn(3, 6)
         val stepX = (tileSize * 0.09f).toInt().coerceIn(4, 10)
@@ -1203,7 +1219,8 @@ class BestiaryEngine(
         val barStep = (halfBar / 4).coerceAtLeast(2)
         val outlineOff = (tileSize * 0.07f).toInt().coerceIn(2, 7)
 
-        var best: AnyTarget? = null
+        var bestOpen: AnyTarget? = null
+        var bestBlocked: AnyTarget? = null
 
         var y = startY
         while (y < endY) {
@@ -1225,16 +1242,21 @@ class BestiaryEngine(
                             val botDark = isDarkOutline(bitmap.getPixel(x, (y + outlineOff).coerceAtMost(h - 1))) ||
                                 isDarkOutline(bitmap.getPixel(x, (y + 2).coerceAtMost(h - 1)))
                             if (topDark || botDark) {
-                                // Sprite da criatura fica ~0.60 tile abaixo da barra de vida
                                 val tx = x.toFloat()
-                                val ty = (y + tileSize * 0.60f).coerceAtMost(h * 0.84f)
+                                val ty = (y + tileSize * 0.60f).coerceAtMost(h * 0.86f)
                                 val dist = hypot((tx - charX).toDouble(), (ty - charY).toDouble()).toFloat()
-                                // Ignora a barra de vida do próprio personagem no centro da tela
                                 val isPlayerBar = abs(tx - charX) < tileSize * 0.75f &&
                                     y < charY && y > charY - tileSize * 1.45f
-                                if (!isPlayerBar && dist >= tileSize * 0.65f) {
-                                    if (best == null || dist < best.dist) {
-                                        best = AnyTarget(tx, ty, dist, isLocked = false)
+                                if (!isPlayerBar && dist >= tileSize * 0.65f && !isSpotBlacklisted(tx, ty, tileSize)) {
+                                    val behind = hasFenceBetween(bitmap, charX, charY, tx, ty, tileSize)
+                                    if (!behind) {
+                                        if (bestOpen == null || dist < bestOpen.dist) {
+                                            bestOpen = AnyTarget(tx, ty, dist, isLocked = false)
+                                        }
+                                    } else {
+                                        if (bestBlocked == null || dist < bestBlocked.dist) {
+                                            bestBlocked = AnyTarget(tx, ty, dist, isLocked = false)
+                                        }
                                     }
                                 }
                             }
@@ -1245,7 +1267,7 @@ class BestiaryEngine(
             }
             y += stepY
         }
-        return best
+        return bestOpen ?: bestBlocked
     }
 
     private fun isMonsterHpBarPixel(pixel: Int): Boolean {
@@ -1267,7 +1289,7 @@ class BestiaryEngine(
 
     private fun tapAttackTargetButton(frame: Bitmap, now: Long) {
         // Espada azul do lado direito (padrão 0.818w, 0.604h medido direto do Kakele)
-        val pt = resolveButtonPosition(frame, "attackBtn", now, 0.818f, 0.604f)
+        val pt = resolveButtonPosition(frame, "attackBtn", now, 0.818f, 0.637f)
         tapUiButton(now, pt.x, pt.y)
     }
 
@@ -1289,10 +1311,10 @@ class BestiaryEngine(
         val charY = h * 0.50f
         val mmCenter = getMinimapCenter(w, h)
 
-        val patchW = (w * 0.034f).toInt().coerceIn(24, 92)
-        val patchH = (h * 0.062f).toInt().coerceIn(24, 92)
-        val searchHalfW = (w * 0.038f).toInt().coerceIn(28, 108)
-        val searchHalfH = (h * 0.070f).toInt().coerceIn(28, 108)
+        val patchW = (w * 0.034f).toInt().coerceIn(24, 96)
+        val patchH = (h * 0.068f).toInt().coerceIn(24, 96)
+        val searchHalfW = (w * 0.036f).toInt().coerceIn(28, 104)
+        val searchHalfH = (h * 0.078f).toInt().coerceIn(32, 118)
         val tolX = (w * 0.0085f).coerceAtLeast(5f)
         val tolY = (h * 0.015f).coerceAtLeast(5f)
 
@@ -1462,6 +1484,13 @@ class BestiaryEngine(
         tpl: IntArray
     ): PointF? {
         if (tpl.size != mmGrid * mmGrid) return null
+        // Trava contra template preto/liso (ex.: salvo fora do minimapa em versão antiga)
+        var sumLum = 0L
+        for (p in tpl) {
+            sumLum += (((p shr 16) and 0xFF) + ((p shr 8) and 0xFF) + (p and 0xFF)) / 3
+        }
+        val avgLum = sumLum / tpl.size
+        if (avgLum < 22L) return null
         val w = frame.width
         val h = frame.height
 
