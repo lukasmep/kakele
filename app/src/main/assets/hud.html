@@ -50,7 +50,7 @@
       flex: 1;
       padding: 2px 0;
       font-weight: bold;
-      font-size: 12px;
+      font-size: 11px;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -67,6 +67,11 @@
       align-items: center;
       margin-bottom: 6px;
       gap: 4px;
+    }
+    .spell-row {
+      display: flex;
+      gap: 5px;
+      margin-bottom: 6px;
     }
     .status-box {
       background-color: #20202e;
@@ -96,35 +101,34 @@
     }
     .min-btn {
       background-color: #3a3a4d;
-      padding: 2px 8px;
+      padding: 2px 7px;
       font-size: 12px;
     }
-    .hur-pill {
+    .spell-pill {
       background-color: #3a3a4d;
       color: #e2e8f0;
-      padding: 3px 8px;
+      padding: 3px 6px;
       border-radius: 4px;
-      font-size: 11px;
+      font-size: 10px;
       font-weight: bold;
       border: 1px solid #555;
     }
-    .hur-pill.active {
+    .spell-pill.active {
       background-color: #2f855a;
       color: #ffffff;
       border-color: #68d391;
     }
-    .hur-main-btn {
-      width: 100%;
+    .spell-main-btn {
+      flex: 1;
       background-color: #3a3a4d;
       color: #e2e8f0;
       border: 1px solid #555;
-      padding: 6px;
+      padding: 6px 4px;
       border-radius: 5px;
-      font-size: 12px;
+      font-size: 11px;
       font-weight: bold;
-      margin-bottom: 6px;
     }
-    .hur-main-btn.active {
+    .spell-main-btn.active {
       background-color: #2f855a;
       color: #ffffff;
       border-color: #68d391;
@@ -175,16 +179,20 @@
 <body>
   <div class="container">
     <div class="header" id="drag-handle">
-      <span class="drag-title">⠿ KakeleBot</span>
-      <div style="display:flex; gap:4px; align-items:center;">
-        <button class="hur-pill" id="hur-mini-btn" onclick="toggleHur()">Hur</button>
+      <span class="drag-title">⠿ Bot</span>
+      <div style="display:flex; gap:3px; align-items:center;">
+        <button class="spell-pill" id="hur-mini-btn" onclick="toggleHur()">Hur</button>
+        <button class="spell-pill" id="atks-mini-btn" onclick="toggleAtkS()">AtkS</button>
         <button class="min-btn" id="min-btn" onclick="toggleMinimize()">—</button>
         <button class="min-btn" id="close-btn" style="background-color:#9b2c2c;" onclick="closeHud()">✕</button>
       </div>
     </div>
 
     <div id="tab-bestiary" class="panel">
-      <button class="hur-main-btn" id="hur-main-btn" onclick="toggleHur()">Hur: OFF</button>
+      <div class="spell-row">
+        <button class="spell-main-btn" id="hur-main-btn" onclick="toggleHur()">Hur: OFF</button>
+        <button class="spell-main-btn" id="atks-main-btn" onclick="toggleAtkS()">AtkS: OFF</button>
+      </div>
 
       <div class="row">
         <label><strong>Bestiário: Porco</strong></label>
@@ -203,13 +211,14 @@
       <div class="status-box">
         <span>Progresso: <strong id="bestiary-progress">0 / 10</strong></span><br>
         <small id="bestiary-status">Parado</small><br>
-        <small style="color:#90cdf4;">Hur: <span id="hur-status">Desligado</span></small>
+        <small style="color:#90cdf4;">Hur: <span id="hur-status">OFF</span> | AtkS: <span id="atks-status">OFF</span></small>
       </div>
 
       <hr>
       <small>Calibração (salva automático):</small>
       <div class="btn-group">
         <button id="cal-hurBtn" onclick="calibratePoint('hurBtn')">Botão Hur</button>
+        <button id="cal-atkSBtn" onclick="calibratePoint('atkSBtn')">Botão AtkS</button>
         <button id="cal-chaseBtn" onclick="calibratePoint('chaseBtn')">Botão Perseguir</button>
         <button id="cal-patrolA" onclick="calibratePoint('patrolA')">Ponto A (Chão)</button>
         <button id="cal-patrolB" onclick="calibratePoint('patrolB')">Ponto B (Chão)</button>
@@ -225,6 +234,7 @@
   <script>
     const dpr = window.devicePixelRatio || 1;
     let hurEnabled = false;
+    let atkSEnabled = false;
 
     const dragHandle = document.getElementById('drag-handle');
     let dragLastX = 0, dragLastY = 0;
@@ -280,14 +290,20 @@
 
     function toggleHur() {
       hurEnabled = !hurEnabled;
-      const miniBtn = document.getElementById('hur-mini-btn');
+      document.getElementById('hur-mini-btn').classList.toggle('active', hurEnabled);
       const mainBtn = document.getElementById('hur-main-btn');
-      miniBtn.classList.toggle('active', hurEnabled);
       mainBtn.classList.toggle('active', hurEnabled);
       mainBtn.innerText = hurEnabled ? 'Hur: ON' : 'Hur: OFF';
-      if (window.AndroidBridge) {
-        window.AndroidBridge.toggleHur(hurEnabled);
-      }
+      if (window.AndroidBridge) window.AndroidBridge.toggleHur(hurEnabled);
+    }
+
+    function toggleAtkS() {
+      atkSEnabled = !atkSEnabled;
+      document.getElementById('atks-mini-btn').classList.toggle('active', atkSEnabled);
+      const mainBtn = document.getElementById('atks-main-btn');
+      mainBtn.classList.toggle('active', atkSEnabled);
+      mainBtn.innerText = atkSEnabled ? 'AtkS: ON' : 'AtkS: OFF';
+      if (window.AndroidBridge) window.AndroidBridge.toggleAtkS(atkSEnabled);
     }
 
     function closeHud() {
@@ -301,9 +317,7 @@
       const isHidden = panel.classList.toggle('hidden');
       header.classList.toggle('minimized', isHidden);
       btn.innerText = isHidden ? '+' : '—';
-      if (window.AndroidBridge) {
-        window.AndroidBridge.setMinimized(isHidden);
-      }
+      if (window.AndroidBridge) window.AndroidBridge.setMinimized(isHidden);
     }
 
     let currentGoal = 10;
@@ -321,18 +335,14 @@
     }
 
     function calibratePoint(pointName) {
-      if (window.AndroidBridge) {
-        window.AndroidBridge.startPointCalibration(pointName);
-      }
+      if (window.AndroidBridge) window.AndroidBridge.startPointCalibration(pointName);
     }
 
     function markCalibrated(pointName) {
       const btn = document.getElementById('cal-' + pointName);
       if (btn) {
         btn.classList.add('calibrated');
-        if (!btn.innerText.includes('✓')) {
-          btn.innerText = btn.innerText + ' ✓';
-        }
+        if (!btn.innerText.includes('✓')) btn.innerText = btn.innerText + ' ✓';
       }
     }
 
@@ -346,6 +356,10 @@
 
     function updateHurStatus(text) {
       document.getElementById('hur-status').innerText = text;
+    }
+
+    function updateAtkSStatus(text) {
+      document.getElementById('atks-status').innerText = text;
     }
 
     window.addEventListener('load', () => {
