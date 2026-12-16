@@ -33,7 +33,9 @@ class BestiaryEngine(
     )
 
     var isRunning = false
-    var isPaused = false
+    private var pausedFlag = false
+    val isPaused: Boolean
+        get() = pausedFlag
     var isAutoHurEnabled = false
     var isAutoAtkSEnabled = false
     var currentState = State.IDLE
@@ -136,7 +138,7 @@ class BestiaryEngine(
 
     fun stop() {
         isRunning = false
-        isPaused = false
+        pausedFlag = false
         currentState = State.IDLE
         hadLockedTarget = false
         prevFrameSig = null
@@ -145,7 +147,7 @@ class BestiaryEngine(
     }
 
     fun setPaused(paused: Boolean) {
-        isPaused = paused
+        pausedFlag = paused
         if (paused) {
             onStatusChanged("Pausado")
         } else if (isRunning) {
