@@ -486,7 +486,7 @@
 
       <!-- ABA CALIB -->
       <div id="tab-calib" class="panel hidden">
-        <small>Calibração (salva automático):</small>
+        <small>Calibre com o ícone <strong>colorido</strong> (bot acha pela imagem mesmo se mover):</small>
         <div class="btn-group">
           <button id="cal-healSpellBtn" onclick="calibratePoint('healSpellBtn')">Botão Cura (Magia)</button>
           <button id="cal-hpPotBtn" onclick="calibratePoint('hpPotBtn')">Botão Poção HP</button>
@@ -729,11 +729,12 @@
       if (window.AndroidBridge) window.AndroidBridge.startPointCalibration(pointName);
     }
 
-    function markCalibrated(pointName) {
+    function markCalibrated(pointName, hasImage) {
       const btn = document.getElementById('cal-' + pointName);
       if (btn) {
         btn.classList.add('calibrated');
-        if (!btn.innerText.includes('✓')) btn.innerText = btn.innerText + ' ✓';
+        const base = btn.innerText.replace(' ✓ 🖼', '').replace(' ✓', '');
+        btn.innerText = hasImage ? (base + ' ✓ 🖼') : (base + ' ✓');
       }
     }
 
