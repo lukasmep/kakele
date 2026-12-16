@@ -69,6 +69,16 @@ class BestiaryEngine(
     private var lastAtkSUiText = ""
     private val atkSDurationMs = 24000L
 
+    // Cooldown global entre magias (evita "Você está exausto." ao ativar Hur + AtkS juntos)
+    private var lastAnySpellCastTime = 0L
+    private val spellGlobalCooldownMs = 2300L
+
+    // Retorno automático ao chiqueirinho pelo minimapa após 30s sem atacar porco
+    private var lastPigAttackTime = 0L
+    private val noPigReturnTimeoutMs = 30000L
+    private var returnViaMapStep = 0 // 0=normal, 1=mapa aberto aguardando clique, 2=caminhando de volta
+    private var returnViaMapTime = 0L
+
     private var hadLockedTarget = false
     private var lastLockedDist = Float.MAX_VALUE
     private var bestApproachDist = Float.MAX_VALUE
@@ -122,6 +132,9 @@ class BestiaryEngine(
         lastLockedDist = Float.MAX_VALUE
         bestApproachDist = Float.MAX_VALUE
         lastProgressTime = now
+        lastPigAttackTime = now
+        returnViaMapStep = 0
+        returnViaMapTime = 0L
         meleeSince = 0L
         noPigSince = 0L
         ignoredSpots.clear()
@@ -141,6 +154,7 @@ class BestiaryEngine(
         pausedFlag = false
         currentState = State.IDLE
         hadLockedTarget = false
+        returnViaMapStep = 0
         prevFrameSig = null
         ignoredSpots.clear()
         onStatusChanged("Parado")
@@ -151,7 +165,10 @@ class BestiaryEngine(
         if (paused) {
             onStatusChanged("Pausado")
         } else if (isRunning) {
-            lastProgressTime = System.currentTimeMillis()
+            val now = System.currentTimeMillis()
+            lastProgressTime = now
+            lastPigAttackTime = now
+            returnViaMapStep = 0
             onStatusChanged("Retomando...")
         }
     }
@@ -224,6 +241,9 @@ class BestiaryEngine(
 
         if (!isRunning) return
 
+        // 0.5) Se passou de 30s sem atacar nenhum porco, abre o minimapa e clica no meio do chiqueirinho
+        if (handleReturnToPenViaMinimap(frame, now)) return
+
         val tileSize = frame.height * 0.0914f
         val charX = frame.width * 0.50f
         val charY = frame.height * 0.50f
@@ -256,6 +276,7 @@ class BestiaryEngine(
         // 2) Se JÁ existe um Porco travado com mira vermelha:
         if (lockedPig != null) {
             noPigSince = 0L
+            lastPigAttackTime = now
             hadLockedTarget = true
             lastLockedDist = lockedPig.dist
             currentState = State.HUNTING
@@ -359,6 +380,124 @@ class BestiaryEngine(
     }
 
     /**
+     * Se ficar mais de 30s sem atacar nenhum porco, abre o minimapa (canto superior direito)
+     * e clica exatamente no meio do retângulo marrom do chiqueirinho no mapa grande.
+     */
+    private fun handleReturnToPenViaMinimap(frame: Bitmap, now: Long): Boolean {
+        val w = frame.width
+        val h = frame.height
+
+        when (returnViaMapStep) {
+            0 -> {
+                if (lastPigAttackTime > 0L && now - lastPigAttackTime >= noPigReturnTimeoutMs) {
+                    if (!canTap(now)) return true
+                    // Passo 1: clica no minimapa (canto superior direito)
+                    tapUiButton(now, w * 0.955f, h * 0.145f)
+                    returnViaMapStep = 1
+                    returnViaMapTime = now
+                    hadLockedTarget = false
+                    onStatusChanged("30s sem porco: abrindo mapa...")
+                    return true
+                }
+                return false
+            }
+
+            1 -> {
+                // Aguarda ~900ms para o mapa grande abrir completamente
+                if (now - returnViaMapTime < 900L) return true
+                if (!canTap(now)) return true
+
+                val penCenter = findBrownPenCenterOnBigMap(frame)
+                if (penCenter != null) {
+                    tapUiButton(now, penCenter.x, penCenter.y)
+                    onStatusChanged("Voltando ao chiqueirinho...")
+                } else {
+                    // Fallback: fecha o mapa clicando no canto superior direito novamente
+                    tapUiButton(now, w * 0.955f, h * 0.145f)
+                    onStatusChanged("Chiqueirinho fora do mapa, patrulhando...")
+                }
+
+                returnViaMapStep = 2
+                returnViaMapTime = now
+                lastPigAttackTime = now
+                offsetX = 0f
+                offsetY = 0f
+                noPigSince = 0L
+                return true
+            }
+
+            2 -> {
+                // Aguarda ~3s enquanto o personagem caminha de volta pelo pathfinding do jogo
+                if (now - returnViaMapTime < 3000L) {
+                    return true
+                }
+                returnViaMapStep = 0
+                onStatusChanged("Procurando Porco...")
+                return false
+            }
+        }
+        return false
+    }
+
+    /**
+     * Procura o retângulo marrom do chiqueirinho no mapa grande aberto (RGB médio ~177, 111, 48)
+     * usando uma janela deslizante para achar exatamente o centro do cercado.
+     */
+    private fun findBrownPenCenterOnBigMap(frame: Bitmap): PointF? {
+        val w = frame.width
+        val h = frame.height
+
+        // Área interna do mapa grande (ignora bordas e HUD)
+        val x0 = (w * 0.28f).toInt()
+        val x1 = (w * 0.72f).toInt()
+        val y0 = (h * 0.18f).toInt()
+        val y1 = (h * 0.82f).toInt()
+
+        val step = 12
+        val halfWin = 36 // janela 72x72px (~tamanho central do chiqueirinho no mapa grande)
+
+        var bestScore = 0
+        var bestX = 0f
+        var bestY = 0f
+
+        var y = y0 + halfWin
+        while (y <= y1 - halfWin) {
+            var x = x0 + halfWin
+            while (x <= x1 - halfWin) {
+                var hits = 0
+                var wy = y - halfWin
+                while (wy <= y + halfWin) {
+                    var wx = x - halfWin
+                    while (wx <= x + halfWin) {
+                        if (isMapBrownPen(frame.getPixel(wx, wy))) {
+                            hits++
+                        }
+                        wx += 12
+                    }
+                    wy += 12
+                }
+                if (hits > bestScore) {
+                    bestScore = hits
+                    bestX = x.toFloat()
+                    bestY = y.toFloat()
+                }
+                x += step * 2
+            }
+            y += step * 2
+        }
+
+        // Exige pelo menos 22 pontos marrons dentro da janela 7x7 (49 pontos) para confirmar que é o chiqueirinho
+        return if (bestScore >= 22) PointF(bestX, bestY) else null
+    }
+
+    private fun isMapBrownPen(pixel: Int): Boolean {
+        val r = Color.red(pixel)
+        val g = Color.green(pixel)
+        val b = Color.blue(pixel)
+        return r in 140..210 && g in 80..140 && b in 25..78 && (r - g) in 42..85 && (g - b) in 38..82
+    }
+
+    /**
      * Detecta o popup central "Captcha" com o botão amarelo/laranja "Não Estou Trapaceando"
      * e clica automaticamente no centro do botão.
      */
@@ -439,8 +578,15 @@ class BestiaryEngine(
             return false
         }
 
+        // Espera o cooldown global da outra magia (evita "Você está exausto.")
+        if (now - lastAnySpellCastTime < spellGlobalCooldownMs) {
+            emitHurStatus("CD...")
+            return false
+        }
+
         if (canTap(now)) {
             tapHurButton(frame, now)
+            lastAnySpellCastTime = now
             emitHurStatus("24s")
             return true
         }
@@ -448,7 +594,7 @@ class BestiaryEngine(
     }
 
     /**
-     * Renova o AtkS (botão ao lado do Hur) respeitando o tempo da magia sem spammar.
+     * Renova o AtkS (botão ao lado do Hur) aguardando o CD global do Hur para não dar "Você está exausto.".
      */
     private fun checkAndRenewAtkS(frame: Bitmap, now: Long): Boolean {
         val elapsed = now - lastAtkSCastTime
@@ -458,8 +604,15 @@ class BestiaryEngine(
             return false
         }
 
+        // Espera o cooldown global da outra magia (evita "Você está exausto.")
+        if (now - lastAnySpellCastTime < spellGlobalCooldownMs) {
+            emitAtkSStatus("CD...")
+            return false
+        }
+
         if (canTap(now)) {
             tapAtkSButton(frame, now)
+            lastAnySpellCastTime = now
             emitAtkSStatus("24s")
             return true
         }
@@ -534,6 +687,7 @@ class BestiaryEngine(
         bestApproachDist = best.dist
         lastLockedDist = best.dist
         hadLockedTarget = true
+        lastPigAttackTime = now
         meleeSince = 0L
         noPigSince = 0L
         lastPatrolTapTime = 0L
