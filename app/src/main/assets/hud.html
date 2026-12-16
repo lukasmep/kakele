@@ -91,6 +91,9 @@
       font-size: 11px;
       font-weight: bold;
     }
+    button.calibrated {
+      background-color: #276749;
+    }
     .min-btn {
       background-color: #3a3a4d;
       padding: 2px 8px;
@@ -204,13 +207,13 @@
       </div>
 
       <hr>
-      <small>Calibração (opcional):</small>
+      <small>Calibração (salva automático):</small>
       <div class="btn-group">
-        <button onclick="calibratePoint('hurBtn')">Botão Hur</button>
-        <button onclick="calibratePoint('chaseBtn')">Botão Perseguir</button>
-        <button onclick="calibratePoint('patrolA')">Ponto A (Chão)</button>
-        <button onclick="calibratePoint('patrolB')">Ponto B (Chão)</button>
-        <button onclick="calibratePoint('attackBtn')">Botão Ataque</button>
+        <button id="cal-hurBtn" onclick="calibratePoint('hurBtn')">Botão Hur</button>
+        <button id="cal-chaseBtn" onclick="calibratePoint('chaseBtn')">Botão Perseguir</button>
+        <button id="cal-patrolA" onclick="calibratePoint('patrolA')">Ponto A (Chão)</button>
+        <button id="cal-patrolB" onclick="calibratePoint('patrolB')">Ponto B (Chão)</button>
+        <button id="cal-attackBtn" onclick="calibratePoint('attackBtn')">Botão Ataque</button>
       </div>
     </div>
 
@@ -323,6 +326,16 @@
       }
     }
 
+    function markCalibrated(pointName) {
+      const btn = document.getElementById('cal-' + pointName);
+      if (btn) {
+        btn.classList.add('calibrated');
+        if (!btn.innerText.includes('✓')) {
+          btn.innerText = btn.innerText + ' ✓';
+        }
+      }
+    }
+
     function updateBestiaryProgress(current, goal) {
       document.getElementById('bestiary-progress').innerText = `${current} / ${goal}`;
     }
@@ -334,6 +347,12 @@
     function updateHurStatus(text) {
       document.getElementById('hur-status').innerText = text;
     }
+
+    window.addEventListener('load', () => {
+      if (window.AndroidBridge && window.AndroidBridge.onHudReady) {
+        window.AndroidBridge.onHudReady();
+      }
+    });
   </script>
 </body>
 </html>
