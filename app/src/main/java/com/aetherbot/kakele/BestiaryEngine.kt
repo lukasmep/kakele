@@ -8,13 +8,14 @@ import kotlin.math.hypot
 import kotlin.random.Random
 
 class BestiaryEngine(
-    private val onTap: (x: Float, y: Float) -> Unit,
+    private val onTap: (x: Float, y: Float, durationMs: Long) -> Unit,
     private val onKillCountUpdated: (current: Int, goal: Int) -> Unit,
     private val onGoalReached: () -> Unit,
-    private val onStatusChanged: (status: String) -> Unit
+    private val onStatusChanged: (status: String) -> Unit,
+    private val onHurStatusChanged: (status: String) -> Unit = {}
 ) {
 
-    enum class State { IDLE, SCAN_TARGET, APPROACH, WAIT_KILL, PATROL }
+    enum class State { IDLE, HUNTING, PATROL }
 
     private data class PigTarget(
         val x: Float,
@@ -24,88 +25,104 @@ class BestiaryEngine(
         val behindFence: Boolean
     )
 
+    private data class IgnoredSpot(
+        val x: Float,
+        val y: Float,
+        val untilMs: Long
+    )
+
     var isRunning = false
+    var isAutoHurEnabled = false
     var currentState = State.IDLE
 
     var killGoal = 10
     var currentKills = 0
 
-    // Pontos opcionais calibrados no HUD
+    // Pontos calibrados (salvos permanentemente no BotService via SharedPreferences)
     var patrolPointA = PointF(0f, 0f)
     var patrolPointB = PointF(0f, 0f)
     var attackButton = PointF(0f, 0f)
+    var chaseButton = PointF(0f, 0f)
+    var hurButton = PointF(0f, 0f)
 
     private var goingToB = true
-    private var lastActionTime = 0L
     private var lastTapTime = 0L
-    private var lastWalkTapTime = 0L
-    private var approachStart = 0L
+    private var lastLockTapTime = 0L
+    private var lastChaseTapTime = 0L
+    private var lastPatrolTapTime = 0L
+    private var lastActionTime = 0L
+
+    // Controle do Auto-Hur
+    private var lastHurCastTime = 0L
+    private var lastHurUiText = ""
+    private val hurRecastCooldownMs = 2800L
+    private val hurFallbackDurationMs = 25500L
 
     private var hadLockedTarget = false
     private var lastLockedDist = Float.MAX_VALUE
-    private var noMoveFrames = 0
-    private var ignorePigsUntil = 0L
-
-    // --- Melhorias: acompanhar porco que anda e não largar o local ---
     private var bestApproachDist = Float.MAX_VALUE
     private var lastProgressTime = 0L
+    private var meleeSince = 0L
     private var noPigSince = 0L
-    private val noPigPatrolDelayMs = 2500L   // espera antes de sair patrulhando quando não vê porco
 
-    // Deslocamento estimado desde que o bot iniciou (em tiles) + "coleira"
+    private val ignoredSpots = mutableListOf<IgnoredSpot>()
+
+    // Coleira para manter a patrulha perto do spot
     private var offsetX = 0f
     private var offsetY = 0f
     private var chaseVecX = 0f
     private var chaseVecY = 0f
     private var lastPatrolVecX = 0f
     private var lastPatrolVecY = 0f
-    var leashTiles = 5f   // distância máxima que a patrulha pode se afastar do ponto inicial
+    var leashTiles = 5.5f
 
-    // Passos mais curtos (2.2 tiles) para patrulhar sem escapar pelo portão do cercado
     private val patrolDirs = arrayOf(
-        Pair(0f, -2.2f),   // 0: Cima
-        Pair(-2.2f, 0f),   // 1: Esquerda
-        Pair(0f, 2.2f),    // 2: Baixo
-        Pair(2.2f, 0f),    // 3: Direita
-        Pair(-1.8f, -1.8f),// 4: Cima-Esquerda
-        Pair(1.8f, -1.8f), // 5: Cima-Direita
-        Pair(-1.8f, 1.8f), // 6: Baixo-Esquerda
-        Pair(1.8f, 1.8f)   // 7: Baixo-Direita
+        Pair(0f, -2.4f),   // 0: Cima
+        Pair(-2.4f, 0f),   // 1: Esquerda
+        Pair(0f, 2.4f),    // 2: Baixo
+        Pair(2.4f, 0f),    // 3: Direita
+        Pair(-2.0f, -2.0f),// 4: Cima-Esquerda
+        Pair(2.0f, -2.0f), // 5: Cima-Direita
+        Pair(-2.0f, 2.0f), // 6: Baixo-Esquerda
+        Pair(2.0f, 2.0f)   // 7: Baixo-Direita
     )
     private var patrolDirIdx = 0
     private var lastMovedDirIdx = -1
     private var sameDirSteps = 0
-    private var lastPatrolTapTime = 0L
     private var prevFrameSig: IntArray? = null
 
-    private val tapGapMs = 300L
+    private val tapGapMs = 220L
+    private val uiButtonTapDurationMs = 95L
+    private val mapTapDurationMs = 60L
+    private val noPigPatrolDelayMs = 1500L
 
     fun start(goal: Int) {
         killGoal = goal
         currentKills = 0
         isRunning = true
-        currentState = State.SCAN_TARGET
-        lastActionTime = System.currentTimeMillis()
+        currentState = State.HUNTING
+        val now = System.currentTimeMillis()
+        lastActionTime = now
         lastTapTime = 0L
-        lastWalkTapTime = 0L
+        lastLockTapTime = 0L
+        lastChaseTapTime = 0L
         lastPatrolTapTime = 0L
-        approachStart = 0L
         hadLockedTarget = false
         lastLockedDist = Float.MAX_VALUE
-        noMoveFrames = 0
-        ignorePigsUntil = 0L
+        bestApproachDist = Float.MAX_VALUE
+        lastProgressTime = now
+        meleeSince = 0L
+        noPigSince = 0L
+        ignoredSpots.clear()
         patrolDirIdx = 0
         lastMovedDirIdx = -1
         sameDirSteps = 0
         prevFrameSig = null
-        bestApproachDist = Float.MAX_VALUE
-        lastProgressTime = 0L
-        noPigSince = 0L
         offsetX = 0f; offsetY = 0f
         chaseVecX = 0f; chaseVecY = 0f
         lastPatrolVecX = 0f; lastPatrolVecY = 0f
         onKillCountUpdated(currentKills, killGoal)
-        onStatusChanged("Procurando Porco...")
+        onStatusChanged("Ativando modo perseguir...")
     }
 
     fun stop() {
@@ -113,31 +130,68 @@ class BestiaryEngine(
         currentState = State.IDLE
         hadLockedTarget = false
         prevFrameSig = null
+        ignoredSpots.clear()
         onStatusChanged("Parado")
+    }
+
+    fun setAutoHur(enabled: Boolean) {
+        isAutoHurEnabled = enabled
+        if (enabled) {
+            lastHurCastTime = 0L
+            emitHurStatus("Ativando...")
+        } else {
+            emitHurStatus("Desligado")
+        }
+    }
+
+    private fun emitHurStatus(text: String) {
+        if (text != lastHurUiText) {
+            lastHurUiText = text
+            onHurStatusChanged(text)
+        }
     }
 
     private fun canTap(now: Long): Boolean = (now - lastTapTime) >= tapGapMs
 
-    private fun tap(now: Long, x: Float, y: Float, jitter: Float = 3f) {
-        tapWithJitter(x, y, jitter)
+    private fun tapMap(now: Long, x: Float, y: Float, jitter: Float = 3f) {
+        val jx = x + Random.nextFloat() * (jitter * 2) - jitter
+        val jy = y + Random.nextFloat() * (jitter * 2) - jitter
+        onTap(jx, jy, mapTapDurationMs)
+        lastTapTime = now
+    }
+
+    private fun tapUiButton(now: Long, x: Float, y: Float) {
+        // Botões de UI do Kakele (Hur, Perseguir, Ataque) precisam de toque firme (95ms) e sem jitter excessivo
+        val jx = x + Random.nextFloat() * 4f - 2f
+        val jy = y + Random.nextFloat() * 4f - 2f
+        onTap(jx, jy, uiButtonTapDurationMs)
         lastTapTime = now
     }
 
     fun processFrame(frame: Bitmap) {
-        if (!isRunning) return
+        if (!isRunning && !isAutoHurEnabled) return
         val now = System.currentTimeMillis()
 
-        // Medição exata da grade do Kakele: 1 tile = 9,14% da altura da tela, personagem em (50%, 50%)
+        // 0) Auto-Hur tem prioridade: se precisar renovar neste frame, faz SÓ o toque do Hur e retorna
+        // para nenhum outro toque competir ou cancelar o gesto da magia
+        if (isAutoHurEnabled) {
+            val didCastHur = checkAndRenewHur(frame, now)
+            if (didCastHur) return
+        }
+
+        if (!isRunning) return
+
         val tileSize = frame.height * 0.0914f
         val charX = frame.width * 0.50f
         val charY = frame.height * 0.50f
+
+        ignoredSpots.removeAll { it.untilMs <= now }
 
         val currSig = captureFrameSignature(frame)
         val cameraMoved = prevFrameSig?.let { hasCameraMoved(it, currSig) } ?: true
         prevFrameSig = currSig
 
-        // Se patrulhou e a câmera não mexeu, muda de direção (sem inverter 180° imediatamente)
-        if (lastPatrolTapTime > 0L && now - lastPatrolTapTime in 900L..2600L && !cameraMoved) {
+        if (lastPatrolTapTime > 0L && now - lastPatrolTapTime in 700L..2200L && !cameraMoved) {
             patrolDirIdx = nextNonOppositeDir(patrolDirIdx)
             sameDirSteps = 0
             lastPatrolTapTime = 0L
@@ -145,288 +199,360 @@ class BestiaryEngine(
             lastPatrolVecX = 0f; lastPatrolVecY = 0f
         }
 
+        val chaseOn = isChaseModeActive(frame)
         val allPigs = findAllPigs(frame, charX, charY, tileSize)
-        val reachablePigs = allPigs.filter { !it.behindFence }
-
         val lockedPig = allPigs.firstOrNull { it.isLocked }
-        val lockedReachable = reachablePigs.firstOrNull { it.isLocked }
 
-        // 1. Confirmação instantânea de abate quando a mira vermelha some de perto
-        if (hadLockedTarget && lockedPig == null && lastLockedDist <= tileSize * 2.2f) {
+        // 1) Garante Modo Perseguir (bonequinho vermelho) ligado ANTES de qualquer clique em criatura.
+        // Faz o toque isolado no frame para o Kakele sempre registrar a ativação.
+        if (!chaseOn && allPigs.isNotEmpty() && now - lastChaseTapTime >= 900L && canTap(now)) {
+            tapChaseButton(frame, now)
+            onStatusChanged("Ligando Perseguir...")
+            return
+        }
+
+        // 2) Se JÁ existe um Porco travado com mira vermelha:
+        if (lockedPig != null) {
+            noPigSince = 0L
+            hadLockedTarget = true
+            lastLockedDist = lockedPig.dist
+            currentState = State.HUNTING
+
+            if (lockedPig.dist <= tileSize * 1.55f) {
+                if (meleeSince == 0L) meleeSince = now
+                lastProgressTime = now
+                bestApproachDist = lockedPig.dist
+
+                if (attackButton.x > 0f && attackButton.y > 0f && now - lastTapTime > 1200L) {
+                    tapUiButton(now, attackButton.x, attackButton.y)
+                }
+
+                if (now - meleeSince > 4000L) {
+                    blacklistSpot(lockedPig.x, lockedPig.y, now + 3000L)
+                    meleeSince = 0L
+                    hadLockedTarget = false
+                    pickAndLockNextPig(frame, allPigs, now, charX, charY, tileSize, exclude = lockedPig)
+                } else {
+                    onStatusChanged("Atacando Porco...")
+                }
+                return
+            }
+
+            meleeSince = 0L
+            if (cameraMoved || lockedPig.dist < bestApproachDist - tileSize * 0.22f) {
+                lastProgressTime = now
+            }
+            if (lockedPig.dist < bestApproachDist) {
+                bestApproachDist = lockedPig.dist
+            }
+
+            if (now - lastProgressTime > 2400L) {
+                blacklistSpot(lockedPig.x, lockedPig.y, now + 4500L)
+                hadLockedTarget = false
+                lastProgressTime = now
+                bestApproachDist = Float.MAX_VALUE
+                onStatusChanged("Alvo inacessível, trocando...")
+                if (!pickAndLockNextPig(frame, allPigs, now, charX, charY, tileSize, exclude = lockedPig)) {
+                    doPatrolStep(frame, now, charX, charY, tileSize)
+                }
+                return
+            }
+
+            onStatusChanged("Perseguindo Porco...")
+            return
+        }
+
+        // 3) Nenhum Porco travado no frame atual:
+        if (now - lastLockTapTime < 480L) {
+            return
+        }
+
+        var justKilled = false
+        if (hadLockedTarget && lastLockedDist <= tileSize * 3.0f) {
             hadLockedTarget = false
             lastLockedDist = Float.MAX_VALUE
-            noMoveFrames = 0
+            meleeSince = 0L
             registerKill()
             currentKills++
             onKillCountUpdated(currentKills, killGoal)
+            justKilled = true
 
             if (currentKills >= killGoal) {
                 stop()
                 onGoalReached()
                 return
             }
+        } else {
+            hadLockedTarget = false
+            meleeSince = 0L
+        }
 
-            lastActionTime = now
-            currentState = State.SCAN_TARGET
-            onStatusChanged("Abate ($currentKills/$killGoal) - Próximo!")
-            engageBestPig(frame, reachablePigs, now, charX, charY, tileSize)
+        // 4) Transição instantânea para o próximo Porco
+        val lockedNext = pickAndLockNextPig(
+            frame = frame,
+            allPigs = allPigs,
+            now = now,
+            charX = charX,
+            charY = charY,
+            tileSize = tileSize,
+            exclude = null,
+            statusPrefix = if (justKilled) "Abate ($currentKills/$killGoal) → " else ""
+        )
+
+        if (lockedNext) {
+            currentState = State.HUNTING
             return
         }
 
-        when (currentState) {
-            State.SCAN_TARGET -> {
-                engageBestPig(frame, reachablePigs, now, charX, charY, tileSize)
-            }
-
-            State.APPROACH -> {
-                val activePig = lockedReachable ?: reachablePigs.firstOrNull()
-                if (activePig == null) {
-                    hadLockedTarget = false
-                    noMoveFrames = 0
-                    currentState = State.PATROL
-                    lastActionTime = now
-                    onStatusChanged("Sem porco acessível, patrulhando...")
-                    return
-                }
-
-                hadLockedTarget = activePig.isLocked
-                lastLockedDist = activePig.dist
-
-                // Chegou a 1 quadrado (lateral ou diagonal): entra em combate
-                if (activePig.dist <= tileSize * 1.48f) {
-                    if (!activePig.isLocked && canTap(now)) {
-                        tap(now, activePig.x, activePig.y)
-                        hadLockedTarget = true
-                    } else if (attackButton.x > 0f && attackButton.y > 0f && canTap(now)) {
-                        tap(now, attackButton.x, attackButton.y)
-                    }
-                    noMoveFrames = 0
-                    lastActionTime = now
-                    currentState = State.WAIT_KILL
-                    onStatusChanged("Atacando Porco...")
-                    return
-                }
-
-                // Progresso = a câmera andou OU o porco ficou mais perto.
-                // Timeout de 3,2s (~3 frames de captura) evita desistir cedo quando o porco dá 1 passo.
-                if (cameraMoved || activePig.dist < bestApproachDist - tileSize * 0.25f) {
-                    lastProgressTime = now
-                }
-                if (activePig.dist < bestApproachDist) bestApproachDist = activePig.dist
-
-                if (now - lastProgressTime > 3200L || now - approachStart > 10000L) {
-                    noMoveFrames = 0
-                    hadLockedTarget = false
-                    ignorePigsUntil = now + 1800L
-                    patrolDirIdx = nextNonOppositeDir(patrolDirIdx)
-                    sameDirSteps = 0
-                    currentState = State.PATROL
-                    lastActionTime = now
-                    onStatusChanged("Contornando obstáculo...")
-                    return
-                }
-
-                // Se perdeu a mira vermelha, trava de novo e já caminha na sequência
-                if (!activePig.isLocked && canTap(now)) {
-                    tap(now, activePig.x, activePig.y)
-                    hadLockedTarget = true
-                    val walk = findBestAdjacentWalkTile(frame, activePig, charX, charY, tileSize)
-                    if (walk != null) {
-                        tapWithJitter(walk.x, walk.y, jitter = 3f)
-                        lastWalkTapTime = now
-                    }
-                    onStatusChanged("Indo até Porco...")
-                    return
-                }
-
-                // Re-mira o destino com frequência: perto do porco a cada 0,45 s, longe a cada 0,8 s
-                val retapMs = if (activePig.dist <= tileSize * 3.2f) 450L else 800L
-                if (canTap(now) && now - lastWalkTapTime >= retapMs) {
-                    val walk = findBestAdjacentWalkTile(frame, activePig, charX, charY, tileSize)
-                    if (walk != null) {
-                        tap(now, walk.x, walk.y, jitter = 3f)
-                        lastWalkTapTime = now
-                        onStatusChanged("Andando até Porco...")
-                    } else {
-                        noMoveFrames = 0
-                        hadLockedTarget = false
-                        ignorePigsUntil = now + 1600L
-                        currentState = State.PATROL
-                        onStatusChanged("Sem acesso ao Porco, patrulhando...")
-                    }
-                }
-            }
-
-            State.WAIT_KILL -> {
-                if (lockedPig != null && !lockedPig.behindFence) {
-                    hadLockedTarget = true
-                    lastLockedDist = lockedPig.dist
-
-                    if (lockedPig.dist > tileSize * 1.55f) {
-                        approachStart = now
-                        lastProgressTime = now
-                        bestApproachDist = Float.MAX_VALUE
-                        noMoveFrames = 0
-                        currentState = State.APPROACH
-                        val walk = findBestAdjacentWalkTile(frame, lockedPig, charX, charY, tileSize)
-                        if (walk != null && canTap(now)) {
-                            tap(now, walk.x, walk.y, jitter = 3f)
-                            lastWalkTapTime = now
-                        }
-                        onStatusChanged("Perseguindo Porco...")
-                        return
-                    }
-
-                    if (now - lastActionTime > 3800L) {
-                        hadLockedTarget = false
-                        currentState = State.SCAN_TARGET
-                        lastActionTime = now
-                    }
-                    return
-                }
-
-                if (now - lastActionTime < 800L) return
-
-                val adjacentPig = reachablePigs.firstOrNull { it.dist <= tileSize * 1.48f }
-                if (adjacentPig != null && now - lastActionTime < 2200L) {
-                    if (canTap(now)) {
-                        tap(now, adjacentPig.x, adjacentPig.y)
-                        hadLockedTarget = true
-                        lastLockedDist = adjacentPig.dist
-                        onStatusChanged("Re-travando Porco...")
-                    }
-                    return
-                }
-
-                hadLockedTarget = false
-                registerKill()
-                currentKills++
-                onKillCountUpdated(currentKills, killGoal)
-
-                if (currentKills >= killGoal) {
-                    stop()
-                    onGoalReached()
-                    return
-                }
-
-                lastActionTime = now
-                currentState = State.SCAN_TARGET
-                onStatusChanged("Abate ($currentKills/$killGoal) - Próximo!")
-                engageBestPig(frame, reachablePigs, now, charX, charY, tileSize)
-            }
-
-            State.PATROL -> {
-                // Se apareceu porco acessível durante a patrulha, ataca imediatamente
-                if (now >= ignorePigsUntil && reachablePigs.isNotEmpty()) {
-                    currentState = State.SCAN_TARGET
-                    engageBestPig(frame, reachablePigs, now, charX, charY, tileSize)
-                    return
-                }
-
-                // Se a câmera ainda está andando do passo anterior, espera concluir antes de clicar de novo
-                if (cameraMoved && now - lastPatrolTapTime < 1500L) {
-                    currentState = State.SCAN_TARGET
-                    return
-                }
-
-                if (!canTap(now)) return
-
-                if (patrolPointA.x > 0f && patrolPointA.y > 0f && patrolPointB.x > 0f && patrolPointB.y > 0f) {
-                    val dest = if (goingToB) patrolPointB else patrolPointA
-                    tap(now, dest.x, dest.y, jitter = 5f)
-                    goingToB = !goingToB
-                    lastActionTime = now
-                    lastPatrolTapTime = now
-                    currentState = State.SCAN_TARGET
-                    onStatusChanged(if (goingToB) "Indo ao Ponto A..." else "Indo ao Ponto B...")
-                    return
-                }
-
-                val dest = findCleanPatrolTile(frame, charX, charY, tileSize)
-                if (dest != null) {
-                    tap(now, dest.x, dest.y, jitter = 4f)
-                    lastActionTime = now
-                    lastPatrolTapTime = now
-                    onStatusChanged("Patrulhando (${dirLabel(patrolDirIdx)})...")
-                } else {
-                    patrolDirIdx = (patrolDirIdx + 1) % patrolDirs.size
-                    sameDirSteps = 0
-                    lastActionTime = now
-                    onStatusChanged("Procurando Porco...")
-                }
-                currentState = State.SCAN_TARGET
-            }
-
-            State.IDLE -> Unit
+        // 5) Nenhum Porco disponível na tela: patrulha
+        if (noPigSince == 0L) noPigSince = now
+        if (now - noPigSince >= noPigPatrolDelayMs) {
+            if (cameraMoved && now - lastPatrolTapTime < 1300L) return
+            doPatrolStep(frame, now, charX, charY, tileSize)
+        } else {
+            onStatusChanged(
+                if (justKilled) "Abate ($currentKills/$killGoal) - Procurando..." else "Procurando Porco..."
+            )
         }
     }
 
-    private fun engageBestPig(
+    /**
+     * Verifica o ícone azul do Hur logo abaixo da barra de mana no canto superior esquerdo.
+     * Retorna true se disparou o toque de renovação neste frame.
+     */
+    private fun checkAndRenewHur(frame: Bitmap, now: Long): Boolean {
+        val w = frame.width
+        val h = frame.height
+
+        val manaBottomY = findManaBarBottom(frame)
+        val y0 = if (manaBottomY > 0) {
+            (manaBottomY + (h * 0.020f).toInt()).coerceIn(0, h - 1)
+        } else {
+            (h * 0.120f).toInt()
+        }
+        val y1 = (y0 + (h * 0.078f).toInt()).coerceIn(y0 + 1, h - 1)
+        val x0 = (w * 0.095f).toInt()
+        val x1 = (w * 0.275f).toInt()
+
+        // Se o HUD estiver cobrindo os buffs, usa o timer reserva (~25.5s)
+        if (isBuffAreaCoveredByHud(frame, x0, x1, y0, y1)) {
+            if (lastHurCastTime == 0L || now - lastHurCastTime >= hurFallbackDurationMs) {
+                if (canTap(now)) {
+                    tapHurButton(frame, now)
+                    emitHurStatus("Renovando (timer)...")
+                    return true
+                }
+            } else {
+                val remSec = ((hurFallbackDurationMs - (now - lastHurCastTime)) / 1000L).coerceAtLeast(1L)
+                emitHurStatus("Ativo (~${remSec}s)")
+            }
+            return false
+        }
+
+        val hurActive = isHurBuffIconVisible(frame, x0, x1, y0, y1)
+        if (hurActive) {
+            emitHurStatus("Ativo")
+            return false
+        }
+
+        // Buff sumiu: renova com toque firme (95ms)
+        if (now - lastHurCastTime >= hurRecastCooldownMs && canTap(now)) {
+            tapHurButton(frame, now)
+            emitHurStatus("Renovando...")
+            return true
+        }
+        return false
+    }
+
+    private fun findManaBarBottom(bitmap: Bitmap): Int {
+        val w = bitmap.width
+        val h = bitmap.height
+        val xCol = (w * 0.16f).toInt().coerceIn(0, w - 1)
+        val startY = (h * 0.04f).toInt()
+        val endY = (h * 0.15f).toInt().coerceAtMost(h - 1)
+
+        var lastBlueY = -1
+        for (y in startY..endY step 2) {
+            val p = bitmap.getPixel(xCol, y)
+            val r = Color.red(p)
+            val g = Color.green(p)
+            val b = Color.blue(p)
+            if (b > 165 && r < 70 && g in 75..150) {
+                lastBlueY = y
+            }
+        }
+        return lastBlueY
+    }
+
+    private fun isHurBuffIconVisible(bitmap: Bitmap, x0: Int, x1: Int, y0: Int, y1: Int): Boolean {
+        var hits = 0
+        for (y in y0 until y1 step 2) {
+            for (x in x0 until x1 step 2) {
+                val p = bitmap.getPixel(x, y)
+                val r = Color.red(p)
+                val g = Color.green(p)
+                val b = Color.blue(p)
+                if (r < 85 && g in 55..165 && b > 188 && (b - r) >= 115 && (b - g) >= 50) {
+                    hits++
+                    if (hits >= 35) return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun isBuffAreaCoveredByHud(bitmap: Bitmap, x0: Int, x1: Int, y0: Int, y1: Int): Boolean {
+        var total = 0
+        var darkHud = 0
+        for (y in y0 until y1 step 4) {
+            for (x in x0 until x1 step 4) {
+                val p = bitmap.getPixel(x, y)
+                val r = Color.red(p)
+                val g = Color.green(p)
+                val b = Color.blue(p)
+                total++
+                if (r in 14..32 && g in 14..32 && b in 22..44) {
+                    darkHud++
+                }
+            }
+        }
+        return total > 0 && (darkHud.toFloat() / total) > 0.35f
+    }
+
+    private fun tapHurButton(frame: Bitmap, now: Long) {
+        // Usa ponto calibrado salvo; padrão ajustado no centro do primeiro botão verde (0.595w, 0.905h)
+        val tx = if (hurButton.x > 0f) hurButton.x else frame.width * 0.595f
+        val ty = if (hurButton.y > 0f) hurButton.y else frame.height * 0.905f
+        tapUiButton(now, tx, ty)
+        lastHurCastTime = now
+    }
+
+    private fun pickAndLockNextPig(
         frame: Bitmap,
-        reachablePigs: List<PigTarget>,
+        allPigs: List<PigTarget>,
+        now: Long,
+        charX: Float,
+        charY: Float,
+        tileSize: Float,
+        exclude: PigTarget? = null,
+        statusPrefix: String = ""
+    ): Boolean {
+        val candidates = allPigs.filter { pig ->
+            if (exclude != null && hypot((pig.x - exclude.x).toDouble(), (pig.y - exclude.y).toDouble()) < tileSize * 0.7f) {
+                false
+            } else {
+                !isSpotBlacklisted(pig.x, pig.y, tileSize)
+            }
+        }
+        if (candidates.isEmpty()) return false
+
+        val best = candidates.firstOrNull { !it.behindFence } ?: candidates.first()
+
+        if (!canTap(now)) return true
+
+        tapMap(now, best.x, best.y, jitter = 3f)
+        lastLockTapTime = now
+        lastActionTime = now
+        lastProgressTime = now
+        bestApproachDist = best.dist
+        lastLockedDist = best.dist
+        hadLockedTarget = true
+        meleeSince = 0L
+        noPigSince = 0L
+        lastPatrolTapTime = 0L
+        lastPatrolVecX = 0f; lastPatrolVecY = 0f
+
+        val walkedRatio = ((best.dist - tileSize).coerceAtLeast(0f) / best.dist.coerceAtLeast(1f))
+        chaseVecX = ((best.x - charX) * walkedRatio) / tileSize
+        chaseVecY = ((best.y - charY) * walkedRatio) / tileSize
+
+        onStatusChanged("${statusPrefix}Indo no Porco!")
+        return true
+    }
+
+    private fun doPatrolStep(
+        frame: Bitmap,
         now: Long,
         charX: Float,
         charY: Float,
         tileSize: Float
     ) {
-        val target = if (now >= ignorePigsUntil) {
-            reachablePigs.firstOrNull { it.isLocked } ?: reachablePigs.firstOrNull()
-        } else {
-            null
+        if (!canTap(now)) return
+        currentState = State.PATROL
+
+        if (patrolPointA.x > 0f && patrolPointA.y > 0f && patrolPointB.x > 0f && patrolPointB.y > 0f) {
+            val dest = if (goingToB) patrolPointB else patrolPointA
+            tapMap(now, dest.x, dest.y, jitter = 5f)
+            goingToB = !goingToB
+            lastActionTime = now
+            lastPatrolTapTime = now
+            onStatusChanged(if (goingToB) "Indo ao Ponto A..." else "Indo ao Ponto B...")
+            return
         }
 
-        if (target != null) {
-            if (!canTap(now)) return
-
-            lastLockedDist = target.dist
-            noMoveFrames = 0
-            lastPatrolTapTime = 0L
-            lastPatrolVecX = 0f; lastPatrolVecY = 0f
-            noPigSince = 0L
-
-            // Desconta ~1 tile pois o personagem para adjacente ao porco (mantém a coleira mais fiel)
-            val walkedRatio = ((target.dist - tileSize).coerceAtLeast(0f) / target.dist.coerceAtLeast(1f))
-            chaseVecX = ((target.x - charX) * walkedRatio) / tileSize
-            chaseVecY = ((target.y - charY) * walkedRatio) / tileSize
-
-            if (!target.isLocked) {
-                tap(now, target.x, target.y)
-            }
-            hadLockedTarget = true
-
-            if (target.dist <= tileSize * 1.48f) {
-                if (attackButton.x > 0f && attackButton.y > 0f && target.isLocked) {
-                    tap(now, attackButton.x, attackButton.y)
-                }
-                lastActionTime = now
-                currentState = State.WAIT_KILL
-                onStatusChanged("Atacando Porco...")
-            } else {
-                val walk = findBestAdjacentWalkTile(frame, target, charX, charY, tileSize)
-                if (walk != null) {
-                    tapWithJitter(walk.x, walk.y, jitter = 3f)
-                    lastWalkTapTime = now
-                }
-                approachStart = now
-                lastProgressTime = now
-                bestApproachDist = Float.MAX_VALUE
-                lastActionTime = now
-                currentState = State.APPROACH
-                onStatusChanged("Indo até Porco...")
-            }
+        val dest = findCleanPatrolTile(frame, charX, charY, tileSize)
+        if (dest != null) {
+            tapMap(now, dest.x, dest.y, jitter = 4f)
+            lastActionTime = now
+            lastPatrolTapTime = now
+            onStatusChanged("Patrulhando (${dirLabel(patrolDirIdx)})...")
         } else {
-            if (noPigSince == 0L) noPigSince = now
-            val waitedEnough = if (now < ignorePigsUntil) {
-                now - lastActionTime > 1000L
-            } else {
-                now - noPigSince > noPigPatrolDelayMs && now - lastActionTime > 1000L
-            }
-            if (waitedEnough) {
-                currentState = State.PATROL
-            } else {
-                onStatusChanged("Procurando Porco...")
+            patrolDirIdx = (patrolDirIdx + 1) % patrolDirs.size
+            sameDirSteps = 0
+            lastActionTime = now
+            onStatusChanged("Procurando Porco...")
+        }
+    }
+
+    /**
+     * Detecta o vermelho real do bonequinho correndo (ativo = vermelho escuro/vivo, inativo = cinza).
+     */
+    private fun isChaseModeActive(bitmap: Bitmap): Boolean {
+        val w = bitmap.width
+        val h = bitmap.height
+
+        val cx = if (chaseButton.x > 0f) chaseButton.x.toInt() else (w * 0.912f).toInt()
+        val cy = if (chaseButton.y > 0f) chaseButton.y.toInt() else (h * 0.941f).toInt()
+        val rx = (w * 0.032f).toInt().coerceAtLeast(28)
+        val ry = (h * 0.055f).toInt().coerceAtLeast(28)
+
+        val minX = (cx - rx).coerceIn(0, w - 1)
+        val maxX = (cx + rx).coerceIn(0, w - 1)
+        val minY = (cy - ry).coerceIn(0, h - 1)
+        val maxY = (cy + ry).coerceIn(0, h - 1)
+
+        var redHits = 0
+        for (y in minY..maxY step 3) {
+            for (x in minX..maxX step 3) {
+                val p = bitmap.getPixel(x, y)
+                val r = Color.red(p)
+                val g = Color.green(p)
+                val b = Color.blue(p)
+                // Calibrado no vermelho real do ícone (R ~110..255, G < 55, B < 55, R-G > 65)
+                if (r > 105 && g < 55 && b < 55 && (r - g) > 65 && (r - b) > 65) {
+                    redHits++
+                    if (redHits >= 18) return true
+                }
             }
         }
+        return false
+    }
+
+    private fun tapChaseButton(frame: Bitmap, now: Long) {
+        // Centro real do bonequinho correndo no canto inferior direito (ou ponto calibrado salvo)
+        val tx = if (chaseButton.x > 0f) chaseButton.x else frame.width * 0.912f
+        val ty = if (chaseButton.y > 0f) chaseButton.y else frame.height * 0.941f
+        tapUiButton(now, tx, ty)
+        lastChaseTapTime = now
+    }
+
+    private fun blacklistSpot(x: Float, y: Float, untilMs: Long) {
+        ignoredSpots.add(IgnoredSpot(x, y, untilMs))
+    }
+
+    private fun isSpotBlacklisted(x: Float, y: Float, tileSize: Float): Boolean {
+        val radius = tileSize * 0.9f
+        return ignoredSpots.any { hypot((it.x - x).toDouble(), (it.y - y).toDouble()) < radius }
     }
 
     private fun registerKill() {
@@ -437,7 +563,6 @@ class BestiaryEngine(
         noPigSince = 0L
     }
 
-    /** Direção de patrulha que mais aponta de volta para o ponto inicial. */
     private fun dirTowardHome(): Int {
         var best = patrolDirIdx
         var bestDot = -Float.MAX_VALUE
@@ -465,7 +590,6 @@ class BestiaryEngine(
     }
 
     private fun nextNonOppositeDir(idx: Int): Int {
-        // Avança 90° nas direções cardinais (nunca reverte 180° direto)
         return if (idx < 4) (idx + 1) % 4 else (idx + 1) % patrolDirs.size
     }
 
@@ -508,10 +632,6 @@ class BestiaryEngine(
         return changed >= 3
     }
 
-    /**
-     * Verifica se o personagem está pisando na terra marrom (dentro do cercado)
-     * para priorizar patrulha lá dentro sem vazar pelo portão.
-     */
     private fun isCharOnBrownGround(bitmap: Bitmap, charX: Float, charY: Float, tileSize: Float): Boolean {
         val w = bitmap.width
         val h = bitmap.height
@@ -534,9 +654,6 @@ class BestiaryEngine(
         return brown >= 3 && brown >= green
     }
 
-    /**
-     * Detector de cerca de madeira calibrado (ignora pet/montaria e textura de lama).
-     */
     private fun hasFenceBetween(
         bitmap: Bitmap,
         x1: Float,
@@ -579,7 +696,7 @@ class BestiaryEngine(
     }
 
     private fun isInsideUiExclusion(x: Float, y: Float, w: Int, h: Int): Boolean {
-        if (x < w * 0.28f && y < h * 0.16f) return true
+        if (x < w * 0.28f && y < h * 0.20f) return true
         if (x < w * 0.11f && y < h * 0.44f) return true
         if (x < w * 0.24f && y > h * 0.62f) return true
         if (x > w * 0.88f && y < h * 0.25f) return true
@@ -587,62 +704,6 @@ class BestiaryEngine(
         return false
     }
 
-    /**
-     * Identifica o quadrado imediatamente acima do personagem (que fica coberto pela cabeça/nome do boneco).
-     */
-    private fun isDirectlyAboveChar(nx: Float, ny: Float, charX: Float, charY: Float, tileSize: Float): Boolean {
-        return abs(nx - charX) < tileSize * 0.48f &&
-            (charY - ny) in (tileSize * 0.55f)..(tileSize * 1.45f)
-    }
-
-    /**
-     * Escolhe o quadrado livre imediatamente colado ao porco (1 tile de distância).
-     */
-    private fun findBestAdjacentWalkTile(
-        bitmap: Bitmap,
-        pig: PigTarget,
-        charX: Float,
-        charY: Float,
-        tileSize: Float
-    ): PointF? {
-        val offsets = arrayOf(
-            Pair(-1f, 0f), Pair(1f, 0f), Pair(0f, -1f), Pair(0f, 1f),
-            Pair(-1f, -1f), Pair(1f, -1f), Pair(-1f, 1f), Pair(1f, 1f)
-        )
-
-        var bestPoint: PointF? = null
-        var bestScore = Float.MAX_VALUE
-
-        for ((ox, oy) in offsets) {
-            val nx = pig.x + ox * tileSize
-            val ny = pig.y + oy * tileSize
-
-            if (nx < bitmap.width * 0.08f || nx > bitmap.width * 0.90f) continue
-            if (ny < bitmap.height * 0.06f || ny > bitmap.height * 0.86f) continue
-            if (isInsideUiExclusion(nx, ny, bitmap.width, bitmap.height)) continue
-
-            val distToChar = hypot((nx - charX).toDouble(), (ny - charY).toDouble()).toFloat()
-            if (distToChar < tileSize * 0.45f) continue
-
-            val relaxForCharHead = isDirectlyAboveChar(nx, ny, charX, charY, tileSize)
-            if (!isCleanWalkableTile(bitmap, nx.toInt(), ny.toInt(), relaxForCharHead)) continue
-            if (hasFenceBetween(bitmap, charX, charY, nx, ny, tileSize)) continue
-
-            val diagonalPenalty = if (ox != 0f && oy != 0f) tileSize * 0.12f else 0f
-            val score = distToChar + diagonalPenalty
-
-            if (score < bestScore) {
-                bestScore = score
-                bestPoint = PointF(nx, ny)
-            }
-        }
-        return bestPoint
-    }
-
-    /**
-     * Patrulha com passos curtos (2.2 tiles), coleira e prioridade para manter-se
-     * na terra marrom quando estiver dentro do cercado.
-     */
     private fun findCleanPatrolTile(
         bitmap: Bitmap,
         charX: Float,
@@ -660,8 +721,6 @@ class BestiaryEngine(
 
         val forbiddenRev = if (tooFar) -1 else oppositeDir(lastMovedDirIdx)
         val onBrown = isCharOnBrownGround(bitmap, charX, charY, tileSize)
-
-        // Se está na terra marrom, tenta primeiro ficar só na terra marrom antes de aceitar grama
         val brownPreferences = if (onBrown) booleanArrayOf(true, false) else booleanArrayOf(false)
 
         for (preferBrown in brownPreferences) {
@@ -676,9 +735,7 @@ class BestiaryEngine(
                         val ty = (charY + dy * scale * tileSize).coerceIn(bitmap.height * 0.10f, bitmap.height * 0.82f)
                         if (isInsideUiExclusion(tx, ty, bitmap.width, bitmap.height)) continue
 
-                        if (!isCleanWalkableTile(bitmap, tx.toInt(), ty.toInt(), relaxForCharHead = false, preferBrown = preferBrown)) {
-                            continue
-                        }
+                        if (!isCleanWalkableTile(bitmap, tx.toInt(), ty.toInt(), preferBrown)) continue
                         if (hasFenceBetween(bitmap, charX, charY, tx, ty, tileSize)) continue
 
                         if (idx == patrolDirIdx) {
@@ -790,10 +847,6 @@ class BestiaryEngine(
         return false
     }
 
-    /**
-     * Detecta a borda vermelha CONTÍNUA do quadrado de alvo (esquerda, direita e base),
-     * ignorando o topo para nunca confundir com o texto vermelho "Porco".
-     */
     private fun hasTrueRedTargetBox(bitmap: Bitmap, cx: Int, cy: Int, tileSize: Float): Boolean {
         val w = bitmap.width
         val h = bitmap.height
@@ -801,15 +854,12 @@ class BestiaryEngine(
         val maxR = (tileSize * 0.56f).toInt()
         var sidesHit = 0
 
-        // Borda esquerda
         if (hasContinuousRedEdge(bitmap, (cx - maxR).coerceAtLeast(0), (cx - minR).coerceAtLeast(0), cy, verticalEdge = true)) {
             sidesHit++
         }
-        // Borda direita
         if (hasContinuousRedEdge(bitmap, (cx + minR).coerceAtMost(w - 1), (cx + maxR).coerceAtMost(w - 1), cy, verticalEdge = true)) {
             sidesHit++
         }
-        // Borda inferior (nunca tem texto "Porco")
         if (hasContinuousRedEdge(bitmap, (cy + minR).coerceAtMost(h - 1), (cy + maxR).coerceAtMost(h - 1), cx, verticalEdge = false)) {
             sidesHit++
         }
@@ -866,7 +916,6 @@ class BestiaryEngine(
         return g in 110..225 && (g - r) >= 42 && (g - b) >= 60
     }
 
-    // Madeira escura real da cerca (b <= 22 e r-g >= 75 evita confundir com pet ou chão)
     private fun isWoodenFence(pixel: Int): Boolean {
         val r = Color.red(pixel)
         val g = Color.green(pixel)
@@ -894,7 +943,6 @@ class BestiaryEngine(
         bitmap: Bitmap,
         x: Int,
         y: Int,
-        relaxForCharHead: Boolean = false,
         preferBrown: Boolean = false
     ): Boolean {
         val w = bitmap.width
@@ -916,19 +964,12 @@ class BestiaryEngine(
             val px = (x + c[0]).coerceIn(0, w - 1)
             val py = (y + c[1]).coerceIn(0, h - 1)
             val p = bitmap.getPixel(px, py)
-            if (isWoodenFence(p) || isPigPink(p) || isWater(p)) return false
-            if (!relaxForCharHead && (isTargetRed(p) || isTreeShadowOrDark(p))) return false
+            if (isWoodenFence(p) || isPigPink(p) || isWater(p) || isTargetRed(p) || isTreeShadowOrDark(p)) {
+                return false
+            }
             if (isValidGround(p)) validCount++
             if (isBrownGround(p)) brownCount++
         }
-        if (relaxForCharHead) return true
-        if (preferBrown) return brownCount >= 6
-        return validCount >= 6
-    }
-
-    private fun tapWithJitter(x: Float, y: Float, jitter: Float = 3f) {
-        val jx = x + Random.nextFloat() * (jitter * 2) - jitter
-        val jy = y + Random.nextFloat() * (jitter * 2) - jitter
-        onTap(jx, jy)
+        return if (preferBrown) brownCount >= 6 else validCount >= 6
     }
 }

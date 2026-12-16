@@ -3,6 +3,7 @@ package com.aetherbot.kakele
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.annotation.SuppressLint
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Path
@@ -25,6 +26,8 @@ import android.webkit.WebView
 class BotService : AccessibilityService() {
 
     companion object {
+        private const val PREFS_NAME = "kakele_bot_calibration"
+
         @Volatile
         private var instance: BotService? = null
 
@@ -48,32 +51,40 @@ class BotService : AccessibilityService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isLoopActive = false
     private var nextAvailableTapTime = 0L
+    private var captureIntervalMs = 350L
 
     private var isMinimized = false
     private var expandedHeightPx = 0
 
     private val engine by lazy {
         BestiaryEngine(
-            onTap = { x, y -> performTap(x, y) },
+            onTap = { x, y, durationMs -> performTap(x, y, durationMs) },
             onKillCountUpdated = { current, goal ->
                 evalJs("updateBestiaryProgress($current, $goal)")
             },
             onGoalReached = {
                 evalJs("updateBestiaryStatus('Meta concluída!')")
                 playAlertBeep()
+                if (!engine.isAutoHurEnabled) {
+                    isLoopActive = false
+                    mainHandler.removeCallbacks(frameLoop)
+                }
             },
             onStatusChanged = { status ->
                 val safe = status.replace("'", "\\'")
                 evalJs("updateBestiaryStatus('$safe')")
+            },
+            onHurStatusChanged = { status ->
+                val safe = status.replace("'", "\\'")
+                evalJs("updateHurStatus('$safe')")
             }
         )
     }
 
     private val frameLoop = object : Runnable {
         override fun run() {
-            if (!isLoopActive || !engine.isRunning) return
+            if (!isLoopActive || (!engine.isRunning && !engine.isAutoHurEnabled)) return
             captureAndProcess()
-            mainHandler.postDelayed(this, 1050L)
         }
     }
 
@@ -81,28 +92,68 @@ class BotService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        loadSavedCalibrations()
         showHudSafe()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
 
     override fun onInterrupt() {
-        stopBotInternal()
+        stopAllInternal()
     }
 
     override fun onDestroy() {
         super.onDestroy()
         instance = null
-        stopBotInternal()
+        stopAllInternal()
         hideHudSafe()
         calibrationView?.let { runCatching { windowManager.removeView(it) } }
         calibrationView = null
     }
 
-    private fun stopBotInternal() {
+    private fun saveCalibration(pointName: String, pt: PointF) {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putFloat("${pointName}_x", pt.x)
+            .putFloat("${pointName}_y", pt.y)
+            .apply()
+    }
+
+    private fun loadSavedCalibrations() {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        fun readPoint(name: String): PointF {
+            val x = prefs.getFloat("${name}_x", 0f)
+            val y = prefs.getFloat("${name}_y", 0f)
+            return PointF(x, y)
+        }
+        engine.hurButton = readPoint("hurBtn")
+        engine.chaseButton = readPoint("chaseBtn")
+        engine.patrolPointA = readPoint("patrolA")
+        engine.patrolPointB = readPoint("patrolB")
+        engine.attackButton = readPoint("attackBtn")
+    }
+
+    private fun stopAllInternal() {
         isLoopActive = false
         mainHandler.removeCallbacks(frameLoop)
         engine.stop()
+        engine.setAutoHur(false)
+    }
+
+    private fun ensureLoopRunning() {
+        if (!isLoopActive) {
+            captureIntervalMs = 350L
+            isLoopActive = true
+            mainHandler.removeCallbacks(frameLoop)
+            mainHandler.post(frameLoop)
+        }
+    }
+
+    private fun stopLoopIfIdle() {
+        if (!engine.isRunning && !engine.isAutoHurEnabled) {
+            isLoopActive = false
+            mainHandler.removeCallbacks(frameLoop)
+        }
     }
 
     private fun dp(value: Int): Int {
@@ -119,7 +170,7 @@ class BotService : AccessibilityService() {
 
     private fun hideHudSafe() {
         mainHandler.post {
-            stopBotInternal()
+            stopAllInternal()
             hudWebView?.let {
                 runCatching { windowManager.removeView(it) }
                 runCatching { it.destroy() }
@@ -142,9 +193,11 @@ class BotService : AccessibilityService() {
         }
 
         val dm = resources.displayMetrics
-        val initW = dp(200).coerceAtMost((dm.widthPixels * 0.45f).toInt())
-        val initH = dp(230).coerceAtMost((dm.heightPixels * 0.65f).toInt())
+        val initW = dp(215).coerceAtMost((dm.widthPixels * 0.45f).toInt())
+        val initH = dp(255).coerceAtMost((dm.heightPixels * 0.72f).toInt())
         expandedHeightPx = initH
+
+        val startX = (dm.widthPixels * 0.27f).toInt().coerceAtMost((dm.widthPixels - initW).coerceAtLeast(0))
 
         val params = WindowManager.LayoutParams(
             initW,
@@ -154,8 +207,8 @@ class BotService : AccessibilityService() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = dp(16)
-            y = dp(48)
+            x = startX
+            y = dp(8)
         }
 
         hudWebView = webView
@@ -183,23 +236,31 @@ class BotService : AccessibilityService() {
                             swBitmap.recycle()
                         }
                     }
+                    if (isLoopActive && (engine.isRunning || engine.isAutoHurEnabled)) {
+                        mainHandler.postDelayed(frameLoop, captureIntervalMs)
+                    }
                 }
 
                 override fun onFailure(errorCode: Int) {
-                    // Ignora falhas momentâneas de captura
+                    if (errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+                        captureIntervalMs = (captureIntervalMs + 100L).coerceAtMost(1050L)
+                    }
+                    if (isLoopActive && (engine.isRunning || engine.isAutoHurEnabled)) {
+                        mainHandler.postDelayed(frameLoop, 220L)
+                    }
                 }
             }
         )
     }
 
-    private fun performTap(x: Float, y: Float) {
+    private fun performTap(x: Float, y: Float, durationMs: Long = 60L) {
         val now = System.currentTimeMillis()
         val delay = (nextAvailableTapTime - now).coerceAtLeast(0L)
-        nextAvailableTapTime = maxOf(now, nextAvailableTapTime) + 190L
+        nextAvailableTapTime = maxOf(now, nextAvailableTapTime) + durationMs + 120L
 
         mainHandler.postDelayed({
             val path = Path().apply { moveTo(x, y) }
-            val stroke = GestureDescription.StrokeDescription(path, 0L, 60L)
+            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
             val gesture = GestureDescription.Builder().addStroke(stroke).build()
             dispatchGesture(gesture, null, null)
         }, delay)
@@ -219,10 +280,14 @@ class BotService : AccessibilityService() {
                             "patrolA" -> engine.patrolPointA = pt
                             "patrolB" -> engine.patrolPointB = pt
                             "attackBtn" -> engine.attackButton = pt
+                            "chaseBtn" -> engine.chaseButton = pt
+                            "hurBtn" -> engine.hurButton = pt
                         }
+                        saveCalibration(pointName, pt)
                         runCatching { windowManager.removeView(v) }
                         calibrationView = null
-                        evalJs("updateBestiaryStatus('Ponto $pointName salvo!')")
+                        evalJs("markCalibrated('$pointName')")
+                        evalJs("updateBestiaryStatus('$pointName salvo (${pt.x.toInt()},${pt.y.toInt()})!')")
                     }
                     true
                 }
@@ -238,7 +303,7 @@ class BotService : AccessibilityService() {
 
             calibrationView = overlay
             windowManager.addView(overlay, params)
-            evalJs("updateBestiaryStatus('Toque no local de $pointName')")
+            evalJs("updateBestiaryStatus('Toque no botão $pointName na tela!')")
         }
     }
 
@@ -256,6 +321,17 @@ class BotService : AccessibilityService() {
     }
 
     inner class AndroidBridge {
+        @JavascriptInterface
+        fun onHudReady() {
+            mainHandler.post {
+                if (engine.hurButton.x > 0f) evalJs("markCalibrated('hurBtn')")
+                if (engine.chaseButton.x > 0f) evalJs("markCalibrated('chaseBtn')")
+                if (engine.patrolPointA.x > 0f) evalJs("markCalibrated('patrolA')")
+                if (engine.patrolPointB.x > 0f) evalJs("markCalibrated('patrolB')")
+                if (engine.attackButton.x > 0f) evalJs("markCalibrated('attackBtn')")
+            }
+        }
+
         @JavascriptInterface
         fun dragHud(dx: Int, dy: Int) {
             mainHandler.post {
@@ -277,7 +353,7 @@ class BotService : AccessibilityService() {
                 val view = hudWebView ?: return@post
                 val dm = resources.displayMetrics
 
-                val minW = dp(135)
+                val minW = dp(155)
                 val maxW = (dm.widthPixels * 0.90f).toInt().coerceAtLeast(minW)
                 val newW = (params.width + dw).coerceIn(minW, maxW)
                 params.width = newW
@@ -312,7 +388,7 @@ class BotService : AccessibilityService() {
                     params.height = dp(38)
                 } else {
                     val dm = resources.displayMetrics
-                    val fallback = dp(230).coerceAtMost((dm.heightPixels * 0.65f).toInt())
+                    val fallback = dp(255).coerceAtMost((dm.heightPixels * 0.72f).toInt())
                     params.height = if (expandedHeightPx > dp(50)) expandedHeightPx else fallback
                 }
                 val dm = resources.displayMetrics
@@ -331,17 +407,27 @@ class BotService : AccessibilityService() {
         fun startBestiary(goal: Int) {
             mainHandler.post {
                 engine.start(goal)
-                if (!isLoopActive) {
-                    isLoopActive = true
-                    mainHandler.post(frameLoop)
-                }
+                ensureLoopRunning()
             }
         }
 
         @JavascriptInterface
         fun stopBestiary() {
             mainHandler.post {
-                stopBotInternal()
+                engine.stop()
+                stopLoopIfIdle()
+            }
+        }
+
+        @JavascriptInterface
+        fun toggleHur(enabled: Boolean) {
+            mainHandler.post {
+                engine.setAutoHur(enabled)
+                if (enabled) {
+                    ensureLoopRunning()
+                } else {
+                    stopLoopIfIdle()
+                }
             }
         }
 
