@@ -553,7 +553,7 @@ class BotService : AccessibilityService() {
                         saveCalibration(pointName, pt)
                         runCatching { windowManager.removeView(v) }
                         calibrationView = null
-                        if (pointName == "touchpadCenter" || pointName == "minimapCenter") {
+                        if (pointName == "touchpadCenter" || pointName == "minimapCenter" || pointName == "chaseBtn") {
                             evalJs("markCalibrated('$pointName', false)")
                             evalJs("updateBestiaryStatus('$pointName salvo!')")
                             finishCalibrationAndResume()
@@ -786,6 +786,11 @@ class BotService : AccessibilityService() {
         @JavascriptInterface
         fun startPointCalibration(pointName: String) {
             openCalibrationOverlay(pointName)
+        }
+
+        @JavascriptInterface
+        fun pickWaypoint() {
+            captureMinimapWaypoint()
         }
 
         @JavascriptInterface

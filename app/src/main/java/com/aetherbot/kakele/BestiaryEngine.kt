@@ -974,8 +974,7 @@ class BestiaryEngine(
         tileSize: Float,
         cameraMoved: Boolean
     ) {
-        val hasChaseCalibrated = chaseButton.x > 0f && chaseButton.y > 0f
-        val chaseOn = if (hasChaseCalibrated) isChaseModeActive(frame) else true
+        val chaseOn = isChaseModeActive(frame)
         val lockedTarget = findAnyLockedTarget(frame, charX, charY, tileSize)
 
         if (lockedTarget != null) {
@@ -983,7 +982,7 @@ class BestiaryEngine(
             lastAnyLockedDist = lockedTarget.dist
             noAnyTargetSince = 0L
 
-            if (hasChaseCalibrated && !chaseOn && now - lastChaseTapTime >= 2200L && canTap(now)) {
+            if (!chaseOn && now - lastChaseTapTime >= 2200L && canTap(now)) {
                 tapChaseButton(frame, now)
                 onStatusChanged("Auto Atk: ligando Perseguir...")
                 return
@@ -1028,7 +1027,7 @@ class BestiaryEngine(
             hadAnyLockedTarget = false
         }
 
-        if (hasChaseCalibrated && !chaseOn && now - lastChaseTapTime >= 2200L && canTap(now)) {
+        if (!chaseOn && now - lastChaseTapTime >= 2200L && canTap(now)) {
             tapChaseButton(frame, now)
             onStatusChanged("Auto Atk: ligando Perseguir...")
             return
@@ -1754,39 +1753,57 @@ class BestiaryEngine(
         }
     }
 
+    /**
+     * Verifica se o bonequinho de Perseguir (lado esquerdo, abaixo das barras HP/MP/XP)
+     * está VERMELHO (ligado) em vez de AZUL/VERDE (desligado).
+     */
     private fun isChaseModeActive(bitmap: Bitmap): Boolean {
         val w = bitmap.width
         val h = bitmap.height
 
-        val cx = if (chaseButton.x > 0f) chaseButton.x.toInt() else (w * 0.912f).toInt()
-        val cy = if (chaseButton.y > 0f) chaseButton.y.toInt() else (h * 0.941f).toInt()
-        val rx = (w * 0.032f).toInt().coerceAtLeast(28)
-        val ry = (h * 0.055f).toInt().coerceAtLeast(28)
+        val cx = if (chaseButton.x > 0f) chaseButton.x.toInt() else (w * 0.075f).toInt()
+        val cy = if (chaseButton.y > 0f) chaseButton.y.toInt() else (h * 0.330f).toInt()
+        val rx = (w * 0.020f).toInt().coerceAtLeast(14)
+        val ry = (h * 0.032f).toInt().coerceAtLeast(14)
 
         val minX = (cx - rx).coerceIn(0, w - 1)
         val maxX = (cx + rx).coerceIn(0, w - 1)
         val minY = (cy - ry).coerceIn(0, h - 1)
         val maxY = (cy + ry).coerceIn(0, h - 1)
 
+        val step = ((rx * 2) / 16).coerceIn(1, 3)
         var redHits = 0
-        for (y in minY..maxY step 3) {
-            for (x in minX..maxX step 3) {
+        var blueHits = 0
+        var total = 0
+
+        var y = minY
+        while (y <= maxY) {
+            var x = minX
+            while (x <= maxX) {
                 val p = bitmap.getPixel(x, y)
                 val r = Color.red(p)
                 val g = Color.green(p)
                 val b = Color.blue(p)
-                if (r > 105 && g < 55 && b < 55 && (r - g) > 65 && (r - b) > 65) {
+                total++
+                if (r > 130 && g < 75 && b < 75 && (r - g) > 65 && (r - b) > 65) {
                     redHits++
-                    if (redHits >= 18) return true
+                } else if (b > 115 && r < 95 && (b - r) > 35) {
+                    blueHits++
                 }
+                x += step
             }
+            y += step
         }
-        return false
+
+        val minRed = (total * 0.08f).toInt().coerceAtLeast(10)
+        return redHits >= minRed && redHits > blueHits
     }
 
     private fun tapChaseButton(frame: Bitmap, now: Long) {
-        val pt = resolveButtonPosition(frame, "chaseBtn", now, 0.912f, 0.941f)
-        tapUiButton(now, pt.x, pt.y)
+        // Não usa template matching aqui porque o ícone muda de cor (azul <-> vermelho)
+        val tx = if (chaseButton.x > 0f) chaseButton.x else frame.width * 0.075f
+        val ty = if (chaseButton.y > 0f) chaseButton.y else frame.height * 0.330f
+        tapUiButton(now, tx, ty)
         lastChaseTapTime = now
     }
 
