@@ -90,6 +90,10 @@ class BotService : AccessibilityService() {
             onLowHpAlert = {
                 playAlertBeep()
                 evalJs("updateBestiaryStatus('ALERTA: HP CRÍTICO!')")
+            },
+            onButtonRelocated = { key, x, y ->
+                saveCalibration(key, PointF(x, y))
+                evalJs("updateBestiaryStatus('$key achado em (${x.toInt()},${y.toInt()})!')")
             }
         )
     }
@@ -163,6 +167,93 @@ class BotService : AccessibilityService() {
         engine.mpPotThreshold = prefs.getInt("mp_pot_thr", 45)
         engine.lowHpAlertThreshold = prefs.getInt("low_hp_alert_thr", 30)
         engine.isLowHpAlertEnabled = prefs.getBoolean("low_hp_alert_on", true)
+
+        // Carrega os desenhos (templates 12x12) salvos de cada magia/poção
+        val keys = arrayOf("hurBtn", "atkSBtn", "chaseBtn", "attackBtn", "healSpellBtn", "hpPotBtn", "mpPotBtn")
+        for (k in keys) {
+            val saved = prefs.getString("tpl_$k", null)
+            if (!saved.isNullOrEmpty()) {
+                val arr = decodeTemplate(saved)
+                if (arr != null) engine.setButtonTemplate(k, arr)
+            }
+        }
+    }
+
+    private fun encodeTemplate(arr: IntArray): String {
+        return arr.joinToString(",")
+    }
+
+    private fun decodeTemplate(str: String): IntArray? {
+        return runCatching {
+            val parts = str.split(",")
+            if (parts.size != 144) return null
+            IntArray(144) { i -> parts[i].toInt() }
+        }.getOrNull()
+    }
+
+    private fun saveButtonTemplate(pointName: String, template: IntArray) {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putString("tpl_$pointName", encodeTemplate(template)).apply()
+    }
+
+    private fun captureAndSaveIconTemplate(pointName: String, pt: PointF) {
+        // Aguarda 180ms para o overlay azul sumir completamente antes de fotografar o ícone limpo
+        mainHandler.postDelayed({
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val hwBitmap = Bitmap.wrapHardwareBuffer(
+                            screenshot.hardwareBuffer,
+                            screenshot.colorSpace
+                        )
+                        screenshot.hardwareBuffer.close()
+                        if (hwBitmap != null) {
+                            val swBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                            hwBitmap.recycle()
+                            if (swBitmap != null) {
+                                val tpl = extractIconTemplate(swBitmap, pt.x.toInt(), pt.y.toInt())
+                                swBitmap.recycle()
+                                if (tpl != null) {
+                                    engine.setButtonTemplate(pointName, tpl)
+                                    saveButtonTemplate(pointName, tpl)
+                                    evalJs("markCalibrated('$pointName', true)")
+                                    evalJs("updateBestiaryStatus('$pointName + imagem salvos!')")
+                                }
+                            }
+                        }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        // Mantém ao menos a coordenada salva
+                    }
+                }
+            )
+        }, 180L)
+    }
+
+    private fun extractIconTemplate(frame: Bitmap, cx: Int, cy: Int): IntArray? {
+        val w = frame.width
+        val h = frame.height
+        val grid = 12
+        val patchSize = (h * 0.040f).toInt().coerceIn(32, 64)
+        val half = patchSize / 2
+        val x0 = cx - half
+        val y0 = cy - half
+        if (x0 < 0 || y0 < 0 || x0 + patchSize >= w || y0 + patchSize >= h) return null
+
+        val out = IntArray(grid * grid)
+        val step = patchSize.toFloat() / grid.toFloat()
+        var idx = 0
+        for (gy in 0 until grid) {
+            val py = (y0 + (gy + 0.5f) * step).toInt().coerceIn(0, h - 1)
+            for (gx in 0 until grid) {
+                val px = (x0 + (gx + 0.5f) * step).toInt().coerceIn(0, w - 1)
+                out[idx++] = frame.getPixel(px, py)
+            }
+        }
+        return out
     }
 
     private fun getHealingConfigJson(): String {
@@ -356,8 +447,9 @@ class BotService : AccessibilityService() {
                         saveCalibration(pointName, pt)
                         runCatching { windowManager.removeView(v) }
                         calibrationView = null
-                        evalJs("markCalibrated('$pointName')")
-                        evalJs("updateBestiaryStatus('$pointName salvo (${pt.x.toInt()},${pt.y.toInt()})!')")
+                        evalJs("markCalibrated('$pointName', false)")
+                        evalJs("updateBestiaryStatus('Salvando desenho de $pointName...')")
+                        captureAndSaveIconTemplate(pointName, pt)
                     }
                     true
                 }
@@ -437,13 +529,13 @@ class BotService : AccessibilityService() {
         @JavascriptInterface
         fun onHudReady() {
             mainHandler.post {
-                if (engine.hurButton.x > 0f) evalJs("markCalibrated('hurBtn')")
-                if (engine.atkSButton.x > 0f) evalJs("markCalibrated('atkSBtn')")
-                if (engine.chaseButton.x > 0f) evalJs("markCalibrated('chaseBtn')")
-                if (engine.attackButton.x > 0f) evalJs("markCalibrated('attackBtn')")
-                if (engine.healSpellButton.x > 0f) evalJs("markCalibrated('healSpellBtn')")
-                if (engine.hpPotButton.x > 0f) evalJs("markCalibrated('hpPotBtn')")
-                if (engine.mpPotButton.x > 0f) evalJs("markCalibrated('mpPotBtn')")
+                if (engine.hurButton.x > 0f) evalJs("markCalibrated('hurBtn', ${engine.hasButtonTemplate("hurBtn")})")
+                if (engine.atkSButton.x > 0f) evalJs("markCalibrated('atkSBtn', ${engine.hasButtonTemplate("atkSBtn")})")
+                if (engine.chaseButton.x > 0f) evalJs("markCalibrated('chaseBtn', ${engine.hasButtonTemplate("chaseBtn")})")
+                if (engine.attackButton.x > 0f) evalJs("markCalibrated('attackBtn', ${engine.hasButtonTemplate("attackBtn")})")
+                if (engine.healSpellButton.x > 0f) evalJs("markCalibrated('healSpellBtn', ${engine.hasButtonTemplate("healSpellBtn")})")
+                if (engine.hpPotButton.x > 0f) evalJs("markCalibrated('hpPotBtn', ${engine.hasButtonTemplate("hpPotBtn")})")
+                if (engine.mpPotButton.x > 0f) evalJs("markCalibrated('mpPotBtn', ${engine.hasButtonTemplate("mpPotBtn")})")
                 evalJs("updateTasksUi(${JSONObject.quote(getTasksJson())})")
                 evalJs("applyHealingConfig(${JSONObject.quote(getHealingConfigJson())})")
             }

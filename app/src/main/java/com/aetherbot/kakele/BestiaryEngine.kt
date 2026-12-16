@@ -16,7 +16,8 @@ class BestiaryEngine(
     private val onAtkSStatusChanged: (status: String) -> Unit = {},
     private val onTaskKill: (taskKey: String) -> Unit = {},
     private val onVitalsUpdated: (hpPct: Int, mpPct: Int) -> Unit = { _, _ -> },
-    private val onLowHpAlert: () -> Unit = {}
+    private val onLowHpAlert: () -> Unit = {},
+    private val onButtonRelocated: (key: String, x: Float, y: Float) -> Unit = { _, _, _ -> }
 ) {
 
     enum class State { IDLE, HUNTING, PATROL }
@@ -49,7 +50,9 @@ class BestiaryEngine(
     var isAutoHurEnabled = false
     var isAutoAtkSEnabled = false
     var isAutoAtkEnabled = false
-    var isWaypointsEnabled = false
+    private var waypointsEnabledFlag = false
+    val isWaypointsEnabled: Boolean
+        get() = waypointsEnabledFlag
 
     // Módulo Healing (HP + Mana — sem Food)
     var isHealSpellEnabled = false
@@ -73,6 +76,12 @@ class BestiaryEngine(
     var healSpellButton = PointF(0f, 0f)
     var hpPotButton = PointF(0f, 0f)
     var mpPotButton = PointF(0f, 0f)
+
+    // Reconhecimento por imagem (12x12 pixels do miolo do ícone)
+    private val iconTemplates = mutableMapOf<String, IntArray>()
+    private val lastTemplateScanTime = mutableMapOf<String, Long>()
+    private val templateGrid = 12
+    private val templateScanCooldownMs = 2200L
 
     private var lastTapTime = 0L
     private var lastLockTapTime = 0L
@@ -166,6 +175,198 @@ class BestiaryEngine(
     private val uiButtonTapDurationMs = 95L
     private val mapTapDurationMs = 60L
     private val noPigPatrolDelayMs = 2800L
+
+    fun setButtonTemplate(key: String, template: IntArray) {
+        if (template.size == templateGrid * templateGrid) {
+            iconTemplates[key] = template
+        }
+    }
+
+    fun hasButtonTemplate(key: String): Boolean = iconTemplates.containsKey(key)
+
+    private fun getButtonPoint(key: String): PointF = when (key) {
+        "hurBtn" -> hurButton
+        "atkSBtn" -> atkSButton
+        "healSpellBtn" -> healSpellButton
+        "hpPotBtn" -> hpPotButton
+        "mpPotBtn" -> mpPotButton
+        "chaseBtn" -> chaseButton
+        "attackBtn" -> attackButton
+        else -> PointF(0f, 0f)
+    }
+
+    private fun setButtonPoint(key: String, pt: PointF) {
+        when (key) {
+            "hurBtn" -> hurButton = pt
+            "atkSBtn" -> atkSButton = pt
+            "healSpellBtn" -> healSpellButton = pt
+            "hpPotBtn" -> hpPotButton = pt
+            "mpPotBtn" -> mpPotButton = pt
+            "chaseBtn" -> chaseButton = pt
+            "attackBtn" -> attackButton = pt
+        }
+    }
+
+    /**
+     * Localiza o botão pelo desenho salvo:
+     * 1) Checa rápido (<1ms) se o ícone ainda está na posição salva.
+     * 2) Se você arrastou para outro canto, varre a tela, acha o desenho e atualiza a posição sozinho.
+     */
+    private fun resolveButtonPosition(
+        frame: Bitmap,
+        key: String,
+        now: Long,
+        defaultXRatio: Float = 0f,
+        defaultYRatio: Float = 0f
+    ): PointF {
+        val current = getButtonPoint(key)
+        val template = iconTemplates[key]
+        val patchSize = (frame.height * 0.040f).toInt().coerceIn(32, 64)
+
+        if (template != null) {
+            // 1) Checagem instantânea na última posição conhecida
+            if (current.x > 0f && current.y > 0f) {
+                val mad = computeTemplateMad(frame, current.x.toInt(), current.y.toInt(), patchSize, template)
+                if (mad < 28f) {
+                    return current
+                }
+            }
+
+            // 2) Não está mais lá: varre a tela (respeitando intervalo anti-lag caso o ícone esteja em cooldown)
+            val lastScan = lastTemplateScanTime[key] ?: 0L
+            if (now - lastScan >= templateScanCooldownMs) {
+                lastTemplateScanTime[key] = now
+                val found = findTemplateOnScreen(frame, patchSize, template)
+                if (found != null) {
+                    setButtonPoint(key, found)
+                    onButtonRelocated(key, found.x, found.y)
+                    return found
+                }
+            }
+        }
+
+        if (current.x > 0f && current.y > 0f) return current
+        if (defaultXRatio > 0f && defaultYRatio > 0f) {
+            return PointF(frame.width * defaultXRatio, frame.height * defaultYRatio)
+        }
+        return PointF(0f, 0f)
+    }
+
+    private fun computeTemplateMad(
+        frame: Bitmap,
+        cx: Int,
+        cy: Int,
+        patchSize: Int,
+        template: IntArray
+    ): Float {
+        val w = frame.width
+        val h = frame.height
+        val half = patchSize / 2
+        val x0 = cx - half
+        val y0 = cy - half
+        if (x0 < 0 || y0 < 0 || x0 + patchSize >= w || y0 + patchSize >= h) return 999f
+
+        var totalDiff = 0L
+        val step = patchSize.toFloat() / templateGrid.toFloat()
+        var idx = 0
+        for (gy in 0 until templateGrid) {
+            val py = (y0 + (gy + 0.5f) * step).toInt().coerceIn(0, h - 1)
+            for (gx in 0 until templateGrid) {
+                val px = (x0 + (gx + 0.5f) * step).toInt().coerceIn(0, w - 1)
+                val p = frame.getPixel(px, py)
+                val t = template[idx++]
+                totalDiff += abs(Color.red(p) - Color.red(t)) +
+                    abs(Color.green(p) - Color.green(t)) +
+                    abs(Color.blue(p) - Color.blue(t))
+            }
+        }
+        return totalDiff.toFloat() / (templateGrid * templateGrid * 3f)
+    }
+
+    private fun computeCoarseMad(
+        frame: Bitmap,
+        cx: Int,
+        cy: Int,
+        patchSize: Int,
+        template: IntArray
+    ): Float {
+        val w = frame.width
+        val h = frame.height
+        val half = patchSize / 2
+        val x0 = cx - half
+        val y0 = cy - half
+        if (x0 < 0 || y0 < 0 || x0 + patchSize >= w || y0 + patchSize >= h) return 999f
+
+        val step = patchSize.toFloat() / templateGrid.toFloat()
+        var totalDiff = 0L
+        var count = 0
+        // Amostra 9 pontos-chave (3x3) para descartar rápido o que não combina
+        for (gy in intArrayOf(2, 6, 9)) {
+            val py = (y0 + (gy + 0.5f) * step).toInt().coerceIn(0, h - 1)
+            for (gx in intArrayOf(2, 6, 9)) {
+                val px = (x0 + (gx + 0.5f) * step).toInt().coerceIn(0, w - 1)
+                val p = frame.getPixel(px, py)
+                val t = template[gy * templateGrid + gx]
+                totalDiff += abs(Color.red(p) - Color.red(t)) +
+                    abs(Color.green(p) - Color.green(t)) +
+                    abs(Color.blue(p) - Color.blue(t))
+                count++
+            }
+        }
+        return totalDiff.toFloat() / (count * 3f)
+    }
+
+    private fun findTemplateOnScreen(
+        frame: Bitmap,
+        patchSize: Int,
+        template: IntArray
+    ): PointF? {
+        val w = frame.width
+        val h = frame.height
+        val margin = patchSize / 2 + 4
+        val step = 12
+
+        var bestMad = 28f
+        var bestX = -1
+        var bestY = -1
+
+        var y = margin
+        while (y < h - margin) {
+            var x = margin
+            while (x < w - margin) {
+                val coarse = computeCoarseMad(frame, x, y, patchSize, template)
+                if (coarse < 36f) {
+                    val full = computeTemplateMad(frame, x, y, patchSize, template)
+                    if (full < bestMad) {
+                        bestMad = full
+                        bestX = x
+                        bestY = y
+                    }
+                }
+                x += step
+            }
+            y += step
+        }
+
+        if (bestX < 0) return null
+
+        // Refinamento local (+/- 8px com passo 4) para acertar o centro exato do ícone
+        var refinedX = bestX
+        var refinedY = bestY
+        for (dy in -8..8 step 4) {
+            for (dx in -8..8 step 4) {
+                val nx = bestX + dx
+                val ny = bestY + dy
+                val mad = computeTemplateMad(frame, nx, ny, patchSize, template)
+                if (mad < bestMad) {
+                    bestMad = mad
+                    refinedX = nx
+                    refinedY = ny
+                }
+            }
+        }
+        return PointF(refinedX.toFloat(), refinedY.toFloat())
+    }
 
     fun isHealingActive(): Boolean {
         return isHealSpellEnabled || isHpPotEnabled || isMpPotEnabled || isLowHpAlertEnabled
@@ -276,13 +477,13 @@ class BestiaryEngine(
     }
 
     fun setWaypointsEnabled(enabled: Boolean) {
-        isWaypointsEnabled = enabled
+        waypointsEnabledFlag = enabled
         wpStep = 0
         wpStillFrames = 0
         wpStepTime = 0L
         if (enabled) {
             if (activeWaypoints.isEmpty()) {
-                isWaypointsEnabled = false
+                waypointsEnabledFlag = false
                 onStatusChanged("Nenhum waypoint na Hunt!")
             } else {
                 onStatusChanged("Waypoints ON (${activeWaypoints.size} pts)")
@@ -539,34 +740,43 @@ class BestiaryEngine(
             }
         }
 
-        // 1) Prioridade de emergência: Poção de Vida (não depende de exaustão de magia)
-        if (isHpPotEnabled && hpPct in 1..hpPotThreshold && hpPotButton.x > 0f && hpPotButton.y > 0f) {
+        // 1) Prioridade de emergência: Poção de Vida (acha pela imagem mesmo se mover na tela)
+        if (isHpPotEnabled && hpPct in 1..hpPotThreshold && (hpPotButton.x > 0f || hasButtonTemplate("hpPotBtn"))) {
             if (now - lastHpPotTime >= potionCooldownMs && canTap(now)) {
-                tapUiButton(now, hpPotButton.x, hpPotButton.y)
-                lastHpPotTime = now
-                onStatusChanged("Usando Poção HP ($hpPct%)!")
-                return true
+                val pt = resolveButtonPosition(frame, "hpPotBtn", now)
+                if (pt.x > 0f && pt.y > 0f) {
+                    tapUiButton(now, pt.x, pt.y)
+                    lastHpPotTime = now
+                    onStatusChanged("Usando Poção HP ($hpPct%)!")
+                    return true
+                }
             }
         }
 
-        // 2) Magia de Cura (respeita cooldown próprio e global de magia)
-        if (isHealSpellEnabled && hpPct in 1..healSpellThreshold && healSpellButton.x > 0f && healSpellButton.y > 0f) {
+        // 2) Magia de Cura (acha pela imagem mesmo se mover na tela)
+        if (isHealSpellEnabled && hpPct in 1..healSpellThreshold && (healSpellButton.x > 0f || hasButtonTemplate("healSpellBtn"))) {
             if (now - lastHealSpellTime >= healSpellCooldownMs && now - lastAnySpellCastTime >= 1600L && canTap(now)) {
-                tapUiButton(now, healSpellButton.x, healSpellButton.y)
-                lastHealSpellTime = now
-                lastAnySpellCastTime = now
-                onStatusChanged("Usando Magia Cura ($hpPct%)!")
-                return true
+                val pt = resolveButtonPosition(frame, "healSpellBtn", now)
+                if (pt.x > 0f && pt.y > 0f) {
+                    tapUiButton(now, pt.x, pt.y)
+                    lastHealSpellTime = now
+                    lastAnySpellCastTime = now
+                    onStatusChanged("Usando Magia Cura ($hpPct%)!")
+                    return true
+                }
             }
         }
 
-        // 3) Poção de Mana
-        if (isMpPotEnabled && mpPct in 1..mpPotThreshold && mpPotButton.x > 0f && mpPotButton.y > 0f) {
+        // 3) Poção de Mana (acha pela imagem mesmo se mover na tela)
+        if (isMpPotEnabled && mpPct in 1..mpPotThreshold && (mpPotButton.x > 0f || hasButtonTemplate("mpPotBtn"))) {
             if (now - lastMpPotTime >= potionCooldownMs && canTap(now)) {
-                tapUiButton(now, mpPotButton.x, mpPotButton.y)
-                lastMpPotTime = now
-                onStatusChanged("Usando Poção MP ($mpPct%)!")
-                return true
+                val pt = resolveButtonPosition(frame, "mpPotBtn", now)
+                if (pt.x > 0f && pt.y > 0f) {
+                    tapUiButton(now, pt.x, pt.y)
+                    lastMpPotTime = now
+                    onStatusChanged("Usando Poção MP ($mpPct%)!")
+                    return true
+                }
             }
         }
 
@@ -872,9 +1082,8 @@ class BestiaryEngine(
     }
 
     private fun tapAttackTargetButton(frame: Bitmap, now: Long) {
-        val tx = if (attackButton.x > 0f) attackButton.x else frame.width * 0.818f
-        val ty = if (attackButton.y > 0f) attackButton.y else frame.height * 0.638f
-        tapUiButton(now, tx, ty)
+        val pt = resolveButtonPosition(frame, "attackBtn", now, 0.818f, 0.638f)
+        tapUiButton(now, pt.x, pt.y)
     }
 
     private fun handleWaypointStep(frame: Bitmap, now: Long, cameraMoved: Boolean) {
@@ -1152,16 +1361,14 @@ class BestiaryEngine(
     }
 
     private fun tapHurButton(frame: Bitmap, now: Long) {
-        val tx = if (hurButton.x > 0f) hurButton.x else frame.width * 0.595f
-        val ty = if (hurButton.y > 0f) hurButton.y else frame.height * 0.892f
-        tapUiButton(now, tx, ty)
+        val pt = resolveButtonPosition(frame, "hurBtn", now, 0.595f, 0.892f)
+        tapUiButton(now, pt.x, pt.y)
         lastHurCastTime = now
     }
 
     private fun tapAtkSButton(frame: Bitmap, now: Long) {
-        val tx = if (atkSButton.x > 0f) atkSButton.x else frame.width * 0.644f
-        val ty = if (atkSButton.y > 0f) atkSButton.y else frame.height * 0.892f
-        tapUiButton(now, tx, ty)
+        val pt = resolveButtonPosition(frame, "atkSBtn", now, 0.644f, 0.892f)
+        tapUiButton(now, pt.x, pt.y)
         lastAtkSCastTime = now
     }
 
@@ -1264,9 +1471,8 @@ class BestiaryEngine(
     }
 
     private fun tapChaseButton(frame: Bitmap, now: Long) {
-        val tx = if (chaseButton.x > 0f) chaseButton.x else frame.width * 0.912f
-        val ty = if (chaseButton.y > 0f) chaseButton.y else frame.height * 0.941f
-        tapUiButton(now, tx, ty)
+        val pt = resolveButtonPosition(frame, "chaseBtn", now, 0.912f, 0.941f)
+        tapUiButton(now, pt.x, pt.y)
         lastChaseTapTime = now
     }
 
