@@ -12,7 +12,8 @@ class BestiaryEngine(
     private val onKillCountUpdated: (current: Int, goal: Int) -> Unit,
     private val onGoalReached: () -> Unit,
     private val onStatusChanged: (status: String) -> Unit,
-    private val onHurStatusChanged: (status: String) -> Unit = {}
+    private val onHurStatusChanged: (status: String) -> Unit = {},
+    private val onAtkSStatusChanged: (status: String) -> Unit = {}
 ) {
 
     enum class State { IDLE, HUNTING, PATROL }
@@ -33,6 +34,7 @@ class BestiaryEngine(
 
     var isRunning = false
     var isAutoHurEnabled = false
+    var isAutoAtkSEnabled = false
     var currentState = State.IDLE
 
     var killGoal = 10
@@ -44,6 +46,7 @@ class BestiaryEngine(
     var attackButton = PointF(0f, 0f)
     var chaseButton = PointF(0f, 0f)
     var hurButton = PointF(0f, 0f)
+    var atkSButton = PointF(0f, 0f)
 
     private var goingToB = true
     private var lastTapTime = 0L
@@ -51,12 +54,17 @@ class BestiaryEngine(
     private var lastChaseTapTime = 0L
     private var lastPatrolTapTime = 0L
     private var lastActionTime = 0L
+    private var lastCaptchaTapTime = 0L
 
-    // Controle do Auto-Hur
+    // Controle do Auto-Hur (espera até faltar ~1s para renovar, nunca spamma)
     private var lastHurCastTime = 0L
     private var lastHurUiText = ""
-    private val hurRecastCooldownMs = 2800L
-    private val hurFallbackDurationMs = 25500L
+    private val hurDurationMs = 24000L // ~25s de duração -> renova faltando ~1s
+
+    // Controle do Auto-AtkS (mesma lógica segura sem spam)
+    private var lastAtkSCastTime = 0L
+    private var lastAtkSUiText = ""
+    private val atkSDurationMs = 24000L
 
     private var hadLockedTarget = false
     private var lastLockedDist = Float.MAX_VALUE
@@ -122,7 +130,7 @@ class BestiaryEngine(
         chaseVecX = 0f; chaseVecY = 0f
         lastPatrolVecX = 0f; lastPatrolVecY = 0f
         onKillCountUpdated(currentKills, killGoal)
-        onStatusChanged("Ativando modo perseguir...")
+        onStatusChanged("Procurando Porco...")
     }
 
     fun stop() {
@@ -140,7 +148,17 @@ class BestiaryEngine(
             lastHurCastTime = 0L
             emitHurStatus("Ativando...")
         } else {
-            emitHurStatus("Desligado")
+            emitHurStatus("OFF")
+        }
+    }
+
+    fun setAutoAtkS(enabled: Boolean) {
+        isAutoAtkSEnabled = enabled
+        if (enabled) {
+            lastAtkSCastTime = 0L
+            emitAtkSStatus("Ativando...")
+        } else {
+            emitAtkSStatus("OFF")
         }
     }
 
@@ -148,6 +166,13 @@ class BestiaryEngine(
         if (text != lastHurUiText) {
             lastHurUiText = text
             onHurStatusChanged(text)
+        }
+    }
+
+    private fun emitAtkSStatus(text: String) {
+        if (text != lastAtkSUiText) {
+            lastAtkSUiText = text
+            onAtkSStatusChanged(text)
         }
     }
 
@@ -161,7 +186,6 @@ class BestiaryEngine(
     }
 
     private fun tapUiButton(now: Long, x: Float, y: Float) {
-        // Botões de UI do Kakele (Hur, Perseguir, Ataque) precisam de toque firme (95ms) e sem jitter excessivo
         val jx = x + Random.nextFloat() * 4f - 2f
         val jy = y + Random.nextFloat() * 4f - 2f
         onTap(jx, jy, uiButtonTapDurationMs)
@@ -169,14 +193,18 @@ class BestiaryEngine(
     }
 
     fun processFrame(frame: Bitmap) {
-        if (!isRunning && !isAutoHurEnabled) return
+        if (!isRunning && !isAutoHurEnabled && !isAutoAtkSEnabled) return
         val now = System.currentTimeMillis()
 
-        // 0) Auto-Hur tem prioridade: se precisar renovar neste frame, faz SÓ o toque do Hur e retorna
-        // para nenhum outro toque competir ou cancelar o gesto da magia
+        // -1) Prioridade máxima: detectar e clicar no Captcha ("Não Estou Trapaceando")
+        if (checkAndDismissCaptcha(frame, now)) return
+
+        // 0) Magias automáticas (Hur e AtkS) com trava de tempo real para nunca spammar
         if (isAutoHurEnabled) {
-            val didCastHur = checkAndRenewHur(frame, now)
-            if (didCastHur) return
+            if (checkAndRenewHur(frame, now)) return
+        }
+        if (isAutoAtkSEnabled) {
+            if (checkAndRenewAtkS(frame, now)) return
         }
 
         if (!isRunning) return
@@ -203,9 +231,8 @@ class BestiaryEngine(
         val allPigs = findAllPigs(frame, charX, charY, tileSize)
         val lockedPig = allPigs.firstOrNull { it.isLocked }
 
-        // 1) Garante Modo Perseguir (bonequinho vermelho) ligado ANTES de qualquer clique em criatura.
-        // Faz o toque isolado no frame para o Kakele sempre registrar a ativação.
-        if (!chaseOn && allPigs.isNotEmpty() && now - lastChaseTapTime >= 900L && canTap(now)) {
+        // 1) Garante Modo Perseguir ligado sem ficar travando o ataque
+        if (!chaseOn && allPigs.isNotEmpty() && now - lastChaseTapTime >= 2200L && canTap(now)) {
             tapChaseButton(frame, now)
             onStatusChanged("Ligando Perseguir...")
             return
@@ -247,7 +274,7 @@ class BestiaryEngine(
             }
 
             if (now - lastProgressTime > 2400L) {
-                blacklistSpot(lockedPig.x, lockedPig.y, now + 4500L)
+                blacklistSpot(lockedPig.x, lockedPig.y, now + 4000L)
                 hadLockedTarget = false
                 lastProgressTime = now
                 bestApproachDist = Float.MAX_VALUE
@@ -263,7 +290,7 @@ class BestiaryEngine(
         }
 
         // 3) Nenhum Porco travado no frame atual:
-        if (now - lastLockTapTime < 480L) {
+        if (now - lastLockTapTime < 450L) {
             return
         }
 
@@ -317,114 +344,149 @@ class BestiaryEngine(
     }
 
     /**
-     * Verifica o ícone azul do Hur logo abaixo da barra de mana no canto superior esquerdo.
-     * Retorna true se disparou o toque de renovação neste frame.
+     * Detecta o popup central "Captcha" com o botão amarelo/laranja "Não Estou Trapaceando"
+     * e clica automaticamente no centro do botão.
      */
-    private fun checkAndRenewHur(frame: Bitmap, now: Long): Boolean {
+    private fun checkAndDismissCaptcha(frame: Bitmap, now: Long): Boolean {
         val w = frame.width
         val h = frame.height
 
-        val manaBottomY = findManaBarBottom(frame)
-        val y0 = if (manaBottomY > 0) {
-            (manaBottomY + (h * 0.020f).toInt()).coerceIn(0, h - 1)
-        } else {
-            (h * 0.120f).toInt()
-        }
-        val y1 = (y0 + (h * 0.078f).toInt()).coerceIn(y0 + 1, h - 1)
-        val x0 = (w * 0.095f).toInt()
-        val x1 = (w * 0.275f).toInt()
+        // 1) Verifica o fundo cinza-escuro do cabeçalho "Captcha" (x: 40%..60%, y: 41%..47%)
+        val hx0 = (w * 0.40f).toInt()
+        val hx1 = (w * 0.60f).toInt()
+        val hy0 = (h * 0.41f).toInt()
+        val hy1 = (h * 0.47f).toInt()
 
-        // Se o HUD estiver cobrindo os buffs, usa o timer reserva (~25.5s)
-        if (isBuffAreaCoveredByHud(frame, x0, x1, y0, y1)) {
-            if (lastHurCastTime == 0L || now - lastHurCastTime >= hurFallbackDurationMs) {
-                if (canTap(now)) {
-                    tapHurButton(frame, now)
-                    emitHurStatus("Renovando (timer)...")
-                    return true
+        var hdrTotal = 0
+        var hdrDarkGray = 0
+        for (y in hy0 until hy1 step 6) {
+            for (x in hx0 until hx1 step 8) {
+                val p = frame.getPixel(x, y)
+                val r = Color.red(p)
+                val g = Color.green(p)
+                val b = Color.blue(p)
+                hdrTotal++
+                if (r in 20..85 && g in 20..85 && b in 20..85 && abs(r - g) <= 16 && abs(g - b) <= 16) {
+                    hdrDarkGray++
                 }
-            } else {
-                val remSec = ((hurFallbackDurationMs - (now - lastHurCastTime)) / 1000L).coerceAtLeast(1L)
-                emitHurStatus("Ativo (~${remSec}s)")
             }
+        }
+        if (hdrTotal == 0 || (hdrDarkGray.toFloat() / hdrTotal) < 0.50f) return false
+
+        // 2) Verifica o botão amarelo/laranja "Não Estou Trapaceando" (x: 40%..60%, y: 50%..56%)
+        val bx0 = (w * 0.40f).toInt()
+        val bx1 = (w * 0.60f).toInt()
+        val by0 = (h * 0.50f).toInt()
+        val by1 = (h * 0.56f).toInt()
+
+        var btnTotal = 0
+        var btnYellowOrange = 0
+        for (y in by0 until by1 step 6) {
+            for (x in bx0 until bx1 step 8) {
+                val p = frame.getPixel(x, y)
+                val r = Color.red(p)
+                val g = Color.green(p)
+                val b = Color.blue(p)
+                btnTotal++
+                // Botão pulsa entre amarelo vivo e laranja
+                if (r > 195 && g in 95..245 && b < 68) {
+                    btnYellowOrange++
+                }
+            }
+        }
+        if (btnTotal == 0 || (btnYellowOrange.toFloat() / btnTotal) < 0.45f) return false
+
+        // Captcha confirmado na tela! Clica no centro do botão com cooldown de 1,5s
+        if (now - lastCaptchaTapTime >= 1500L) {
+            tapUiButton(now, w * 0.50f, h * 0.53f)
+            lastCaptchaTapTime = now
+            onStatusChanged("Captcha respondido!")
+        }
+        return true
+    }
+
+    /**
+     * Renova o Hur respeitando o tempo real da magia (~25s):
+     * Nunca solta novamente antes de passar 24s (faltando ~1 segundo).
+     */
+    private fun checkAndRenewHur(frame: Bitmap, now: Long): Boolean {
+        val elapsed = now - lastHurCastTime
+        if (lastHurCastTime > 0L && elapsed < hurDurationMs) {
+            val remSec = ((hurDurationMs - elapsed + 999L) / 1000L).coerceAtLeast(1L)
+            emitHurStatus("${remSec}s")
             return false
         }
 
-        val hurActive = isHurBuffIconVisible(frame, x0, x1, y0, y1)
-        if (hurActive) {
+        // Se ainda não deu o primeiro cast, checa se o buff já está ativo no canto superior esquerdo
+        if (lastHurCastTime == 0L && isHurBuffVisible(frame)) {
+            lastHurCastTime = now - 5000L
             emitHurStatus("Ativo")
             return false
         }
 
-        // Buff sumiu: renova com toque firme (95ms)
-        if (now - lastHurCastTime >= hurRecastCooldownMs && canTap(now)) {
+        if (canTap(now)) {
             tapHurButton(frame, now)
-            emitHurStatus("Renovando...")
+            emitHurStatus("24s")
             return true
         }
         return false
     }
 
-    private fun findManaBarBottom(bitmap: Bitmap): Int {
-        val w = bitmap.width
-        val h = bitmap.height
-        val xCol = (w * 0.16f).toInt().coerceIn(0, w - 1)
-        val startY = (h * 0.04f).toInt()
-        val endY = (h * 0.15f).toInt().coerceAtMost(h - 1)
-
-        var lastBlueY = -1
-        for (y in startY..endY step 2) {
-            val p = bitmap.getPixel(xCol, y)
-            val r = Color.red(p)
-            val g = Color.green(p)
-            val b = Color.blue(p)
-            if (b > 165 && r < 70 && g in 75..150) {
-                lastBlueY = y
-            }
+    /**
+     * Renova o AtkS (botão ao lado do Hur) respeitando o tempo da magia sem spammar.
+     */
+    private fun checkAndRenewAtkS(frame: Bitmap, now: Long): Boolean {
+        val elapsed = now - lastAtkSCastTime
+        if (lastAtkSCastTime > 0L && elapsed < atkSDurationMs) {
+            val remSec = ((atkSDurationMs - elapsed + 999L) / 1000L).coerceAtLeast(1L)
+            emitAtkSStatus("${remSec}s")
+            return false
         }
-        return lastBlueY
+
+        if (canTap(now)) {
+            tapAtkSButton(frame, now)
+            emitAtkSStatus("24s")
+            return true
+        }
+        return false
     }
 
-    private fun isHurBuffIconVisible(bitmap: Bitmap, x0: Int, x1: Int, y0: Int, y1: Int): Boolean {
+    private fun isHurBuffVisible(frame: Bitmap): Boolean {
+        val w = frame.width
+        val h = frame.height
+        val x0 = (w * 0.095f).toInt()
+        val x1 = (w * 0.275f).toInt()
+        val y0 = (h * 0.115f).toInt()
+        val y1 = (h * 0.195f).toInt()
         var hits = 0
         for (y in y0 until y1 step 2) {
             for (x in x0 until x1 step 2) {
-                val p = bitmap.getPixel(x, y)
+                val p = frame.getPixel(x, y)
                 val r = Color.red(p)
                 val g = Color.green(p)
                 val b = Color.blue(p)
                 if (r < 85 && g in 55..165 && b > 188 && (b - r) >= 115 && (b - g) >= 50) {
                     hits++
-                    if (hits >= 35) return true
+                    if (hits >= 30) return true
                 }
             }
         }
         return false
     }
 
-    private fun isBuffAreaCoveredByHud(bitmap: Bitmap, x0: Int, x1: Int, y0: Int, y1: Int): Boolean {
-        var total = 0
-        var darkHud = 0
-        for (y in y0 until y1 step 4) {
-            for (x in x0 until x1 step 4) {
-                val p = bitmap.getPixel(x, y)
-                val r = Color.red(p)
-                val g = Color.green(p)
-                val b = Color.blue(p)
-                total++
-                if (r in 14..32 && g in 14..32 && b in 22..44) {
-                    darkHud++
-                }
-            }
-        }
-        return total > 0 && (darkHud.toFloat() / total) > 0.35f
-    }
-
     private fun tapHurButton(frame: Bitmap, now: Long) {
-        // Usa ponto calibrado salvo; padrão ajustado no centro do primeiro botão verde (0.595w, 0.905h)
         val tx = if (hurButton.x > 0f) hurButton.x else frame.width * 0.595f
-        val ty = if (hurButton.y > 0f) hurButton.y else frame.height * 0.905f
+        val ty = if (hurButton.y > 0f) hurButton.y else frame.height * 0.892f
         tapUiButton(now, tx, ty)
         lastHurCastTime = now
+    }
+
+    private fun tapAtkSButton(frame: Bitmap, now: Long) {
+        // Padrão pré-calibrado no segundo botão verde ao lado do Hur (0.644w, 0.892h)
+        val tx = if (atkSButton.x > 0f) atkSButton.x else frame.width * 0.644f
+        val ty = if (atkSButton.y > 0f) atkSButton.y else frame.height * 0.892f
+        tapUiButton(now, tx, ty)
+        lastAtkSCastTime = now
     }
 
     private fun pickAndLockNextPig(
@@ -504,9 +566,6 @@ class BestiaryEngine(
         }
     }
 
-    /**
-     * Detecta o vermelho real do bonequinho correndo (ativo = vermelho escuro/vivo, inativo = cinza).
-     */
     private fun isChaseModeActive(bitmap: Bitmap): Boolean {
         val w = bitmap.width
         val h = bitmap.height
@@ -528,7 +587,6 @@ class BestiaryEngine(
                 val r = Color.red(p)
                 val g = Color.green(p)
                 val b = Color.blue(p)
-                // Calibrado no vermelho real do ícone (R ~110..255, G < 55, B < 55, R-G > 65)
                 if (r > 105 && g < 55 && b < 55 && (r - g) > 65 && (r - b) > 65) {
                     redHits++
                     if (redHits >= 18) return true
@@ -539,7 +597,6 @@ class BestiaryEngine(
     }
 
     private fun tapChaseButton(frame: Bitmap, now: Long) {
-        // Centro real do bonequinho correndo no canto inferior direito (ou ponto calibrado salvo)
         val tx = if (chaseButton.x > 0f) chaseButton.x else frame.width * 0.912f
         val ty = if (chaseButton.y > 0f) chaseButton.y else frame.height * 0.941f
         tapUiButton(now, tx, ty)
