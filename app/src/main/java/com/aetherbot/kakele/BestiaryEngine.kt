@@ -33,6 +33,7 @@ class BestiaryEngine(
     )
 
     var isRunning = false
+    var isPaused = false
     var isAutoHurEnabled = false
     var isAutoAtkSEnabled = false
     var currentState = State.IDLE
@@ -102,7 +103,7 @@ class BestiaryEngine(
     private val tapGapMs = 220L
     private val uiButtonTapDurationMs = 95L
     private val mapTapDurationMs = 60L
-    private val noPigPatrolDelayMs = 1500L
+    private val noPigPatrolDelayMs = 2800L
 
     fun start(goal: Int) {
         killGoal = goal
@@ -135,11 +136,22 @@ class BestiaryEngine(
 
     fun stop() {
         isRunning = false
+        isPaused = false
         currentState = State.IDLE
         hadLockedTarget = false
         prevFrameSig = null
         ignoredSpots.clear()
         onStatusChanged("Parado")
+    }
+
+    fun setPaused(paused: Boolean) {
+        isPaused = paused
+        if (paused) {
+            onStatusChanged("Pausado")
+        } else if (isRunning) {
+            lastProgressTime = System.currentTimeMillis()
+            onStatusChanged("Retomando...")
+        }
     }
 
     fun setAutoHur(enabled: Boolean) {
@@ -193,6 +205,7 @@ class BestiaryEngine(
     }
 
     fun processFrame(frame: Bitmap) {
+        if (isPaused) return
         if (!isRunning && !isAutoHurEnabled && !isAutoAtkSEnabled) return
         val now = System.currentTimeMillis()
 
@@ -290,7 +303,7 @@ class BestiaryEngine(
         }
 
         // 3) Nenhum Porco travado no frame atual:
-        if (now - lastLockTapTime < 450L) {
+        if (now - lastLockTapTime < 300L) {
             return
         }
 
@@ -898,7 +911,7 @@ class BestiaryEngine(
             val py = (y + o[1]).coerceIn(0, h - 1)
             if (isValidGround(bitmap.getPixel(px, py))) {
                 hits++
-                if (hits >= 2) return true
+                if (hits >= 1) return true
             }
         }
         return false
@@ -984,7 +997,7 @@ class BestiaryEngine(
         val r = Color.red(pixel)
         val g = Color.green(pixel)
         val b = Color.blue(pixel)
-        return r < 55 && g < 95 && b < 55
+        return r < 60 && g < 108 && b < 55
     }
 
     private fun isWater(pixel: Int): Boolean {

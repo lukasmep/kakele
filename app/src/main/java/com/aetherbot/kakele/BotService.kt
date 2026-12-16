@@ -90,7 +90,7 @@ class BotService : AccessibilityService() {
     }
 
     private fun isAnyFeatureActive(): Boolean {
-        return engine.isRunning || engine.isAutoHurEnabled || engine.isAutoAtkSEnabled
+        return !engine.isPaused && (engine.isRunning || engine.isAutoHurEnabled || engine.isAutoAtkSEnabled)
     }
 
     override fun onServiceConnected() {
@@ -200,7 +200,7 @@ class BotService : AccessibilityService() {
         }
 
         val dm = resources.displayMetrics
-        val initW = dp(235).coerceAtMost((dm.widthPixels * 0.48f).toInt())
+        val initW = dp(255).coerceAtMost((dm.widthPixels * 0.48f).toInt())
         val initH = dp(265).coerceAtMost((dm.heightPixels * 0.74f).toInt())
         expandedHeightPx = initH
 
@@ -362,7 +362,7 @@ class BotService : AccessibilityService() {
                 val view = hudWebView ?: return@post
                 val dm = resources.displayMetrics
 
-                val minW = dp(185)
+                val minW = dp(205)
                 val maxW = (dm.widthPixels * 0.90f).toInt().coerceAtLeast(minW)
                 val newW = (params.width + dw).coerceIn(minW, maxW)
                 params.width = newW
@@ -441,6 +441,19 @@ class BotService : AccessibilityService() {
             mainHandler.post {
                 engine.setAutoAtkS(enabled)
                 if (enabled) ensureLoopRunning() else stopLoopIfIdle()
+            }
+        }
+
+        @JavascriptInterface
+        fun togglePause(paused: Boolean) {
+            mainHandler.post {
+                engine.setPaused(paused)
+                if (paused) {
+                    isLoopActive = false
+                    mainHandler.removeCallbacks(frameLoop)
+                } else if (isAnyFeatureActive()) {
+                    ensureLoopRunning()
+                }
             }
         }
 
