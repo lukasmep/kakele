@@ -144,6 +144,7 @@ class BestiaryEngine(
     private var bestAnyDist = Float.MAX_VALUE
     private var lastAnyProgressTime = 0L
     private var lastAutoAtkTapTime = 0L
+    private var lastApproachWalkTime = 0L
     private var noAnyTargetSince = 0L
 
     // Waypoints por posição exata no Minimapa (estilo "Stand" do ElfBot NG)
@@ -515,6 +516,7 @@ class BestiaryEngine(
         bestAnyDist = Float.MAX_VALUE
         lastAnyProgressTime = now
         lastAutoAtkTapTime = 0L
+        lastApproachWalkTime = 0L
         noAnyTargetSince = 0L
         if (enabled) {
             onStatusChanged("Auto Atk ON: buscando alvos...")
@@ -556,21 +558,21 @@ class BestiaryEngine(
     }
 
     fun getMinimapCenter(screenW: Int, screenH: Int): PointF {
-        val cx = if (minimapCenter.x > 0f) minimapCenter.x else screenW * 0.9235f
-        val cy = if (minimapCenter.y > 0f) minimapCenter.y else screenH * 0.211f
+        val cx = if (minimapCenter.x > 0f) minimapCenter.x else screenW * 0.955f
+        val cy = if (minimapCenter.y > 0f) minimapCenter.y else screenH * 0.200f
         return PointF(cx, cy)
     }
 
     /**
      * Captura a "digital visual" (10x10 pixels) do terreno ao redor do personagem no minimapa.
-     * Usado ao clicar em "📍 Salvar Posição".
+     * Mantém o recorte estritamente dentro do quadrado do minimapa.
      */
     fun extractMinimapTemplate(frame: Bitmap): IntArray? {
         val w = frame.width
         val h = frame.height
         val center = getMinimapCenter(w, h)
-        val patchW = (w * 0.046f).toInt().coerceIn(28, 120)
-        val patchH = (h * 0.076f).toInt().coerceIn(28, 120)
+        val patchW = (w * 0.034f).toInt().coerceIn(24, 92)
+        val patchH = (h * 0.062f).toInt().coerceIn(24, 92)
         val x0 = center.x.toInt() - patchW / 2
         val y0 = center.y.toInt() - patchH / 2
         if (x0 < 0 || y0 < 0 || x0 + patchW >= w || y0 + patchH >= h) return null
@@ -990,13 +992,7 @@ class BestiaryEngine(
             lastAnyLockedDist = lockedTarget.dist
             noAnyTargetSince = 0L
 
-            // Só clica no Botão Perseguir se ele estiver calibrado (evita abrir a Loja do Jogo!)
-            if (hasChaseCalibrated && !chaseOn && now - lastChaseTapTime >= 2200L && canTap(now)) {
-                tapChaseButton(frame, now)
-                onStatusChanged("Auto Atk: ligando Perseguir...")
-                return
-            }
-
+            // 1) Se já está colado (melee), fica atacando e atualiza progresso
             if (lockedTarget.dist <= tileSize * 1.65f) {
                 lastAnyProgressTime = now
                 bestAnyDist = lockedTarget.dist
@@ -1004,23 +1000,35 @@ class BestiaryEngine(
                 return
             }
 
-            if (cameraMoved || lockedTarget.dist < bestAnyDist - tileSize * 0.20f) {
+            // Só conta progresso se a distância REAL até o alvo diminuiu
+            if (lockedTarget.dist < bestAnyDist - tileSize * 0.25f) {
                 lastAnyProgressTime = now
-            }
-            if (lockedTarget.dist < bestAnyDist) {
+                bestAnyDist = lockedTarget.dist
+            } else if (bestAnyDist == Float.MAX_VALUE) {
                 bestAnyDist = lockedTarget.dist
             }
 
-            // Se Perseguir não está calibrado e o boneco está parado longe do alvo, clica no alvo para andar até ele
-            if (!hasChaseCalibrated && now - lastProgressTime > 900L && now - lastAutoAtkTapTime >= 900L && canTap(now)) {
-                tapMap(now, lockedTarget.x, lockedTarget.y, jitter = 3f)
-                lastAutoAtkTapTime = now
-                lastProgressTime = now
-                onStatusChanged("Auto Atk: indo até alvo (calibre Perseguir)")
+            // 2) Se Perseguir está calibrado e desligado, liga Perseguir primeiro
+            if (hasChaseCalibrated && !chaseOn && now - lastChaseTapTime >= 2200L && canTap(now)) {
+                tapChaseButton(frame, now)
+                onStatusChanged("Auto Atk: ligando Perseguir...")
                 return
             }
 
-            if (now - lastAnyProgressTime > 2600L && canTap(now)) {
+            // 3) Se o boneco não está chegando perto após 900ms, clica no CHÃO AO LADO do bicho
+            //    (no Kakele clicar no chão adjacente faz o personagem andar até o alvo sem destravar!)
+            if (now - lastAnyProgressTime >= 900L && now - lastApproachWalkTime >= 950L && canTap(now)) {
+                val walkPt = findAdjacentWalkTile(frame, charX, charY, lockedTarget.x, lockedTarget.y, tileSize)
+                if (walkPt != null) {
+                    tapMap(now, walkPt.x, walkPt.y, jitter = 3f)
+                    lastApproachWalkTime = now
+                    onStatusChanged("Auto Atk: andando até o alvo...")
+                    return
+                }
+            }
+
+            // 4) Se passou de 3.8s sem conseguir se aproximar (bloqueado), troca de alvo
+            if (now - lastAnyProgressTime > 3800L && canTap(now)) {
                 hadAnyLockedTarget = false
                 lastAnyProgressTime = now
                 bestAnyDist = Float.MAX_VALUE
@@ -1056,6 +1064,7 @@ class BestiaryEngine(
             tapMap(now, nearby.x, nearby.y, jitter = 3f)
             lastAutoAtkTapTime = now
             lastAnyProgressTime = now
+            lastApproachWalkTime = 0L
             bestAnyDist = nearby.dist
             noAnyTargetSince = 0L
             onStatusChanged("Auto Atk: travando alvo!")
@@ -1067,6 +1076,7 @@ class BestiaryEngine(
             tapAttackTargetButton(frame, now)
             lastAutoAtkTapTime = now
             lastAnyProgressTime = now
+            lastApproachWalkTime = 0L
             bestAnyDist = Float.MAX_VALUE
             if (noAnyTargetSince == 0L) noAnyTargetSince = now
             onStatusChanged("Auto Atk: buscando alvo...")
@@ -1079,6 +1089,42 @@ class BestiaryEngine(
                 handleWaypointStep(frame, now, cameraMoved)
             }
         }
+    }
+
+    /**
+     * Encontra um quadrado de chão livre imediatamente ao lado do alvo travado
+     * (entre o personagem e o monstro) para caminhar até o alcance corpo-a-corpo sem destravar.
+     */
+    private fun findAdjacentWalkTile(
+        frame: Bitmap,
+        charX: Float,
+        charY: Float,
+        targetX: Float,
+        targetY: Float,
+        tileSize: Float
+    ): PointF? {
+        val w = frame.width
+        val h = frame.height
+        val dx = charX - targetX
+        val dy = charY - targetY
+        val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(1f)
+        val ux = dx / dist
+        val uy = dy / dist
+
+        // Testa primeiro o tile entre o alvo e o jogador, depois ângulos laterais (45°, 90°)
+        val angles = floatArrayOf(0f, 0.78f, -0.78f, 1.57f, -1.57f)
+        for (ang in angles) {
+            val cosA = kotlin.math.cos(ang.toDouble()).toFloat()
+            val sinA = kotlin.math.sin(ang.toDouble()).toFloat()
+            val rx = ux * cosA - uy * sinA
+            val ry = ux * sinA + uy * cosA
+            val wx = (targetX + rx * tileSize * 0.98f).coerceIn(w * 0.12f, w * 0.86f)
+            val wy = (targetY + ry * tileSize * 0.98f).coerceIn(h * 0.12f, h * 0.82f)
+            if (!isInsideUiExclusion(wx, wy, w, h) && !isWater(frame.getPixel(wx.toInt(), wy.toInt()))) {
+                return PointF(wx, wy)
+            }
+        }
+        return null
     }
 
     private fun findAnyLockedTarget(
@@ -1226,10 +1272,10 @@ class BestiaryEngine(
     }
 
     /**
-     * Executa o percurso de Waypoints por posição exata no Minimapa (estilo ElfBot NG):
-     * 1) Ao ligar, detecta automaticamente em qual WP da Hunt você já está e mira no próximo.
-     * 2) Clica no chão na direção do WP para o próprio pathfinding do Kakele desviar de cercas/árvores.
-     * 3) Se travar, faz desvio lateral ou usa um toque curto no Touchpad.
+     * Executa o percurso de Waypoints por posição exata no Minimapa (v32):
+     * - Varre estritamente DENTRO do quadrado do minimapa (nunca lê o mapa do jogo fora dele).
+     * - Nunca anda às cegas para lugar não marcado se o ponto sair do minimapa.
+     * - Ao ligar, detecta em qual ponto você está e avança para o próximo em ordem.
      */
     private fun handleWaypointStep(frame: Bitmap, now: Long, cameraMoved: Boolean) {
         if (activeWaypoints.isEmpty()) return
@@ -1243,14 +1289,14 @@ class BestiaryEngine(
         val charY = h * 0.50f
         val mmCenter = getMinimapCenter(w, h)
 
-        val patchW = (w * 0.046f).toInt().coerceIn(28, 120)
-        val patchH = (h * 0.076f).toInt().coerceIn(28, 120)
-        val searchHalfW = (w * 0.068f).toInt().coerceIn(44, 190)
-        val searchHalfH = (h * 0.082f).toInt().coerceIn(40, 140)
-        val tolX = (w * 0.0095f).coerceAtLeast(6f)
-        val tolY = (h * 0.016f).coerceAtLeast(6f)
+        val patchW = (w * 0.034f).toInt().coerceIn(24, 92)
+        val patchH = (h * 0.062f).toInt().coerceIn(24, 92)
+        val searchHalfW = (w * 0.038f).toInt().coerceIn(28, 108)
+        val searchHalfH = (h * 0.070f).toInt().coerceIn(28, 108)
+        val tolX = (w * 0.0085f).coerceAtLeast(5f)
+        val tolY = (h * 0.015f).coerceAtLeast(5f)
 
-        // Inicialização inteligente: descobre qual WP está mais perto de você agora
+        // 1) Inicialização inteligente: descobre qual WP está mais perto de você agora
         if (!wpInitialized) {
             wpInitialized = true
             var bestIdx = -1
@@ -1268,7 +1314,7 @@ class BestiaryEngine(
                 }
             }
             if (bestIdx >= 0 && bestPt != null) {
-                val atPoint = abs(bestPt.x - mmCenter.x) <= tolX * 1.4f && abs(bestPt.y - mmCenter.y) <= tolY * 1.4f
+                val atPoint = abs(bestPt.x - mmCenter.x) <= tolX * 1.3f && abs(bestPt.y - mmCenter.y) <= tolY * 1.3f
                 currentWpIndex = if (atPoint) (bestIdx + 1) % activeWaypoints.size else bestIdx
                 wpStartedAt = now
                 onStatusChanged("WP inicial → indo ao WP ${currentWpIndex + 1}/${activeWaypoints.size}")
@@ -1279,7 +1325,7 @@ class BestiaryEngine(
         val wp = activeWaypoints[idx]
         if (wpStartedAt == 0L) wpStartedAt = now
 
-        if (now - wpStartedAt > 18000L) {
+        if (now - wpStartedAt > 16000L) {
             currentWpIndex = (idx + 1) % activeWaypoints.size
             wpStartedAt = now
             wpNotFoundCount = 0
@@ -1290,24 +1336,25 @@ class BestiaryEngine(
 
         var found = findMinimapWaypoint(frame, mmCenter, patchW, patchH, searchHalfW, searchHalfH, wp.tpl)
 
-        // Se o alvo atual não está no minimapa, tenta localizar outro WP visível da rota (priorizando o próximo)
+        // 2) Se o alvo atual não está visível no minimapa, testa SOMENTE os próximos 2 WPs à frente
+        //    (nunca volta para trás nem anda às cegas para área não marcada)
         if (found == null) {
             wpNotFoundCount++
             if (activeWaypoints.size > 1) {
-                for (offset in 1 until activeWaypoints.size) {
+                val lookAhead = minOf(2, activeWaypoints.size - 1)
+                for (offset in 1..lookAhead) {
                     val altIdx = (idx + offset) % activeWaypoints.size
                     val altFound = findMinimapWaypoint(
                         frame, mmCenter, patchW, patchH, searchHalfW, searchHalfH, activeWaypoints[altIdx].tpl
                     )
                     if (altFound != null) {
-                        // Se achou um ponto onde já estamos parados, avança para o seguinte dele
-                        val atAlt = abs(altFound.x - mmCenter.x) <= tolX * 1.4f && abs(altFound.y - mmCenter.y) <= tolY * 1.4f
+                        val atAlt = abs(altFound.x - mmCenter.x) <= tolX * 1.3f && abs(altFound.y - mmCenter.y) <= tolY * 1.3f
                         if (atAlt) {
                             currentWpIndex = (altIdx + 1) % activeWaypoints.size
                             wpStartedAt = now
                             wpNotFoundCount = 0
                             wpStuckFrames = 0
-                            onStatusChanged("No WP ${altIdx + 1} → indo ao WP ${currentWpIndex + 1}")
+                            onStatusChanged("No WP ${altIdx + 1} → WP ${currentWpIndex + 1}")
                             return
                         } else {
                             currentWpIndex = altIdx
@@ -1315,7 +1362,7 @@ class BestiaryEngine(
                             wpNotFoundCount = 0
                             wpStuckFrames = 0
                             found = altFound
-                            onStatusChanged("Rota retomada no WP ${altIdx + 1}/${activeWaypoints.size}")
+                            onStatusChanged("Avançando para WP ${altIdx + 1}/${activeWaypoints.size}")
                             break
                         }
                     }
@@ -1323,23 +1370,9 @@ class BestiaryEngine(
             }
 
             if (found == null) {
-                // Se temos uma última direção conhecida, dá um passo nela para reencontrar o caminho
-                if ((lastWpDirX != 0f || lastWpDirY != 0f) && wpNotFoundCount <= 3) {
-                    val tx = (charX + lastWpDirX * tileSize * 2.5f).coerceIn(w * 0.14f, w * 0.84f)
-                    val ty = (charY + lastWpDirY * tileSize * 2.2f).coerceIn(h * 0.14f, h * 0.80f)
-                    if (!isInsideUiExclusion(tx, ty, w, h)) {
-                        tapMap(now, tx, ty, jitter = 4f)
-                        nextWpReadyTime = now + 900L
-                        onStatusChanged("WP ${idx + 1}: procurando rota...")
-                        return
-                    }
-                }
-                if (wpNotFoundCount >= 4) {
-                    currentWpIndex = (idx + 1) % activeWaypoints.size
-                    wpStartedAt = now
-                    wpNotFoundCount = 0
-                }
-                onStatusChanged("WP ${idx + 1}/${activeWaypoints.size}: fora do minimapa")
+                // Não anda às cegas! Aguarda até você se aproximar da rota ou o minimapa mostrar o próximo ponto
+                onStatusChanged("WP ${idx + 1} fora do minimapa (marque mais perto)")
+                nextWpReadyTime = now + 700L
                 return
             }
         }
@@ -1348,7 +1381,7 @@ class BestiaryEngine(
         val dx = found.x - mmCenter.x
         val dy = found.y - mmCenter.y
 
-        // Chegou no ponto salvo!
+        // 3) Chegou no ponto salvo!
         if (abs(dx) <= tolX && abs(dy) <= tolY) {
             currentWpIndex = (currentWpIndex + 1) % activeWaypoints.size
             wpStartedAt = now
@@ -1363,8 +1396,6 @@ class BestiaryEngine(
         val distMm = hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(1f)
         val ux = dx / distMm
         val uy = dy / distMm
-        lastWpDirX = ux
-        lastWpDirY = uy
 
         val arrow = when {
             abs(ux) >= abs(uy) && ux > 0f -> "➡"
@@ -1373,13 +1404,12 @@ class BestiaryEngine(
             else -> "⬆"
         }
 
-        // Converte o vetor do minimapa em clique no chão (pathfinding nativo do Kakele desvia de cercas!)
-        val stepTiles = (1.6f + (distMm / searchHalfW.toFloat()) * 2.2f).coerceIn(1.6f, 3.6f)
+        // 4) Converte o vetor do minimapa em clique no chão (pathfinding nativo do Kakele desvia de cercas)
+        val stepTiles = (1.5f + (distMm / searchHalfW.toFloat()) * 2.0f).coerceIn(1.5f, 3.2f)
         val angleList = if (wpStuckFrames >= 2) {
-            // Se enganchou, tenta desviar 45° para um lado ou outro
             floatArrayOf(0.78f, -0.78f, 1.35f, -1.35f, 0f)
         } else {
-            floatArrayOf(0f, 0.45f, -0.45f)
+            floatArrayOf(0f, 0.40f, -0.40f)
         }
 
         for (ang in angleList) {
@@ -1391,18 +1421,17 @@ class BestiaryEngine(
             val ty = (charY + ry * tileSize * stepTiles).coerceIn(h * 0.14f, h * 0.80f)
             if (!isInsideUiExclusion(tx, ty, w, h) && isCleanWalkableTile(frame, tx.toInt(), ty.toInt(), preferBrown = false)) {
                 tapMap(now, tx, ty, jitter = 4f)
-                nextWpReadyTime = now + 780L
+                nextWpReadyTime = now + 750L
                 onStatusChanged("WP ${idx + 1}/${activeWaypoints.size}: $arrow")
                 return
             }
         }
 
-        // Fallback: clique direto na direção (mesmo se o chão tiver textura diferente) ou Touchpad curto
-        val fallbackX = (charX + ux * tileSize * 2.2f).coerceIn(w * 0.14f, w * 0.84f)
-        val fallbackY = (charY + uy * tileSize * 2.0f).coerceIn(h * 0.14f, h * 0.80f)
+        val fallbackX = (charX + ux * tileSize * 2.0f).coerceIn(w * 0.14f, w * 0.84f)
+        val fallbackY = (charY + uy * tileSize * 1.8f).coerceIn(h * 0.14f, h * 0.80f)
         if (!isInsideUiExclusion(fallbackX, fallbackY, w, h) && wpStuckFrames < 3) {
             tapMap(now, fallbackX, fallbackY, jitter = 4f)
-            nextWpReadyTime = now + 780L
+            nextWpReadyTime = now + 750L
             onStatusChanged("WP ${idx + 1}/${activeWaypoints.size}: $arrow")
         } else {
             val dir = if (abs(ux) >= abs(uy)) {
@@ -1411,17 +1440,17 @@ class BestiaryEngine(
                 if (uy > 0f) "D" else "U"
             }
             val pt = getTouchpadTarget(dir, w, h)
-            onTap(pt.x, pt.y, 420L)
+            onTap(pt.x, pt.y, 400L)
             lastTapTime = now
-            nextWpReadyTime = now + 680L
+            nextWpReadyTime = now + 650L
             wpStuckFrames = 0
             onStatusChanged("WP ${idx + 1}/${activeWaypoints.size}: $arrow (pad)")
         }
     }
 
     /**
-     * Procura o recorte 10x10 do waypoint dentro da janela do minimapa,
-     * ignorando os 4 pixels centrais (onde fica o pontinho do próprio jogador).
+     * Procura o recorte 10x10 do waypoint estritamente dentro do minimapa,
+     * com limiar rigoroso (MAD < 22) e verificação de nitidez para não dar falso positivo em grama lisa.
      */
     private fun findMinimapWaypoint(
         frame: Bitmap,
@@ -1451,7 +1480,7 @@ class BestiaryEngine(
         val stepY = patchH.toFloat() / mmGrid.toFloat()
         val halfPW = patchW / 2
         val halfPH = patchH / 2
-        val scanStep = (boxW / 38).coerceIn(2, 5)
+        val scanStep = (boxW / 32).coerceIn(2, 4)
 
         fun evalMad(localCx: Int, localCy: Int): Float {
             val lx0 = localCx - halfPW
@@ -1462,7 +1491,7 @@ class BestiaryEngine(
                 val py = (ly0 + (gy + 0.5f) * stepY).toInt().coerceIn(0, boxH - 1)
                 val rowOff = py * boxW
                 for (gx in 0 until mmGrid) {
-                    // Ignora os 4 pixels centrais onde fica o marcador do jogador no minimapa
+                    // Ignora os 4 pixels centrais onde fica o pontinho do jogador
                     if (gx in 4..5 && gy in 4..5) continue
                     val px = (lx0 + (gx + 0.5f) * stepX).toInt().coerceIn(0, boxW - 1)
                     val p = pixels[rowOff + px]
@@ -1476,7 +1505,7 @@ class BestiaryEngine(
             return diff.toFloat() / (count * 3f)
         }
 
-        var bestMad = 32f
+        var bestMad = 22f
         var bestLx = -1
         var bestLy = -1
 
@@ -1511,6 +1540,24 @@ class BestiaryEngine(
                     refY = ny
                 }
             }
+        }
+
+        // Checagem anti-grama-lisa: se outro ponto distante no minimapa tem erro quase igual, ignora falso positivo
+        var secondBestMad = 999f
+        var sy = halfPH
+        while (sy <= boxH - halfPH - 1) {
+            var sx = halfPW
+            while (sx <= boxW - halfPW - 1) {
+                if (abs(sx - refX) >= halfPW || abs(sy - refY) >= halfPH) {
+                    val m = evalMad(sx, sy)
+                    if (m < secondBestMad) secondBestMad = m
+                }
+                sx += scanStep * 2
+            }
+            sy += scanStep * 2
+        }
+        if (bestMad > 12f && (secondBestMad - bestMad) < 3.0f) {
+            return null
         }
 
         return PointF((boxX0 + refX).toFloat(), (boxY0 + refY).toFloat())
@@ -1859,8 +1906,8 @@ class BestiaryEngine(
 
         val cx = if (chaseButton.x > 0f) chaseButton.x.toInt() else (w * 0.075f).toInt()
         val cy = if (chaseButton.y > 0f) chaseButton.y.toInt() else (h * 0.330f).toInt()
-        val rx = (w * 0.020f).toInt().coerceAtLeast(14)
-        val ry = (h * 0.032f).toInt().coerceAtLeast(14)
+        val rx = (w * 0.013f).toInt().coerceAtLeast(10)
+        val ry = (h * 0.022f).toInt().coerceAtLeast(10)
 
         val minX = (cx - rx).coerceIn(0, w - 1)
         val maxX = (cx + rx).coerceIn(0, w - 1)
@@ -1978,15 +2025,20 @@ class BestiaryEngine(
     private fun hasCameraMoved(prev: IntArray, curr: IntArray): Boolean {
         if (prev.size != curr.size) return true
         var changed = 0
+        var valid = 0
         for (i in prev.indices) {
             val p1 = prev[i]
             val p2 = curr[i]
+            // Ignora pontos sobre água animada (ondas mudam pixel mesmo parado)
+            if (isWater(p1) && isWater(p2)) continue
+            valid++
             val diff = abs(Color.red(p1) - Color.red(p2)) +
                 abs(Color.green(p1) - Color.green(p2)) +
                 abs(Color.blue(p1) - Color.blue(p2))
-            if (diff > 32) changed++
+            if (diff > 36) changed++
         }
-        return changed >= 3
+        val needed = (valid / 3).coerceAtLeast(6)
+        return changed >= needed
     }
 
     private fun isCharOnBrownGround(bitmap: Bitmap, charX: Float, charY: Float, tileSize: Float): Boolean {
