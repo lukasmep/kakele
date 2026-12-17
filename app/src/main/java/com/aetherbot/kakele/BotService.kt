@@ -506,7 +506,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v35"
+            text = "⠿ v36"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1395,7 +1395,10 @@ class BotService : AccessibilityService() {
                 val parts = obj.optString("tpl", "").split(",")
                 if (parts.size == 100) {
                     val arr = IntArray(100) { idx -> parts[idx].toInt() }
-                    list.add(BestiaryEngine.MinimapWaypoint(label, arr))
+                    val hasVec = obj.optBoolean("hasVec", false)
+                    val dx = obj.optDouble("dx", 0.0).toFloat()
+                    val dy = obj.optDouble("dy", 0.0).toFloat()
+                    list.add(BestiaryEngine.MinimapWaypoint(label, arr, dx, dy, hasVec))
                 }
             }
             if (list.isEmpty()) {
@@ -1443,15 +1446,31 @@ class BotService : AccessibilityService() {
                             hwBitmap.recycle()
                             if (swBitmap != null) {
                                 val tpl = engine.extractMinimapTemplate(swBitmap)
+                                var prevVec: PointF? = null
+                                if (tpl != null && draftWaypoints.isNotEmpty()) {
+                                    val prevParts = draftWaypoints.last().optString("tpl", "").split(",")
+                                    if (prevParts.size == 100) {
+                                        val prevArr = runCatching { IntArray(100) { i -> prevParts[i].toInt() } }.getOrNull()
+                                        if (prevArr != null) {
+                                            prevVec = engine.measureOffsetToTemplate(swBitmap, prevArr)
+                                        }
+                                    }
+                                }
                                 swBitmap.recycle()
                                 if (tpl != null) {
                                     val idx = draftWaypoints.size + 1
                                     val obj = JSONObject()
                                     obj.put("label", "WP #$idx")
                                     obj.put("tpl", tpl.joinToString(","))
+                                    if (prevVec != null) {
+                                        obj.put("dx", prevVec.x.toDouble())
+                                        obj.put("dy", prevVec.y.toDouble())
+                                        obj.put("hasVec", true)
+                                    }
                                     draftWaypoints.add(obj)
                                     renderWpPreview()
-                                    setStatusText("Posição WP #$idx salva!")
+                                    val linkNote = if (idx == 1 || prevVec != null) " ✓" else " (longe do ant.)"
+                                    setStatusText("Posição WP #$idx salva$linkNote")
                                     finishCalibrationAndResume()
                                     return
                                 }

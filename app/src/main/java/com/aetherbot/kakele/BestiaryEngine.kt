@@ -45,7 +45,10 @@ class BestiaryEngine(
 
     data class MinimapWaypoint(
         val label: String,
-        val tpl: IntArray // 10x10 = 100 pixels do recorte do minimapa
+        val tpl: IntArray,      // 10x10 = 100 pixels do recorte do minimapa
+        val dxPrev: Float = 0f, // vetor no minimapa deste WP até o WP anterior (normalizado por searchHalf)
+        val dyPrev: Float = 0f,
+        val hasPrevVec: Boolean = false
     )
 
     var isRunning = false
@@ -150,6 +153,7 @@ class BestiaryEngine(
     // Waypoints por posição exata no Minimapa (estilo "Stand" do ElfBot NG)
     private val activeWaypoints = mutableListOf<MinimapWaypoint>()
     private var currentWpIndex = 0
+    private var prevWpIndex = -1
     private var nextWpReadyTime = 0L
     private var wpStartedAt = 0L
     private var wpNotFoundCount = 0
@@ -551,6 +555,7 @@ class BestiaryEngine(
         activeWaypoints.clear()
         activeWaypoints.addAll(wps)
         currentWpIndex = 0
+        prevWpIndex = -1
         nextWpReadyTime = 0L
         wpStartedAt = 0L
         wpNotFoundCount = 0
@@ -570,6 +575,7 @@ class BestiaryEngine(
         wpNotFoundCount = 0
         wpStuckFrames = 0
         wpInitialized = false
+        prevWpIndex = -1
         wpDirection = 1
         wpBestDistMm = Float.MAX_VALUE
         if (enabled) {
@@ -625,6 +631,24 @@ class BestiaryEngine(
             }
         }
         return out
+    }
+
+    /**
+     * Ao gravar um novo waypoint WP(k), localiza o WP(k-1) no minimapa atual
+     * para salvar a direção exata entre os dois pontos (impede falsos positivos em grama lisa).
+     */
+    fun measureOffsetToTemplate(frame: Bitmap, prevTpl: IntArray): PointF? {
+        val w = frame.width
+        val h = frame.height
+        val mmCenter = getMinimapCenter(w, h)
+        val patchW = (w * 0.022f).toInt().coerceIn(16, 68)
+        val patchH = (h * 0.046f).toInt().coerceIn(16, 68)
+        val searchHalfW = (w * 0.038f).toInt().coerceIn(28, 112)
+        val searchHalfH = (h * 0.080f).toInt().coerceIn(28, 118)
+        val found = findMinimapWaypoint(frame, mmCenter, patchW, patchH, searchHalfW, searchHalfH, prevTpl) ?: return null
+        val dxNorm = (found.x - mmCenter.x) / searchHalfW.toFloat().coerceAtLeast(1f)
+        val dyNorm = (found.y - mmCenter.y) / searchHalfH.toFloat().coerceAtLeast(1f)
+        return PointF(dxNorm, dyNorm)
     }
 
     fun getTouchpadTarget(dir: String, screenW: Int, screenH: Int): PointF {
@@ -1381,13 +1405,43 @@ class BestiaryEngine(
         return Pair(nxt, d)
     }
 
-    private fun gotoWaypoint(newIdx: Int, newDir: Int, now: Long) {
+    private fun gotoWaypoint(newIdx: Int, newDir: Int, now: Long, fromIdx: Int = currentWpIndex) {
+        if (fromIdx != newIdx) prevWpIndex = fromIdx
         currentWpIndex = newIdx
         wpDirection = newDir
         wpStartedAt = now
         wpNotFoundCount = 0
         wpStuckFrames = 0
         wpBestDistMm = Float.MAX_VALUE
+    }
+
+    /**
+     * Retorna o vetor unitário esperado (ux, uy) no minimapa indo de fromIdx até toIdx,
+     * usando o deslocamento gravado entre pontos consecutivos.
+     */
+    private fun getExpectedDirection(fromIdx: Int, toIdx: Int): PointF? {
+        val n = activeWaypoints.size
+        if (fromIdx !in 0 until n || toIdx !in 0 until n) return null
+        var vx = 0f
+        var vy = 0f
+        if (toIdx == fromIdx - 1) {
+            // Indo de trás para frente (ex.: WP6 → WP5): usa o vetor gravado em WP6 apontando para WP5
+            val wp = activeWaypoints[fromIdx]
+            if (!wp.hasPrevVec) return null
+            vx = wp.dxPrev
+            vy = wp.dyPrev
+        } else if (toIdx == fromIdx + 1) {
+            // Indo para frente (ex.: WP5 → WP6): inverte o vetor gravado em WP6
+            val wp = activeWaypoints[toIdx]
+            if (!wp.hasPrevVec) return null
+            vx = -wp.dxPrev
+            vy = -wp.dyPrev
+        } else {
+            return null
+        }
+        val len = hypot(vx.toDouble(), vy.toDouble()).toFloat()
+        if (len < 0.08f) return null
+        return PointF(vx / len, vy / len)
     }
 
     private fun advanceWaypoint(now: Long) {
@@ -1492,7 +1546,8 @@ class BestiaryEngine(
             return
         }
 
-        var found = findMinimapWaypoint(frame, mmCenter, patchW, patchH, searchHalfW, searchHalfH, activeWaypoints[idx].tpl)
+        val expectedDir = getExpectedDirection(prevWpIndex, idx)
+        var found = findMinimapWaypoint(frame, mmCenter, patchW, patchH, searchHalfW, searchHalfH, activeWaypoints[idx].tpl, expectedDir)
 
         // 2) Alvo atual fora do minimapa: olha os 2 próximos na direção atual; se continuar perdido, varre todos
         if (found == null) {
@@ -1653,7 +1708,8 @@ class BestiaryEngine(
         patchH: Int,
         searchHalfW: Int,
         searchHalfH: Int,
-        tpl: IntArray
+        tpl: IntArray,
+        expectedDir: PointF? = null
     ): PointF? {
         if (tpl.size != mmGrid * mmGrid) return null
         // Trava contra template preto/liso (salvo fora do minimapa em versão antiga)
@@ -1719,10 +1775,28 @@ class BestiaryEngine(
                 }
             }
             if (count < 40) return 999f
-            return diff.toFloat() / (count * 3f)
+            var score = diff.toFloat() / (count * 3f)
+            // Se sabemos a direção gravada entre o WP anterior e este, penaliza fortemente
+            // falsos positivos na direção oposta (ex.: grama lisa para o outro lado)
+            if (expectedDir != null) {
+                val candDx = (boxX0 + localCx) - mmCenter.x
+                val candDy = (boxY0 + localCy) - mmCenter.y
+                val candDist = hypot(candDx.toDouble(), candDy.toDouble()).toFloat()
+                if (candDist > (patchW * 0.45f)) {
+                    val dot = (candDx / candDist) * expectedDir.x + (candDy / candDist) * expectedDir.y
+                    if (dot < -0.15f) {
+                        score += 14f // Direção oposta: bloqueia falso positivo
+                    } else if (dot < 0.25f) {
+                        score += 4.5f // Desvio lateral forte
+                    } else if (dot > 0.65f) {
+                        score -= 1.5f // Direção esperada: desempatador a favor da rota real
+                    }
+                }
+            }
+            return score
         }
 
-        var bestMad = 28f
+        var bestMad = 24f
         var bestLx = -1
         var bestLy = -1
 
@@ -1759,8 +1833,10 @@ class BestiaryEngine(
             }
         }
 
-        // Checagem anti-grama-lisa apenas quando o erro for alto (> 18)
-        if (bestMad > 18f) {
+        // Checagem anti-grama-lisa: se outro lugar distante no minimapa tiver pontuação quase igual, rejeita falso positivo
+        val checkThr = if (expectedDir != null) 16f else 11f
+        val minGap = if (expectedDir != null) 2.2f else 3.0f
+        if (bestMad > checkThr) {
             var secondBestMad = 999f
             var sy = halfPH
             while (sy <= boxH - halfPH - 1) {
@@ -1774,7 +1850,7 @@ class BestiaryEngine(
                 }
                 sy += scanStep * 2
             }
-            if ((secondBestMad - bestMad) < 2.2f) {
+            if ((secondBestMad - bestMad) < minGap) {
                 return null
             }
         }
