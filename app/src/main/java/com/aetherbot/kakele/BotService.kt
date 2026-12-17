@@ -81,6 +81,7 @@ class BotService : AccessibilityService() {
     private var recPosY = 0f
     private var lastSavedRecX = 0f
     private var lastSavedRecY = 0f
+    private var lastSavedFull12: IntArray? = null
     private var recordLoopIntervalMs = 380L
     private var isLoopActive = false
     private var nextAvailableTapTime = 0L
@@ -96,6 +97,7 @@ class BotService : AccessibilityService() {
     private var savedHunts = JSONObject()
     private val draftWaypoints = mutableListOf<JSONObject>()
     private var suppressSpinnerEvent = false
+    private var lastSelectedSpinnerPos = -1
 
     // Referências das views nativas do HUD
     private var bodyWrapView: LinearLayout? = null
@@ -425,6 +427,7 @@ class BotService : AccessibilityService() {
     private fun stopAllInternal() {
         isRecordingRoute = false
         lastRecOdomGrid = null
+        lastSavedFull12 = null
         mainHandler.removeCallbacks(recordLoop)
         isLoopActive = false
         nextAvailableTapTime = 0L
@@ -551,7 +554,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v42"
+            text = "⠿ v43"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1032,7 +1035,8 @@ class BotService : AccessibilityService() {
         sp.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 (view as? TextView)?.apply { setTextColor(Color.WHITE); textSize = 11f }
-                if (suppressSpinnerEvent) return
+                if (suppressSpinnerEvent || position == lastSelectedSpinnerPos) return
+                lastSelectedSpinnerPos = position
                 onSelectHuntIndex(position)
             }
             override fun onNothingSelected(parent: AdapterView<*>?) {}
@@ -1383,9 +1387,10 @@ class BotService : AccessibilityService() {
             setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         }
         sp.adapter = adapter
-        val selIdx = if (selectedName.isNotEmpty()) keys.indexOf(selectedName) + 1 else 0
-        sp.setSelection(selIdx.coerceAtLeast(0))
-        mainHandler.post { suppressSpinnerEvent = false }
+        val selIdx = (if (selectedName.isNotEmpty()) keys.indexOf(selectedName) + 1 else 0).coerceAtLeast(0)
+        lastSelectedSpinnerPos = selIdx
+        sp.setSelection(selIdx, false)
+        mainHandler.postDelayed({ suppressSpinnerEvent = false }, 250L)
     }
 
     private fun onSelectHuntIndex(pos: Int) {
@@ -1530,6 +1535,7 @@ class BotService : AccessibilityService() {
         recPosY = 0f
         lastSavedRecX = 0f
         lastSavedRecY = 0f
+        lastSavedFull12 = null
         engine.setKnownStartPosition(0f, 0f, false)
         recordLoopIntervalMs = 380L
         isRecordingRoute = true
@@ -1611,18 +1617,23 @@ class BotService : AccessibilityService() {
                                             (recPosY - lastSavedRecY).toDouble()
                                         ).toFloat()
 
-                                        // Grava ponto inicial e depois automaticamente a cada ~3,2 quadrados andados
-                                        if (isFirst || distFromLast >= 3.2f) {
-                                            val full12 = engine.extractFullMinimap12(swBitmap)
-                                            if (full12 != null) {
-                                                lastSavedRecX = recPosX
-                                                lastSavedRecY = recPosY
-                                                savedObj = JSONObject().apply {
-                                                    put("tpl", full12.joinToString(","))
-                                                    put("wx", recPosX.toDouble())
-                                                    put("wy", recPosY.toDouble())
-                                                    put("hasCoords", true)
-                                                }
+                                        val full12 = engine.extractFullMinimap12(swBitmap)
+                                        val prev12 = lastSavedFull12
+                                        val mmChanged = if (full12 != null && prev12 != null) {
+                                            val (mMad, mNcc) = engine.compareFullMinimap12(full12, prev12)
+                                            mMad >= 15.5f || mNcc < 0.62f
+                                        } else false
+
+                                        // Grava ponto inicial e depois a cada ~2,8 quadrados OU quando o minimapa mudar bastante
+                                        if (full12 != null && (isFirst || distFromLast >= 2.8f || mmChanged)) {
+                                            lastSavedRecX = recPosX
+                                            lastSavedRecY = recPosY
+                                            lastSavedFull12 = full12
+                                            savedObj = JSONObject().apply {
+                                                put("tpl", full12.joinToString(","))
+                                                put("wx", recPosX.toDouble())
+                                                put("wy", recPosY.toDouble())
+                                                put("hasCoords", true)
                                             }
                                         }
                                     }
@@ -1745,15 +1756,16 @@ class BotService : AccessibilityService() {
 
     private fun finishAutoSaveRecordedRoute() {
         lastRecOdomGrid = null
-        // Guarda a coordenada final onde o jogador parou (útil mesmo se ele apagar os últimos WPs com ↩!)
-        engine.setKnownStartPosition(recPosX, recPosY, draftWaypoints.isNotEmpty())
+        lastSavedFull12 = null
         setMinimizedState(false)
         switchTab("cave")
         renderWpPreview()
         if (draftWaypoints.isNotEmpty()) {
             saveCurrentHuntAction()
+            engine.setKnownStartPosition(recPosX, recPosY, true)
             setStatusText("Rota salva (${draftWaypoints.size} pts)! Pode ligar.")
         } else {
+            engine.setKnownStartPosition(0f, 0f, false)
             setStatusText("Nenhum ponto gravado — tente de novo")
         }
     }

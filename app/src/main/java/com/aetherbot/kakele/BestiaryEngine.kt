@@ -174,11 +174,11 @@ class BestiaryEngine(
     private var wpInitialized = false
     private val mmFullGrid = 12
 
-    // Odometria de Tela (44x24) — rastreia deslocamento real (dx, dy) em quadrados em qualquer bioma
-    private val odomW = 44
+    // Odometria de Tela Ampla (48x24, Full-Overlap) — acompanha até 5,6 tiles/s (mesmo com Hur!)
+    private val odomW = 48
     private val odomH = 24
-    private val odomMaxX = 8
-    private val odomMaxY = 5
+    private val odomMaxX = 18
+    private val odomMaxY = 12
     private var prevOdomGrid: IntArray? = null
     private var livePosX = 0f
     private var livePosY = 0f
@@ -727,16 +727,16 @@ class BestiaryEngine(
     }
 
     /**
-     * Captura uma grade 44x24 suavizada da área central do jogo para Odometria Visual.
-     * Funciona em QUALQUER piso ou caverna sem precisar conhecer cores de terreno.
+     * Captura uma grade 48x24 suavizada da área ampla do jogo (72% largura x 74% altura)
+     * para Odometria Visual. Suporta velocidades de até 5,6 tiles/s (com Hur) em qualquer bioma.
      */
     fun captureOdometryGrid(frame: Bitmap): IntArray? {
         val w = frame.width
         val h = frame.height
-        val x0 = (w * 0.25f).toInt().coerceIn(0, w - 1)
-        val y0 = (h * 0.22f).toInt().coerceIn(0, h - 1)
-        val cropW = (w * 0.50f).toInt().coerceAtMost(w - x0)
-        val cropH = (h * 0.54f).toInt().coerceAtMost(h - y0)
+        val x0 = (w * 0.14f).toInt().coerceIn(0, w - 1)
+        val y0 = (h * 0.10f).toInt().coerceIn(0, h - 1)
+        val cropW = (w * 0.72f).toInt().coerceAtMost(w - x0)
+        val cropH = (h * 0.74f).toInt().coerceAtMost(h - y0)
         if (cropW < odomW || cropH < odomH) return null
 
         val crop = Bitmap.createBitmap(frame, x0, y0, cropW, cropH)
@@ -749,8 +749,9 @@ class BestiaryEngine(
     }
 
     /**
-     * Calcula quantos quadrados (dxTiles, dyTiles) o personagem se deslocou entre prevGrid e curGrid.
-     * Ignora automaticamente o sprite do personagem no centro E qualquer região coberta pelo HUD flutuante.
+     * Calcula quantos quadrados (dxTiles, dyTiles) o personagem se deslocou entre prevGrid e curGrid
+     * usando sobreposição completa (Full-Overlap) com regularização de distância para corredores uniformes.
+     * Ignora automaticamente o sprite do jogador no centro e a área coberta pelo HUD flutuante.
      */
     fun estimateTileDisplacement(
         prevGrid: IntArray,
@@ -759,66 +760,84 @@ class BestiaryEngine(
         screenH: Int
     ): PointF {
         if (prevGrid.size != odomW * odomH || curGrid.size != odomW * odomH) return PointF(0f, 0f)
-        val ox0 = screenW * 0.25f
-        val oy0 = screenH * 0.22f
-        val pxPerCellX = (screenW * 0.50f) / odomW.toFloat()
-        val pxPerCellY = (screenH * 0.54f) / odomH.toFloat()
+        val ox0 = screenW * 0.14f
+        val oy0 = screenH * 0.10f
+        val pxPerCellX = (screenW * 0.72f) / odomW.toFloat()
+        val pxPerCellY = (screenH * 0.74f) / odomH.toFloat()
         val tileSize = screenH * 0.105f
 
-        val tw = odomW - 2 * odomMaxX
-        val th = odomH - 2 * odomMaxY
         val hudActive = hudRight > hudLeft && hudBottom > hudTop
+        val cxMin = odomW / 2 - 4
+        val cxMax = odomW / 2 + 4
+        val cyMin = odomH / 2 - 4
+        val cyMax = odomH / 2 + 3
 
-        // Pré-calcula máscara de células válidas (fora do boneco no centro e fora do HUD flutuante)
-        val validCells = IntArray(tw * th)
-        var validCount = 0
-        for (ty in 0 until th) {
-            val gy = odomMaxY + ty
+        // Máscara rápida de células válidas (fora do boneco no centro e fora do HUD flutuante)
+        val valid = BooleanArray(odomW * odomH)
+        for (gy in 0 until odomH) {
             val sy = oy0 + (gy + 0.5f) * pxPerCellY
-            for (tx in 0 until tw) {
-                // Ignora área central do personagem + barras/nomes acima da cabeça
-                if (tx in (tw / 2 - 4)..(tw / 2 + 4) && ty in (th / 2 - 4)..(th / 2 + 3)) continue
-                val gx = odomMaxX + tx
+            val rowOff = gy * odomW
+            for (gx in 0 until odomW) {
+                if (gx in cxMin..cxMax && gy in cyMin..cyMax) continue
                 if (hudActive) {
                     val sx = ox0 + (gx + 0.5f) * pxPerCellX
                     if (sx in hudLeft..hudRight && sy in hudTop..hudBottom) continue
                 }
-                validCells[validCount++] = (gy shl 8) or gx
+                valid[rowOff + gx] = true
             }
         }
-        if (validCount < 40) return PointF(0f, 0f)
 
-        fun evalShift(dx: Int, dy: Int): Float {
+        fun evalShiftScore(dx: Int, dy: Int, stride: Int): Float {
+            val px0 = if (dx < 0) -dx else 0
+            val px1 = if (dx > 0) odomW - dx else odomW
+            val py0 = if (dy < 0) -dy else 0
+            val py1 = if (dy > 0) odomH - dy else odomH
+            if (px1 - px0 < 8 || py1 - py0 < 6) return 999f
+
             var diff = 0L
-            for (i in 0 until validCount) {
-                val packed = validCells[i]
-                val gy = packed shr 8
-                val gx = packed and 0xFF
-                val p = prevGrid[gy * odomW + gx]
-                val c = curGrid[(gy + dy) * odomW + (gx + dx)]
-                diff += abs(((p shr 16) and 0xFF) - ((c shr 16) and 0xFF)) +
-                    abs(((p shr 8) and 0xFF) - ((c shr 8) and 0xFF)) +
-                    abs((p and 0xFF) - (c and 0xFF))
+            var cnt = 0
+            var py = py0
+            while (py < py1) {
+                val pRow = py * odomW
+                val cRow = (py + dy) * odomW
+                var px = px0
+                while (px < px1) {
+                    val pIdx = pRow + px
+                    val cIdx = cRow + (px + dx)
+                    if (valid[pIdx] && valid[cIdx]) {
+                        val p = prevGrid[pIdx]
+                        val c = curGrid[cIdx]
+                        diff += abs(((p shr 16) and 0xFF) - ((c shr 16) and 0xFF)) +
+                            abs(((p shr 8) and 0xFF) - ((c shr 8) and 0xFF)) +
+                            abs((p and 0xFF) - (c and 0xFF))
+                        cnt++
+                    }
+                    px += stride
+                }
+                py += stride
             }
-            return diff.toFloat() / (validCount * 3f)
+            val minCells = if (stride == 2) 36 else 90
+            if (cnt < minCells) return 999f
+            val mad = diff.toFloat() / (cnt * 3f)
+            // Regularização suave evita saltos falsos em corredores com paredes uniformes
+            return mad + 0.16f * hypot(dx.toDouble(), dy.toDouble()).toFloat()
         }
 
-        val m0 = evalShift(0, 0)
-        // Se quase nada mudou no cenário, o personagem não andou
+        val m0 = evalShiftScore(0, 0, 1)
         if (m0 < 3.5f) return PointF(0f, 0f)
 
-        var bestMad = m0
+        var bestSc = 999f
         var bestDx = 0
         var bestDy = 0
 
-        // Varredura grossa (step = 2)
+        // Varredura grossa (step = 2, stride = 2) cobrindo até ±5,6 tiles X e ±3,5 tiles Y
         var dy = -odomMaxY
         while (dy <= odomMaxY) {
             var dx = -odomMaxX
             while (dx <= odomMaxX) {
-                val m = evalShift(dx, dy)
-                if (m < bestMad) {
-                    bestMad = m
+                val sc = evalShiftScore(dx, dy, 2)
+                if (sc < bestSc) {
+                    bestSc = sc
                     bestDx = dx
                     bestDy = dy
                 }
@@ -827,26 +846,27 @@ class BestiaryEngine(
             dy += 2
         }
 
-        // Refinamento fino (+/- 2) em volta do melhor deslocamento
+        // Refinamento fino (+/- 2, stride = 1)
         var refX = bestDx
         var refY = bestDy
+        bestSc = 999f
         val yMin = (bestDy - 2).coerceAtLeast(-odomMaxY)
         val yMax = (bestDy + 2).coerceAtMost(odomMaxY)
         val xMin = (bestDx - 2).coerceAtLeast(-odomMaxX)
         val xMax = (bestDx + 2).coerceAtMost(odomMaxX)
         for (ry in yMin..yMax) {
             for (rx in xMin..xMax) {
-                val m = evalShift(rx, ry)
-                if (m < bestMad) {
-                    bestMad = m
+                val sc = evalShiftScore(rx, ry, 1)
+                if (sc < bestSc) {
+                    bestSc = sc
                     refX = rx
                     refY = ry
                 }
             }
         }
 
-        // Prefere parado se o deslocamento não melhora significativamente o erro (evita drift parado)
-        if (m0 <= bestMad + 1.4f || bestMad >= 25.0f) return PointF(0f, 0f)
+        val rawMad = bestSc - 0.16f * hypot(refX.toDouble(), refY.toDouble()).toFloat()
+        if (m0 <= bestSc + 1.2f || rawMad >= 24.5f) return PointF(0f, 0f)
 
         // Se o cenário andou para a ESQUERDA (refX < 0), o personagem andou para a DIREITA (+dxTiles)
         val dxTiles = (-refX * pxPerCellX) / tileSize
@@ -1874,21 +1894,25 @@ class BestiaryEngine(
         val floorPalette = sampleCurrentFloorColors(frame, charX, charY, tileSize)
         val baseStep = distTiles.coerceIn(1.0f, 3.0f)
 
-        // Modo desvio só entra após 2 frames seguidos sem a câmera mexer
+        // Modo desvio: quando bate numa parede ou esquina, testa ±45°, ±90° e ±120° para virar no corredor aberto!
         if (wpStuckFrames >= 2) {
             val sideSign = if (wpStuckFrames % 2 == 0) 1f else -1f
-            val detourAngles = floatArrayOf(0.55f * sideSign, -0.55f * sideSign, 1.05f * sideSign, -1.05f * sideSign)
+            val detourAngles = floatArrayOf(
+                0.78f * sideSign, -0.78f * sideSign,
+                1.57f * sideSign, -1.57f * sideSign,
+                2.09f * sideSign, -2.09f * sideSign
+            )
             for (ang in detourAngles) {
                 val cosA = kotlin.math.cos(ang.toDouble()).toFloat()
                 val sinA = kotlin.math.sin(ang.toDouble()).toFloat()
                 val rx = ux * cosA - uy * sinA
                 val ry = ux * sinA + uy * cosA
-                val tx = (charX + rx * tileSize * 1.40f).coerceIn(w * 0.14f, w * 0.84f)
-                val ty = (charY + ry * tileSize * 1.40f).coerceIn(h * 0.14f, h * 0.78f)
+                val tx = (charX + rx * tileSize * 1.55f).coerceIn(w * 0.14f, w * 0.84f)
+                val ty = (charY + ry * tileSize * 1.55f).coerceIn(h * 0.14f, h * 0.78f)
                 if (!isInsideUiExclusion(tx, ty, w, h) && isUniversalWalkableTile(frame, tx.toInt(), ty.toInt(), floorPalette)) {
                     tapMap(now, tx, ty, jitter = 2f)
                     nextWpReadyTime = now + 760L
-                    onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): desviando $arrow")
+                    onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): contornando $arrow")
                     return
                 }
             }
@@ -1908,7 +1932,7 @@ class BestiaryEngine(
         }
 
         // Tier 1: Clica em um quadrado que combina com o piso real sob os pés do personagem
-        val angleList = floatArrayOf(0f, 0.35f, -0.35f, 0.65f, -0.65f)
+        val angleList = floatArrayOf(0f, 0.35f, -0.35f, 0.78f, -0.78f, 1.35f, -1.35f)
         val scales = if (baseStep > 1.7f) floatArrayOf(1.0f, 0.62f) else floatArrayOf(1.0f)
 
         for (sc in scales) {
