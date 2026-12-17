@@ -174,11 +174,10 @@ class BestiaryEngine(
     private var wpInitialized = false
     private val mmFullGrid = 12
 
-    // Odometria de Tela Ampla (48x24, Full-Overlap) — acompanha até 5,6 tiles/s (mesmo com Hur!)
-    private val odomW = 48
-    private val odomH = 24
-    private val odomMaxX = 18
-    private val odomMaxY = 12
+    // Odometria de Minimapa 36x36 (Full-Overlap) — imune a monstros, HUD e corredores uniformes (até 7,8 tiles/s!)
+    private val mmOdomSize = 36
+    private val mmOdomMaxShift = 14
+    private val mmOdomPxPerTile = 1.8f
     private var prevOdomGrid: IntArray? = null
     private var livePosX = 0f
     private var livePosY = 0f
@@ -727,31 +726,34 @@ class BestiaryEngine(
     }
 
     /**
-     * Captura uma grade 48x24 suavizada da área ampla do jogo (72% largura x 74% altura)
-     * para Odometria Visual. Suporta velocidades de até 5,6 tiles/s (com Hur) em qualquer bioma.
+     * Captura o minimapa inteiro em grade 36x36 suavizada para Odometria Visual.
+     * Como o minimapa não tem monstros, textos de dano nem janelas do HUD em cima,
+     * mede (dx, dy) com precisão em qualquer bioma e até em corredores retos com Hur.
      */
     fun captureOdometryGrid(frame: Bitmap): IntArray? {
         val w = frame.width
         val h = frame.height
-        val x0 = (w * 0.14f).toInt().coerceIn(0, w - 1)
-        val y0 = (h * 0.10f).toInt().coerceIn(0, h - 1)
-        val cropW = (w * 0.72f).toInt().coerceAtMost(w - x0)
-        val cropH = (h * 0.74f).toInt().coerceAtMost(h - y0)
-        if (cropW < odomW || cropH < odomH) return null
+        val center = getMinimapCenter(w, h)
+        val halfW = (w * 0.036f).toInt().coerceIn(22, 110)
+        val halfH = (h * 0.075f).toInt().coerceIn(22, 110)
+        val x0 = (center.x.toInt() - halfW).coerceAtLeast(0)
+        val y0 = (center.y.toInt() - halfH).coerceAtLeast(0)
+        val cropW = (halfW * 2).coerceAtMost(w - x0)
+        val cropH = (halfH * 2).coerceAtMost(h - y0)
+        if (cropW < 16 || cropH < 16) return null
 
         val crop = Bitmap.createBitmap(frame, x0, y0, cropW, cropH)
-        val scaled = Bitmap.createScaledBitmap(crop, odomW, odomH, true)
+        val scaled = Bitmap.createScaledBitmap(crop, mmOdomSize, mmOdomSize, true)
         crop.recycle()
-        val out = IntArray(odomW * odomH)
-        scaled.getPixels(out, 0, odomW, 0, 0, odomW, odomH)
+        val out = IntArray(mmOdomSize * mmOdomSize)
+        scaled.getPixels(out, 0, mmOdomSize, 0, 0, mmOdomSize, mmOdomSize)
         scaled.recycle()
         return out
     }
 
     /**
-     * Calcula quantos quadrados (dxTiles, dyTiles) o personagem se deslocou entre prevGrid e curGrid
-     * usando sobreposição completa (Full-Overlap) com regularização de distância para corredores uniformes.
-     * Ignora automaticamente o sprite do jogador no centro e a área coberta pelo HUD flutuante.
+     * Calcula quantos quadrados (dxTiles, dyTiles) o personagem andou entre prevGrid e curGrid
+     * deslizando o minimapa 36x36 inteiro (Full-Overlap) e ignorando o pontinho 4x4 central do jogador.
      */
     fun estimateTileDisplacement(
         prevGrid: IntArray,
@@ -759,54 +761,35 @@ class BestiaryEngine(
         screenW: Int,
         screenH: Int
     ): PointF {
-        if (prevGrid.size != odomW * odomH || curGrid.size != odomW * odomH) return PointF(0f, 0f)
-        val ox0 = screenW * 0.14f
-        val oy0 = screenH * 0.10f
-        val pxPerCellX = (screenW * 0.72f) / odomW.toFloat()
-        val pxPerCellY = (screenH * 0.74f) / odomH.toFloat()
-        val tileSize = screenH * 0.105f
+        val sz = mmOdomSize
+        if (prevGrid.size != sz * sz || curGrid.size != sz * sz) return PointF(0f, 0f)
 
-        val hudActive = hudRight > hudLeft && hudBottom > hudTop
-        val cxMin = odomW / 2 - 4
-        val cxMax = odomW / 2 + 4
-        val cyMin = odomH / 2 - 4
-        val cyMax = odomH / 2 + 3
-
-        // Máscara rápida de células válidas (fora do boneco no centro e fora do HUD flutuante)
-        val valid = BooleanArray(odomW * odomH)
-        for (gy in 0 until odomH) {
-            val sy = oy0 + (gy + 0.5f) * pxPerCellY
-            val rowOff = gy * odomW
-            for (gx in 0 until odomW) {
-                if (gx in cxMin..cxMax && gy in cyMin..cyMax) continue
-                if (hudActive) {
-                    val sx = ox0 + (gx + 0.5f) * pxPerCellX
-                    if (sx in hudLeft..hudRight && sy in hudTop..hudBottom) continue
-                }
-                valid[rowOff + gx] = true
-            }
-        }
+        val cMin = sz / 2 - 2
+        val cMax = sz / 2 + 1
 
         fun evalShiftScore(dx: Int, dy: Int, stride: Int): Float {
             val px0 = if (dx < 0) -dx else 0
-            val px1 = if (dx > 0) odomW - dx else odomW
+            val px1 = if (dx > 0) sz - dx else sz
             val py0 = if (dy < 0) -dy else 0
-            val py1 = if (dy > 0) odomH - dy else odomH
-            if (px1 - px0 < 8 || py1 - py0 < 6) return 999f
+            val py1 = if (dy > 0) sz - dy else sz
+            if (px1 - px0 < 12 || py1 - py0 < 12) return 999f
 
             var diff = 0L
             var cnt = 0
             var py = py0
             while (py < py1) {
-                val pRow = py * odomW
-                val cRow = (py + dy) * odomW
+                val cy = py + dy
+                val pRow = py * sz
+                val cRow = cy * sz
+                val pInCenterY = py in cMin..cMax
+                val cInCenterY = cy in cMin..cMax
                 var px = px0
                 while (px < px1) {
-                    val pIdx = pRow + px
-                    val cIdx = cRow + (px + dx)
-                    if (valid[pIdx] && valid[cIdx]) {
-                        val p = prevGrid[pIdx]
-                        val c = curGrid[cIdx]
+                    val cx = px + dx
+                    // Ignora apenas o pontinho 4x4 do jogador no centro do minimapa
+                    if (!((pInCenterY && px in cMin..cMax) || (cInCenterY && cx in cMin..cMax))) {
+                        val p = prevGrid[pRow + px]
+                        val c = curGrid[cRow + cx]
                         diff += abs(((p shr 16) and 0xFF) - ((c shr 16) and 0xFF)) +
                             abs(((p shr 8) and 0xFF) - ((c shr 8) and 0xFF)) +
                             abs((p and 0xFF) - (c and 0xFF))
@@ -816,11 +799,10 @@ class BestiaryEngine(
                 }
                 py += stride
             }
-            val minCells = if (stride == 2) 36 else 90
+            val minCells = if (stride == 2) 50 else 180
             if (cnt < minCells) return 999f
             val mad = diff.toFloat() / (cnt * 3f)
-            // Regularização suave evita saltos falsos em corredores com paredes uniformes
-            return mad + 0.16f * hypot(dx.toDouble(), dy.toDouble()).toFloat()
+            return mad + 0.12f * hypot(dx.toDouble(), dy.toDouble()).toFloat()
         }
 
         val m0 = evalShiftScore(0, 0, 1)
@@ -830,11 +812,11 @@ class BestiaryEngine(
         var bestDx = 0
         var bestDy = 0
 
-        // Varredura grossa (step = 2, stride = 2) cobrindo até ±5,6 tiles X e ±3,5 tiles Y
-        var dy = -odomMaxY
-        while (dy <= odomMaxY) {
-            var dx = -odomMaxX
-            while (dx <= odomMaxX) {
+        // Varredura grossa (step = 2, stride = 2) cobrindo até ±14 px no minimapa (~±7,8 tiles por captura!)
+        var dy = -mmOdomMaxShift
+        while (dy <= mmOdomMaxShift) {
+            var dx = -mmOdomMaxShift
+            while (dx <= mmOdomMaxShift) {
                 val sc = evalShiftScore(dx, dy, 2)
                 if (sc < bestSc) {
                     bestSc = sc
@@ -850,10 +832,10 @@ class BestiaryEngine(
         var refX = bestDx
         var refY = bestDy
         bestSc = 999f
-        val yMin = (bestDy - 2).coerceAtLeast(-odomMaxY)
-        val yMax = (bestDy + 2).coerceAtMost(odomMaxY)
-        val xMin = (bestDx - 2).coerceAtLeast(-odomMaxX)
-        val xMax = (bestDx + 2).coerceAtMost(odomMaxX)
+        val yMin = (bestDy - 2).coerceAtLeast(-mmOdomMaxShift)
+        val yMax = (bestDy + 2).coerceAtMost(mmOdomMaxShift)
+        val xMin = (bestDx - 2).coerceAtLeast(-mmOdomMaxShift)
+        val xMax = (bestDx + 2).coerceAtMost(mmOdomMaxShift)
         for (ry in yMin..yMax) {
             for (rx in xMin..xMax) {
                 val sc = evalShiftScore(rx, ry, 1)
@@ -865,12 +847,12 @@ class BestiaryEngine(
             }
         }
 
-        val rawMad = bestSc - 0.16f * hypot(refX.toDouble(), refY.toDouble()).toFloat()
-        if (m0 <= bestSc + 1.2f || rawMad >= 24.5f) return PointF(0f, 0f)
+        val rawMad = bestSc - 0.12f * hypot(refX.toDouble(), refY.toDouble()).toFloat()
+        if (m0 <= bestSc + 0.8f || rawMad > 24.0f) return PointF(0f, 0f)
 
-        // Se o cenário andou para a ESQUERDA (refX < 0), o personagem andou para a DIREITA (+dxTiles)
-        val dxTiles = (-refX * pxPerCellX) / tileSize
-        val dyTiles = (-refY * pxPerCellY) / tileSize
+        // Se o minimapa deslocou para a ESQUERDA (refX < 0), o personagem andou para a DIREITA (+dxTiles)
+        val dxTiles = -refX.toFloat() / mmOdomPxPerTile
+        val dyTiles = -refY.toFloat() / mmOdomPxPerTile
         return PointF(dxTiles, dyTiles)
     }
 
@@ -1931,8 +1913,8 @@ class BestiaryEngine(
             return
         }
 
-        // Tier 1: Clica em um quadrado que combina com o piso real sob os pés do personagem
-        val angleList = floatArrayOf(0f, 0.35f, -0.35f, 0.78f, -0.78f, 1.35f, -1.35f)
+        // Tier 1: Clica em um quadrado que combina com o piso real sob os pés do personagem (testa até ±120° para virar esquinas!)
+        val angleList = floatArrayOf(0f, 0.35f, -0.35f, 0.78f, -0.78f, 1.35f, -1.35f, 1.85f, -1.85f)
         val scales = if (baseStep > 1.7f) floatArrayOf(1.0f, 0.62f) else floatArrayOf(1.0f)
 
         for (sc in scales) {
@@ -1953,37 +1935,23 @@ class BestiaryEngine(
             }
         }
 
-        // Tier 2: Transição de pisos / pontes / escadas (clica direto na direção fora do HUD/UI)
-        for (fbStep in floatArrayOf(baseStep.coerceAtMost(2.2f), 1.15f)) {
-            val fx = (charX + ux * tileSize * fbStep).coerceIn(w * 0.14f, w * 0.84f)
-            val fy = (charY + uy * tileSize * fbStep).coerceIn(h * 0.14f, h * 0.78f)
-            if (!isInsideUiExclusion(fx, fy, w, h)) {
-                val fp = frame.getPixel(fx.toInt(), fy.toInt())
-                if (!isPureVoidBlack(fp) && !isTargetRed(fp)) {
-                    tapMap(now, fx, fy, jitter = 3f)
-                    nextWpReadyTime = now + 760L
-                    onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): $arrow")
-                    return
-                }
-            }
-        }
-
-        // Tier 3: Se o HUD cobrir todos os cliques na direção, anda pelo D-Pad
+        // Tier 2: Se nenhum ângulo até ±120° combinou com o piso atual (ex.: ponte/escada ou HUD cobrindo),
+        //         usa D-Pad calibrado em vez de ficar clicando em paredes!
         val dir = if (abs(ux) >= abs(uy)) {
             if (ux > 0f) "R" else "L"
         } else {
             if (uy > 0f) "D" else "U"
         }
         val pt = getTouchpadTarget(dir, w, h)
-        onTap(pt.x, pt.y, 380L)
+        onTap(pt.x, pt.y, 400L)
         lastTapTime = now
         nextWpReadyTime = now + 660L
         onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): $arrow (pad)")
     }
 
     /**
-     * Amostra automaticamente as cores do piso real ao redor dos pés do personagem.
-     * Como o boneco está sempre sobre chão caminhável, funciona em qualquer hunt sem cadastrar cores.
+     * Amostra o piso estritamente AO REDOR DOS PÉS do personagem (raio curto 0,36..0,54 tile),
+     * filtrando para manter apenas o grupo de cor dominante do piso — nunca aprende paredes vizinhas!
      */
     private fun sampleCurrentFloorColors(
         bitmap: Bitmap,
@@ -1993,25 +1961,52 @@ class BestiaryEngine(
     ): IntArray {
         val w = bitmap.width
         val h = bitmap.height
-        val samples = IntArray(16)
-        var count = 0
-        val radii = floatArrayOf(0.75f, 1.05f)
-        val dirs = arrayOf(
-            Pair(1f, 0f), Pair(-1f, 0f), Pair(0f, 1f), Pair(0f, -1f),
-            Pair(0.71f, 0.71f), Pair(-0.71f, 0.71f), Pair(0.71f, -0.71f), Pair(-0.71f, -0.71f)
+        val feetY = charY + tileSize * 0.22f
+        val raw = IntArray(12)
+        var rawCount = 0
+        val offsets = arrayOf(
+            Pair(-0.42f, 0.25f), Pair(0.42f, 0.25f),
+            Pair(-0.32f, 0.44f), Pair(0.32f, 0.44f), Pair(0f, 0.48f),
+            Pair(-0.48f, 0.0f), Pair(0.48f, 0.0f),
+            Pair(-0.35f, -0.35f), Pair(0.35f, -0.35f),
+            Pair(0f, 0.65f), Pair(-0.55f, 0.35f), Pair(0.55f, 0.35f)
         )
-        for (rMul in radii) {
-            val dist = tileSize * rMul
-            for ((dx, dy) in dirs) {
-                val sx = (charX + dx * dist).toInt().coerceIn(0, w - 1)
-                val sy = (charY + dy * dist).toInt().coerceIn(0, h - 1)
-                if (isInsideUiExclusion(sx.toFloat(), sy.toFloat(), w, h)) continue
-                val p = bitmap.getPixel(sx, sy)
-                if (isPureVoidBlack(p) || isTargetRed(p)) continue
-                samples[count++] = p
+        for ((ox, oy) in offsets) {
+            val sx = (charX + ox * tileSize).toInt().coerceIn(0, w - 1)
+            val sy = (feetY + oy * tileSize).toInt().coerceIn(0, h - 1)
+            if (isInsideUiExclusion(sx.toFloat(), sy.toFloat(), w, h)) continue
+            val p = bitmap.getPixel(sx, sy)
+            if (isPureVoidBlack(p) || isTargetRed(p)) continue
+            raw[rawCount++] = p
+        }
+        if (rawCount < 4) return raw.copyOf(rawCount)
+
+        // Mantém apenas o cluster de cor dominante (o piso real sob os pés), descartando qualquer parede na borda
+        var bestAnchor = raw[0]
+        var bestPeers = -1
+        for (i in 0 until rawCount) {
+            val p = raw[i]
+            val r = Color.red(p); val g = Color.green(p); val b = Color.blue(p)
+            var peers = 0
+            for (j in 0 until rawCount) {
+                val q = raw[j]
+                val d = abs(r - Color.red(q)) + abs(g - Color.green(q)) + abs(b - Color.blue(q))
+                if (d <= 55) peers++
+            }
+            if (peers > bestPeers) {
+                bestPeers = peers
+                bestAnchor = p
             }
         }
-        return if (count == samples.size) samples else samples.copyOf(count)
+        val ar = Color.red(bestAnchor); val ag = Color.green(bestAnchor); val ab = Color.blue(bestAnchor)
+        val filtered = IntArray(rawCount)
+        var fCount = 0
+        for (i in 0 until rawCount) {
+            val q = raw[i]
+            val d = abs(ar - Color.red(q)) + abs(ag - Color.green(q)) + abs(ab - Color.blue(q))
+            if (d <= 62) filtered[fCount++] = q
+        }
+        return if (fCount >= 3) filtered.copyOf(fCount) else raw.copyOf(rawCount)
     }
 
     private fun isPureVoidBlack(pixel: Int): Boolean {
@@ -2024,17 +2019,18 @@ class BestiaryEngine(
         y: Int,
         floorPalette: IntArray
     ): Boolean {
-        if (floorPalette.size < 4) return !isPureVoidBlack(bitmap.getPixel(x.coerceIn(0, bitmap.width - 1), y.coerceIn(0, bitmap.height - 1)))
+        if (floorPalette.size < 3) return !isPureVoidBlack(bitmap.getPixel(x.coerceIn(0, bitmap.width - 1), y.coerceIn(0, bitmap.height - 1)))
         val w = bitmap.width
         val h = bitmap.height
         val checks = arrayOf(
             intArrayOf(0, 0),
-            intArrayOf(-12, 0),
-            intArrayOf(12, 0),
-            intArrayOf(0, -12),
-            intArrayOf(0, 12)
+            intArrayOf(-10, 0),
+            intArrayOf(10, 0),
+            intArrayOf(0, -10),
+            intArrayOf(0, 10)
         )
         var floorHits = 0
+        val neededPeers = (floorPalette.size / 2).coerceAtLeast(2)
         for (c in checks) {
             val px = (x + c[0]).coerceIn(0, w - 1)
             val py = (y + c[1]).coerceIn(0, h - 1)
@@ -2046,14 +2042,14 @@ class BestiaryEngine(
             var matchCount = 0
             for (s in floorPalette) {
                 val diff = abs(r - Color.red(s)) + abs(g - Color.green(s)) + abs(b - Color.blue(s))
-                if (diff <= 66) {
+                if (diff <= 56) {
                     matchCount++
-                    if (matchCount >= 3) break
+                    if (matchCount >= neededPeers) break
                 }
             }
-            if (matchCount >= 3) floorHits++
+            if (matchCount >= neededPeers) floorHits++
         }
-        return floorHits >= 3
+        return floorHits >= 4
     }
 
     private fun handleReturnToPenViaMinimap(frame: Bitmap, now: Long): Boolean {

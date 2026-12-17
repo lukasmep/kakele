@@ -554,7 +554,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v43"
+            text = "⠿ v44"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1624,8 +1624,9 @@ class BotService : AccessibilityService() {
                                             mMad >= 15.5f || mNcc < 0.62f
                                         } else false
 
-                                        // Grava ponto inicial e depois a cada ~2,8 quadrados OU quando o minimapa mudar bastante
-                                        if (full12 != null && (isFirst || distFromLast >= 2.8f || mmChanged)) {
+                                        // Só grava novo ponto quando a odometria do minimapa confirmar deslocamento real (>= 2,5 tiles)!
+                                        // Nunca grava pontos duplicados na mesma coordenada (evita quebrar a direção de volta).
+                                        if (full12 != null && (isFirst || distFromLast >= 2.5f || (mmChanged && distFromLast >= 1.6f))) {
                                             lastSavedRecX = recPosX
                                             lastSavedRecY = recPosY
                                             lastSavedFull12 = full12
