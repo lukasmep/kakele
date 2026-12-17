@@ -123,6 +123,7 @@ class BotService : AccessibilityService() {
     private var captureWpBtn: TextView? = null
     private var wpPreviewTv: TextView? = null
     private var wpToggleBtn: TextView? = null
+    private var wpModeBtn: TextView? = null
 
     // Aba Task
     private var taskPorcoStarsTv: TextView? = null
@@ -316,6 +317,7 @@ class BotService : AccessibilityService() {
         engine.mpPotThreshold = prefs.getInt("mp_pot_thr", 45)
         engine.lowHpAlertThreshold = prefs.getInt("low_hp_alert_thr", 30)
         engine.isLowHpAlertEnabled = prefs.getBoolean("low_hp_alert_on", false)
+        engine.waypointPingPong = prefs.getBoolean("wp_ping_pong", true)
 
         val keys = arrayOf("hurBtn", "atkSBtn", "chaseBtn", "attackBtn", "healSpellBtn", "hpPotBtn", "mpPotBtn")
         for (k in keys) {
@@ -504,7 +506,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v34"
+            text = "⠿ v35"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1032,6 +1034,10 @@ class BotService : AccessibilityService() {
         btnRow.addView(clearBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         col.addView(btnRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
 
+        val initModeLabel = if (engine.waypointPingPong) "Rota: Vai-e-Volta ⇄" else "Rota: Loop ↻"
+        wpModeBtn = makeActionBtn(ctx, initModeLabel, "#334155") { toggleWaypointModeAction() }
+        col.addView(wpModeBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) })
+
         wpToggleBtn = makeActionBtn(ctx, "Waypoints: OFF") { toggleWaypointsAction() }
         col.addView(wpToggleBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
@@ -1365,6 +1371,14 @@ class BotService : AccessibilityService() {
         renderWpPreview()
         refreshHuntsSpinner("")
         setStatusText("Hunt removida")
+    }
+
+    private fun toggleWaypointModeAction() {
+        engine.waypointPingPong = !engine.waypointPingPong
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean("wp_ping_pong", engine.waypointPingPong).apply()
+        wpModeBtn?.text = if (engine.waypointPingPong) "Rota: Vai-e-Volta ⇄" else "Rota: Loop ↻"
+        setStatusText(if (engine.waypointPingPong) "Modo Vai-e-Volta (1↔N) ativo" else "Modo Loop (1→N→1) ativo")
     }
 
     private fun toggleWaypointsAction() {

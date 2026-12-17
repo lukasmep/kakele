@@ -160,7 +160,7 @@ class BestiaryEngine(
     private val mmGrid = 10
 
     // Rota estilo bot de Tibia: vai-e-volta opcional, timeout por falta de progresso e recuperação de rota
-    var waypointPingPong = false          // false = loop (1→2→3→1), true = vai-e-volta (1→2→3→2→1)
+    var waypointPingPong = true           // true = vai-e-volta (1→19→18→1), false = loop (1→19→1)
     private var wpDirection = 1
     private var wpBestDistMm = Float.MAX_VALUE
     private var lastWpFullScanTime = 0L
@@ -585,21 +585,21 @@ class BestiaryEngine(
     }
 
     fun getMinimapCenter(screenW: Int, screenH: Int): PointF {
-        val cx = if (minimapCenter.x > 0f) minimapCenter.x else screenW * 0.959f
-        val cy = if (minimapCenter.y > 0f) minimapCenter.y else screenH * 0.100f
+        val cx = if (minimapCenter.x > 0f) minimapCenter.x else screenW * 0.9595f
+        val cy = if (minimapCenter.y > 0f) minimapCenter.y else screenH * 0.1035f
         return PointF(cx, cy)
     }
 
     /**
-     * Captura a "digital visual" (10x10 pixels) do terreno ao redor do personagem no minimapa.
-     * Mantém o recorte estritamente dentro do quadrado real do minimapa (topo direito).
+     * Captura a "digital visual" (10x10 pixels com média de bloco) do terreno ao redor do personagem no minimapa.
+     * Patch compacto (0.022w x 0.046h) dobra o alcance de busca dentro do quadrado do minimapa.
      */
     fun extractMinimapTemplate(frame: Bitmap): IntArray? {
         val w = frame.width
         val h = frame.height
         val center = getMinimapCenter(w, h)
-        val patchW = (w * 0.034f).toInt().coerceIn(24, 96)
-        val patchH = (h * 0.068f).toInt().coerceIn(24, 96)
+        val patchW = (w * 0.022f).toInt().coerceIn(16, 68)
+        val patchH = (h * 0.046f).toInt().coerceIn(16, 68)
         val x0 = center.x.toInt() - patchW / 2
         val y0 = center.y.toInt() - patchH / 2
         if (x0 < 0 || y0 < 0 || x0 + patchW >= w || y0 + patchH >= h) return null
@@ -609,10 +609,19 @@ class BestiaryEngine(
         val stepY = patchH.toFloat() / mmGrid.toFloat()
         var idx = 0
         for (gy in 0 until mmGrid) {
-            val py = (y0 + (gy + 0.5f) * stepY).toInt().coerceIn(0, h - 1)
+            val py0 = (y0 + gy * stepY).toInt().coerceIn(0, h - 1)
+            val py1 = (y0 + (gy + 0.7f) * stepY).toInt().coerceIn(0, h - 1)
             for (gx in 0 until mmGrid) {
-                val px = (x0 + (gx + 0.5f) * stepX).toInt().coerceIn(0, w - 1)
-                out[idx++] = frame.getPixel(px, py)
+                val px0 = (x0 + gx * stepX).toInt().coerceIn(0, w - 1)
+                val px1 = (x0 + (gx + 0.7f) * stepX).toInt().coerceIn(0, w - 1)
+                val p1 = frame.getPixel(px0, py0)
+                val p2 = frame.getPixel(px1, py0)
+                val p3 = frame.getPixel(px0, py1)
+                val p4 = frame.getPixel(px1, py1)
+                val r = (Color.red(p1) + Color.red(p2) + Color.red(p3) + Color.red(p4)) / 4
+                val g = (Color.green(p1) + Color.green(p2) + Color.green(p3) + Color.green(p4)) / 4
+                val b = (Color.blue(p1) + Color.blue(p2) + Color.blue(p3) + Color.blue(p4)) / 4
+                out[idx++] = Color.rgb(r, g, b)
             }
         }
         return out
@@ -1417,17 +1426,21 @@ class BestiaryEngine(
         val mmCenter = getMinimapCenter(w, h)
         val n = activeWaypoints.size
 
-        val patchW = (w * 0.034f).toInt().coerceIn(24, 96)
-        val patchH = (h * 0.068f).toInt().coerceIn(24, 96)
-        val searchHalfW = (w * 0.036f).toInt().coerceIn(28, 104)
-        val searchHalfH = (h * 0.078f).toInt().coerceIn(32, 118)
+        // Patch compacto (0.022w x 0.046h) dentro do minimapa inteiro (0.038w x 0.080h):
+        // garante alcance de ~11-12 tiles em cada direção a partir do centro!
+        val patchW = (w * 0.022f).toInt().coerceIn(16, 68)
+        val patchH = (h * 0.046f).toInt().coerceIn(16, 68)
+        val searchHalfW = (w * 0.038f).toInt().coerceIn(28, 112)
+        val searchHalfH = (h * 0.080f).toInt().coerceIn(28, 118)
         val tolX = (w * 0.0085f).coerceAtLeast(5f)
         val tolY = (h * 0.015f).coerceAtLeast(5f)
 
-        fun isAtPoint(pt: PointF, k: Float = 1.3f): Boolean =
+        fun isAtPoint(pt: PointF, k: Float = 1.35f): Boolean =
             abs(pt.x - mmCenter.x) <= tolX * k && abs(pt.y - mmCenter.y) <= tolY * k
 
-        // 1) Inicialização inteligente: descobre qual WP está mais perto de você agora
+        fun dirTag(): String = if (wpDirection >= 0) "▶" else "◀"
+
+        // 1) Inicialização inteligente: detecta em qual WP você está (ex.: WP 19) e já escolhe o sentido certo!
         if (!wpInitialized) {
             wpInitialized = true
             var bestIdx = -1
@@ -1445,29 +1458,43 @@ class BestiaryEngine(
                 }
             }
             if (bestIdx >= 0 && bestPt != null) {
+                // Se está no último WP (ex.: 19 de 19) em modo Vai-e-Volta, começa voltando (19→18→17...→1)!
+                var initDir = 1
+                if (waypointPingPong && n > 1) {
+                    if (bestIdx == n - 1) {
+                        initDir = -1
+                    } else if (bestIdx == 0) {
+                        initDir = 1
+                    } else {
+                        // No meio da rota: prefere o sentido cujo próximo ponto já está visível no minimapa
+                        val nextVis = findMinimapWaypoint(frame, mmCenter, patchW, patchH, searchHalfW, searchHalfH, activeWaypoints[bestIdx + 1].tpl) != null
+                        val prevVis = findMinimapWaypoint(frame, mmCenter, patchW, patchH, searchHalfW, searchHalfH, activeWaypoints[bestIdx - 1].tpl) != null
+                        initDir = if (!nextVis && prevVis) -1 else 1
+                    }
+                }
                 if (isAtPoint(bestPt)) {
-                    val s = stepIndex(bestIdx, wpDirection)
+                    val s = stepIndex(bestIdx, initDir)
                     gotoWaypoint(s.first, s.second, now)
                 } else {
-                    gotoWaypoint(bestIdx, wpDirection, now)
+                    gotoWaypoint(bestIdx, initDir, now)
                 }
-                onStatusChanged("WP inicial → indo ao WP ${currentWpIndex + 1}/$n")
+                onStatusChanged("WP inicial (${dirTag()}) → WP ${currentWpIndex + 1}/$n")
             }
         }
 
         var idx = currentWpIndex % n
         if (wpStartedAt == 0L) wpStartedAt = now
 
-        // Sem progresso há muito tempo: pula para o próximo
+        // Sem progresso há muito tempo: pula para o próximo na direção atual
         if (now - wpStartedAt > wpNoProgressTimeoutMs) {
             advanceWaypoint(now)
-            onStatusChanged("WP ${idx + 1} sem progresso → próximo...")
+            onStatusChanged("WP ${idx + 1} sem progresso → WP ${currentWpIndex + 1} (${dirTag()})")
             return
         }
 
         var found = findMinimapWaypoint(frame, mmCenter, patchW, patchH, searchHalfW, searchHalfH, activeWaypoints[idx].tpl)
 
-        // 2) Alvo atual fora do minimapa: olha os 2 próximos da rota; depois, se continuar perdido, procura todos
+        // 2) Alvo atual fora do minimapa: olha os 2 próximos na direção atual; se continuar perdido, varre todos
         if (found == null) {
             wpNotFoundCount++
 
@@ -1485,21 +1512,21 @@ class BestiaryEngine(
                         if (isAtPoint(altFound)) {
                             val nx = stepIndex(aIdx, aDir)
                             gotoWaypoint(nx.first, nx.second, now)
-                            onStatusChanged("No WP ${aIdx + 1} → WP ${currentWpIndex + 1}")
+                            onStatusChanged("No WP ${aIdx + 1} → WP ${currentWpIndex + 1} (${dirTag()})")
                             return
                         } else {
                             gotoWaypoint(aIdx, aDir, now)
                             found = altFound
                             idx = aIdx
-                            onStatusChanged("Avançando para WP ${aIdx + 1}/$n")
+                            onStatusChanged("Seguindo para WP ${aIdx + 1}/$n (${dirTag()})")
                             break
                         }
                     }
                 }
             }
 
-            // Recuperação de rota: procura TODOS os waypoints (limitado a 1x a cada 1,5s por custo de CPU)
-            if (found == null && wpNotFoundCount >= 3 && now - lastWpFullScanTime >= 1500L) {
+            // Recuperação completa: varre TODOS os waypoints (1x a cada 1,5s)
+            if (found == null && wpNotFoundCount >= 2 && now - lastWpFullScanTime >= 1500L) {
                 lastWpFullScanTime = now
                 var bi = -1
                 var bd = Float.MAX_VALUE
@@ -1517,22 +1544,22 @@ class BestiaryEngine(
                     }
                 }
                 if (bi >= 0 && bp != null) {
+                    val recDir = if (waypointPingPong && bi == n - 1) -1 else if (waypointPingPong && bi == 0) 1 else wpDirection
                     if (isAtPoint(bp)) {
-                        val s = stepIndex(bi, wpDirection)
+                        val s = stepIndex(bi, recDir)
                         gotoWaypoint(s.first, s.second, now)
-                        onStatusChanged("Rota reencontrada no WP ${bi + 1} → WP ${currentWpIndex + 1}")
+                        onStatusChanged("Rota no WP ${bi + 1} → WP ${currentWpIndex + 1} (${dirTag()})")
                         return
                     } else {
-                        gotoWaypoint(bi, wpDirection, now)
+                        gotoWaypoint(bi, recDir, now)
                         found = bp
                         idx = bi
-                        onStatusChanged("Rota reencontrada → indo ao WP ${bi + 1}/$n")
+                        onStatusChanged("Rota retomada → WP ${bi + 1}/$n (${dirTag()})")
                     }
                 }
             }
 
             if (found == null) {
-                // Não anda às cegas! Aguarda até você se aproximar da rota ou o minimapa mostrar algum ponto
                 onStatusChanged("WP ${idx + 1} fora do minimapa (marque mais perto)")
                 nextWpReadyTime = now + 700L
                 return
@@ -1547,7 +1574,7 @@ class BestiaryEngine(
         if (abs(dx) <= tolX && abs(dy) <= tolY) {
             advanceWaypoint(now)
             nextWpReadyTime = now + 220L
-            onStatusChanged("WP ${idx + 1}/$n: chegou! ✓")
+            onStatusChanged("WP ${idx + 1}/$n ✓ → WP ${currentWpIndex + 1} (${dirTag()})")
             return
         }
 
@@ -1589,7 +1616,7 @@ class BestiaryEngine(
             if (!isInsideUiExclusion(tx, ty, w, h) && isCleanWalkableTile(frame, tx.toInt(), ty.toInt(), preferBrown = false)) {
                 tapMap(now, tx, ty, jitter = 4f)
                 nextWpReadyTime = now + 750L
-                onStatusChanged("WP ${idx + 1}/$n: $arrow")
+                onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): $arrow")
                 return
             }
         }
@@ -1599,7 +1626,7 @@ class BestiaryEngine(
         if (!isInsideUiExclusion(fallbackX, fallbackY, w, h) && wpStuckFrames < 3) {
             tapMap(now, fallbackX, fallbackY, jitter = 4f)
             nextWpReadyTime = now + 750L
-            onStatusChanged("WP ${idx + 1}/$n: $arrow")
+            onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): $arrow")
         } else {
             val dir = if (abs(ux) >= abs(uy)) {
                 if (ux > 0f) "R" else "L"
@@ -1611,13 +1638,13 @@ class BestiaryEngine(
             lastTapTime = now
             nextWpReadyTime = now + 650L
             wpStuckFrames = 0
-            onStatusChanged("WP ${idx + 1}/$n: $arrow (pad)")
+            onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): $arrow (pad)")
         }
     }
 
     /**
-     * Procura o recorte 10x10 do waypoint estritamente dentro do minimapa,
-     * com limiar rigoroso (MAD < 22) e verificação de nitidez para não dar falso positivo em grama lisa.
+     * Procura o recorte 10x10 do waypoint em toda a área útil do minimapa,
+     * ignorando o pontinho branco do jogador (tanto no template quanto ao vivo) e usando média de bloco.
      */
     private fun findMinimapWaypoint(
         frame: Bitmap,
@@ -1629,13 +1656,13 @@ class BestiaryEngine(
         tpl: IntArray
     ): PointF? {
         if (tpl.size != mmGrid * mmGrid) return null
-        // Trava contra template preto/liso (ex.: salvo fora do minimapa em versão antiga)
+        // Trava contra template preto/liso (salvo fora do minimapa em versão antiga)
         var sumLum = 0L
         for (p in tpl) {
             sumLum += (((p shr 16) and 0xFF) + ((p shr 8) and 0xFF) + (p and 0xFF)) / 3
         }
-        val avgLum = sumLum / tpl.size
-        if (avgLum < 22L) return null
+        if ((sumLum / tpl.size) < 22L) return null
+
         val w = frame.width
         val h = frame.height
 
@@ -1662,24 +1689,40 @@ class BestiaryEngine(
             var diff = 0L
             var count = 0
             for (gy in 0 until mmGrid) {
-                val py = (ly0 + (gy + 0.5f) * stepY).toInt().coerceIn(0, boxH - 1)
-                val rowOff = py * boxW
+                val py0 = (ly0 + gy * stepY).toInt().coerceIn(0, boxH - 1)
+                val py1 = (ly0 + (gy + 0.7f) * stepY).toInt().coerceIn(0, boxH - 1)
+                val row0 = py0 * boxW
+                val row1 = py1 * boxW
                 for (gx in 0 until mmGrid) {
-                    // Ignora os 4 pixels centrais onde fica o pontinho do jogador
+                    // Ignora os 4 pixels centrais onde fica o marcador do jogador no template
                     if (gx in 4..5 && gy in 4..5) continue
-                    val px = (lx0 + (gx + 0.5f) * stepX).toInt().coerceIn(0, boxW - 1)
-                    val p = pixels[rowOff + px]
                     val t = tpl[gy * mmGrid + gx]
-                    diff += abs(((p shr 16) and 0xFF) - ((t shr 16) and 0xFF)) +
-                        abs(((p shr 8) and 0xFF) - ((t shr 8) and 0xFF)) +
-                        abs((p and 0xFF) - (t and 0xFF))
+                    val tr = (t shr 16) and 0xFF
+                    val tg = (t shr 8) and 0xFF
+                    val tb = t and 0xFF
+                    if (tr > 205 && tg > 205 && tb > 205) continue
+
+                    val px0 = (lx0 + gx * stepX).toInt().coerceIn(0, boxW - 1)
+                    val px1 = (lx0 + (gx + 0.7f) * stepX).toInt().coerceIn(0, boxW - 1)
+                    val p1 = pixels[row0 + px0]
+                    val p2 = pixels[row0 + px1]
+                    val p3 = pixels[row1 + px0]
+                    val p4 = pixels[row1 + px1]
+                    val pr = (((p1 shr 16) and 0xFF) + ((p2 shr 16) and 0xFF) + ((p3 shr 16) and 0xFF) + ((p4 shr 16) and 0xFF)) / 4
+                    val pg = (((p1 shr 8) and 0xFF) + ((p2 shr 8) and 0xFF) + ((p3 shr 8) and 0xFF) + ((p4 shr 8) and 0xFF)) / 4
+                    val pb = ((p1 and 0xFF) + (p2 and 0xFF) + (p3 and 0xFF) + (p4 and 0xFF)) / 4
+                    // Ignora também se o candidato encostar no pontinho branco do jogador ao vivo
+                    if (pr > 205 && pg > 205 && pb > 205) continue
+
+                    diff += abs(pr - tr) + abs(pg - tg) + abs(pb - tb)
                     count++
                 }
             }
+            if (count < 40) return 999f
             return diff.toFloat() / (count * 3f)
         }
 
-        var bestMad = 22f
+        var bestMad = 28f
         var bestLx = -1
         var bestLy = -1
 
@@ -1716,22 +1759,24 @@ class BestiaryEngine(
             }
         }
 
-        // Checagem anti-grama-lisa: se outro ponto distante no minimapa tem erro quase igual, ignora falso positivo
-        var secondBestMad = 999f
-        var sy = halfPH
-        while (sy <= boxH - halfPH - 1) {
-            var sx = halfPW
-            while (sx <= boxW - halfPW - 1) {
-                if (abs(sx - refX) >= halfPW || abs(sy - refY) >= halfPH) {
-                    val m = evalMad(sx, sy)
-                    if (m < secondBestMad) secondBestMad = m
+        // Checagem anti-grama-lisa apenas quando o erro for alto (> 18)
+        if (bestMad > 18f) {
+            var secondBestMad = 999f
+            var sy = halfPH
+            while (sy <= boxH - halfPH - 1) {
+                var sx = halfPW
+                while (sx <= boxW - halfPW - 1) {
+                    if (abs(sx - refX) >= halfPW || abs(sy - refY) >= halfPH) {
+                        val m = evalMad(sx, sy)
+                        if (m < secondBestMad) secondBestMad = m
+                    }
+                    sx += scanStep * 2
                 }
-                sx += scanStep * 2
+                sy += scanStep * 2
             }
-            sy += scanStep * 2
-        }
-        if (bestMad > 12f && (secondBestMad - bestMad) < 3.0f) {
-            return null
+            if ((secondBestMad - bestMad) < 2.2f) {
+                return null
+            }
         }
 
         return PointF((boxX0 + refX).toFloat(), (boxY0 + refY).toFloat())
