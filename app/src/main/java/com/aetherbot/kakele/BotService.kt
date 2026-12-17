@@ -495,16 +495,23 @@ class BotService : AccessibilityService() {
 
     private fun syncHudBoundsToEngine() {
         val p = hudParams
-        if (p == null || hudRoot == null) {
+        val root = hudRoot
+        if (p == null || root == null) {
             engine.setHudRect(0f, 0f, 0f, 0f)
             return
         }
         val pad = dp(8).toFloat()
+        val loc = IntArray(2)
+        root.getLocationOnScreen(loc)
+        val left = if (loc[0] > 0 || loc[1] > 0) loc[0].toFloat() else p.x.toFloat()
+        val top = if (loc[0] > 0 || loc[1] > 0) loc[1].toFloat() else p.y.toFloat()
+        val w = if (root.width > 0) root.width.toFloat() else p.width.toFloat()
+        val h = if (root.height > 0) root.height.toFloat() else p.height.toFloat()
         engine.setHudRect(
-            (p.x - pad).coerceAtLeast(0f),
-            (p.y - pad).coerceAtLeast(0f),
-            (p.x + p.width + pad).toFloat(),
-            (p.y + p.height + pad).toFloat()
+            (left - pad).coerceAtLeast(0f),
+            (top - pad).coerceAtLeast(0f),
+            left + w + pad,
+            top + h + pad
         )
     }
 
@@ -540,7 +547,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v38"
+            text = "⠿ v39"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -789,6 +796,7 @@ class BotService : AccessibilityService() {
         hudParams = params
         windowManager.addView(root, params)
         syncHudBoundsToEngine()
+        root.post { syncHudBoundsToEngine() }
 
         switchTab("atk")
         refreshCalibButtonsUi()
@@ -1584,7 +1592,7 @@ class BotService : AccessibilityService() {
                                                 val distNorm = prevVec?.let { hypot(it.x.toDouble(), it.y.toDouble()).toFloat() } ?: -1f
                                                 val centerMad = engine.compareMinimapTemplates(curTpl, prevTpl)
                                                 // Salva automaticamente a cada ~5-6 quadrados andados (sempre ligado ao anterior!)
-                                                if ((prevVec != null && distNorm >= 0.36f) || (prevVec == null && centerMad >= 17f)) {
+                                                if ((prevVec != null && distNorm >= 0.28f) || (prevVec == null && centerMad >= 15f)) {
                                                     lastRecordedTpl = curTpl
                                                     savedObj = JSONObject().apply {
                                                         put("tpl", curTpl.joinToString(","))
