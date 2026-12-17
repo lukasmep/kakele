@@ -643,18 +643,21 @@ class BestiaryEngine(
         val stepY = patchH.toFloat() / mmGrid.toFloat()
         var idx = 0
         for (gy in 0 until mmGrid) {
-            val py0 = (y0 + gy * stepY).toInt().coerceIn(0, h - 1)
-            val py1 = (y0 + (gy + 0.7f) * stepY).toInt().coerceIn(0, h - 1)
+            val pyc = (y0 + (gy + 0.5f) * stepY).toInt().coerceIn(1, h - 2)
+            val py0 = (pyc - 1).coerceAtLeast(0)
+            val py1 = (pyc + 1).coerceAtMost(h - 1)
             for (gx in 0 until mmGrid) {
-                val px0 = (x0 + gx * stepX).toInt().coerceIn(0, w - 1)
-                val px1 = (x0 + (gx + 0.7f) * stepX).toInt().coerceIn(0, w - 1)
+                val pxc = (x0 + (gx + 0.5f) * stepX).toInt().coerceIn(1, w - 2)
+                val px0 = (pxc - 1).coerceAtLeast(0)
+                val px1 = (pxc + 1).coerceAtMost(w - 1)
                 val p1 = frame.getPixel(px0, py0)
                 val p2 = frame.getPixel(px1, py0)
-                val p3 = frame.getPixel(px0, py1)
-                val p4 = frame.getPixel(px1, py1)
-                val r = (Color.red(p1) + Color.red(p2) + Color.red(p3) + Color.red(p4)) / 4
-                val g = (Color.green(p1) + Color.green(p2) + Color.green(p3) + Color.green(p4)) / 4
-                val b = (Color.blue(p1) + Color.blue(p2) + Color.blue(p3) + Color.blue(p4)) / 4
+                val p3 = frame.getPixel(pxc, pyc)
+                val p4 = frame.getPixel(px0, py1)
+                val p5 = frame.getPixel(px1, py1)
+                val r = (Color.red(p1) + Color.red(p2) + Color.red(p3) + Color.red(p4) + Color.red(p5)) / 5
+                val g = (Color.green(p1) + Color.green(p2) + Color.green(p3) + Color.green(p4) + Color.green(p5)) / 5
+                val b = (Color.blue(p1) + Color.blue(p2) + Color.blue(p3) + Color.blue(p4) + Color.blue(p5)) / 5
                 out[idx++] = Color.rgb(r, g, b)
             }
         }
@@ -688,12 +691,13 @@ class BestiaryEngine(
         for (p in tpl) {
             sumLum += (((p shr 16) and 0xFF) + ((p shr 8) and 0xFF) + (p and 0xFF)) / 3
         }
-        return (sumLum / tpl.size) >= 22L
+        // Só rejeita tela 100% preta de transição/loading (permite cavernas muito escuras)
+        return (sumLum / tpl.size) >= 8L
     }
 
     /**
-     * Compara diretamente dois recortes 10x10 do minimapa (ignorando o pontinho branco do jogador).
-     * Usado pelo gravador automático de rota para saber o quanto o personagem se deslocou.
+     * Compara diretamente dois recortes 10x10 do minimapa (ignorando apenas os 4 pixels centrais do jogador).
+     * Funciona em qualquer bioma, inclusive neve/gelo (branco) e cavernas escuras.
      */
     fun compareMinimapTemplates(t1: IntArray, t2: IntArray): Float {
         if (t1.size != mmGrid * mmGrid || t2.size != mmGrid * mmGrid) return 999f
@@ -706,7 +710,6 @@ class BestiaryEngine(
                 val p2 = t2[gy * mmGrid + gx]
                 val r1 = (p1 shr 16) and 0xFF; val g1 = (p1 shr 8) and 0xFF; val b1 = p1 and 0xFF
                 val r2 = (p2 shr 16) and 0xFF; val g2 = (p2 shr 8) and 0xFF; val b2 = p2 and 0xFF
-                if ((r1 > 205 && g1 > 205 && b1 > 205) || (r2 > 205 && g2 > 205 && b2 > 205)) continue
                 diff += abs(r1 - r2) + abs(g1 - g2) + abs(b1 - b2)
                 count++
             }
@@ -717,13 +720,14 @@ class BestiaryEngine(
 
     fun getTouchpadTarget(dir: String, screenW: Int, screenH: Int): PointF {
         val cx = if (touchpadCenter.x > 0f) touchpadCenter.x else screenW * 0.125f
-        val cy = if (touchpadCenter.y > 0f) touchpadCenter.y else screenH * 0.705f
-        val offset = screenH * 0.075f
+        val cy = if (touchpadCenter.y > 0f) touchpadCenter.y else screenH * 0.770f
+        val offY = screenH * 0.100f
+        val offX = (screenW * 0.050f).coerceAtLeast(screenH * 0.095f)
         return when (dir) {
-            "U" -> PointF(cx, (cy - offset).coerceAtLeast(10f))
-            "D" -> PointF(cx, (cy + offset).coerceAtMost(screenH - 10f))
-            "L" -> PointF((cx - offset).coerceAtLeast(10f), cy)
-            "R" -> PointF((cx + offset).coerceAtMost(screenW - 10f), cy)
+            "U" -> PointF(cx, (cy - offY).coerceAtLeast(10f))
+            "D" -> PointF(cx, (cy + offY).coerceAtMost(screenH - 10f))
+            "L" -> PointF((cx - offX).coerceAtLeast(10f), cy)
+            "R" -> PointF((cx + offX).coerceAtMost(screenW - 10f), cy)
             else -> PointF(cx, cy)
         }
     }
@@ -1670,8 +1674,27 @@ class BestiaryEngine(
                 }
             }
 
-            // Recuperação rigorosa em toda a rota (sNCC >= 0.58 e MAD < 16.5 — zero falso positivo em grama!)
-            if (match == null && wpNotFoundCount >= 2 && now - lastWpFullScanTime >= 1200L) {
+            // Também checa 1 WP para trás (ex.: monstro te empurrou ou desviou de parede) antes de varrer a rota inteira
+            if (match == null && n > 1) {
+                val backIdx = (idx - wpDirection).let { b ->
+                    if (waypointPingPong) b.coerceIn(0, n - 1) else ((b % n) + n) % n
+                }
+                if (backIdx != idx) {
+                    val backMatch = findMinimapWaypoint(
+                        frame, mmCenter, patchW, patchH, searchHalfW, searchHalfH,
+                        activeWaypoints[backIdx].tpl, expectedDir = null, minNcc = 0.56f, maxMad = 17.5f
+                    )
+                    if (backMatch != null && !isAtPoint(backMatch.point)) {
+                        gotoWaypoint(backIdx, wpDirection, now, fromIdx = idx)
+                        match = backMatch
+                        idx = backIdx
+                        onStatusChanged("Voltando ao WP ${backIdx + 1}/$n (${dirTag()})")
+                    }
+                }
+            }
+
+            // Recuperação completa SÓ depois de 5 tentativas sem achar vizinhos (evita pular entre corredores parecidos!)
+            if (match == null && wpNotFoundCount >= 5 && now - lastWpFullScanTime >= 1600L) {
                 lastWpFullScanTime = now
                 var bi = -1
                 var bScore = Float.MAX_VALUE
@@ -1680,12 +1703,13 @@ class BestiaryEngine(
                     if (i == idx) continue
                     val m = findMinimapWaypoint(
                         frame, mmCenter, patchW, patchH, searchHalfW, searchHalfH,
-                        activeWaypoints[i].tpl, expectedDir = null, minNcc = 0.58f, maxMad = 16.5f
+                        activeWaypoints[i].tpl, expectedDir = null, minNcc = 0.68f, maxMad = 14.5f
                     )
                     if (m != null) {
                         val dNorm = hypot((m.point.x - mmCenter.x).toDouble(), (m.point.y - mmCenter.y).toDouble()).toFloat() /
                             searchHalfW.toFloat().coerceAtLeast(1f)
-                        val score = m.mad + (1f - m.ncc) * 14f + dNorm * 3.5f
+                        val idxDist = abs(i - idx).toFloat()
+                        val score = m.mad + (1f - m.ncc) * 16f + dNorm * 3.5f + idxDist * 0.45f
                         if (score < bScore) {
                             bScore = score
                             bi = i
@@ -1762,43 +1786,46 @@ class BestiaryEngine(
             else -> "⬆"
         }
 
-        // 4) Passo proporcional à distância no minimapa, com desvio CURTO ao redor de árvores/obstáculos
+        // 4) Navegação UNIVERSAL (funciona em QUALQUER bioma: neve, areia, caverna, pântano, pedra, grama...)
+        //    Aprende a cor real do piso atual lendo o chão imediatamente ao redor dos pés do personagem.
+        val floorPalette = sampleCurrentFloorColors(frame, charX, charY, tileSize)
         val approxTiles = distMm / (searchHalfW.toFloat() * 0.13f).coerceAtLeast(4f)
         val baseStep = approxTiles.coerceIn(1.0f, 3.0f)
 
-        // Quando encosta em uma árvore ou cerca, dá um passo CURTO (1,3 tile) a ±40° em vez de jogar 3 tiles pro lado!
-        if (wpStuckFrames >= 1) {
-            val sideSign = if (wpStuckFrames % 2 == 1) 1f else -1f
-            val detourAngles = floatArrayOf(0.65f * sideSign, -0.65f * sideSign, 1.15f * sideSign, -1.15f * sideSign)
+        // Modo desvio só entra após 2 frames seguidos sem a câmera mexer
+        if (wpStuckFrames >= 2) {
+            val sideSign = if (wpStuckFrames % 2 == 0) 1f else -1f
+            val detourAngles = floatArrayOf(0.55f * sideSign, -0.55f * sideSign, 1.05f * sideSign, -1.05f * sideSign)
             for (ang in detourAngles) {
                 val cosA = kotlin.math.cos(ang.toDouble()).toFloat()
                 val sinA = kotlin.math.sin(ang.toDouble()).toFloat()
                 val rx = ux * cosA - uy * sinA
                 val ry = ux * sinA + uy * cosA
-                val tx = (charX + rx * tileSize * 1.35f).coerceIn(w * 0.14f, w * 0.84f)
-                val ty = (charY + ry * tileSize * 1.35f).coerceIn(h * 0.14f, h * 0.80f)
-                if (!isInsideUiExclusion(tx, ty, w, h) && isCleanWalkableTile(frame, tx.toInt(), ty.toInt(), preferBrown = false)) {
+                val tx = (charX + rx * tileSize * 1.40f).coerceIn(w * 0.14f, w * 0.84f)
+                val ty = (charY + ry * tileSize * 1.40f).coerceIn(h * 0.14f, h * 0.78f)
+                if (!isInsideUiExclusion(tx, ty, w, h) && isUniversalWalkableTile(frame, tx.toInt(), ty.toInt(), floorPalette)) {
                     tapMap(now, tx, ty, jitter = 2f)
                     nextWpReadyTime = now + 780L
                     onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): desviando $arrow")
                     return
                 }
             }
-            // Se não achou chão limpo por clique, dá um toque curto no Touchpad no eixo perpendicular/direto
-            val dir = if (wpStuckFrames >= 3) {
+            // Fallback por D-Pad (100% independente de cor ou piso)
+            val dir = if (wpStuckFrames >= 4) {
                 if (abs(ux) >= abs(uy)) { if (uy >= 0f) "D" else "U" } else { if (ux >= 0f) "R" else "L" }
             } else {
                 if (abs(ux) >= abs(uy)) { if (ux > 0f) "R" else "L" } else { if (uy > 0f) "D" else "U" }
             }
             val pt = getTouchpadTarget(dir, w, h)
-            onTap(pt.x, pt.y, 340L)
+            onTap(pt.x, pt.y, 420L)
             lastTapTime = now
-            nextWpReadyTime = now + 620L
-            if (wpStuckFrames >= 4) wpStuckFrames = 0
+            nextWpReadyTime = now + 660L
+            if (wpStuckFrames >= 5) wpStuckFrames = 0
             onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): $arrow (pad)")
             return
         }
 
+        // Tier 1: Clica em um quadrado que combina com o piso real atual da hunt (evita paredes/obstáculos automaticamente)
         val angleList = floatArrayOf(0f, 0.35f, -0.35f, 0.65f, -0.65f)
         val scales = if (baseStep > 1.7f) floatArrayOf(1.0f, 0.62f) else floatArrayOf(1.0f)
 
@@ -1811,7 +1838,7 @@ class BestiaryEngine(
                 val ry = ux * sinA + uy * cosA
                 val tx = (charX + rx * tileSize * curStep).coerceIn(w * 0.14f, w * 0.84f)
                 val ty = (charY + ry * tileSize * curStep).coerceIn(h * 0.14f, h * 0.80f)
-                if (!isInsideUiExclusion(tx, ty, w, h) && isCleanWalkableTile(frame, tx.toInt(), ty.toInt(), preferBrown = false)) {
+                if (!isInsideUiExclusion(tx, ty, w, h) && isUniversalWalkableTile(frame, tx.toInt(), ty.toInt(), floorPalette)) {
                     tapMap(now, tx, ty, jitter = 3f)
                     nextWpReadyTime = now + 780L
                     onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): $arrow")
@@ -1820,13 +1847,15 @@ class BestiaryEngine(
             }
         }
 
-        // Fallback em pisos de pedra/caverna: tenta distância normal e curta fora do HUD e sem obstáculos
-        for (fbStep in floatArrayOf(baseStep.coerceAtMost(2.0f), 1.15f)) {
+        // Tier 2: Transição entre pisos diferentes (ex.: ponte, escada, mudança de bioma):
+        //         clica direto na direção do waypoint fora do HUD/UI e fora do preto vazio absoluto,
+        //         usando o próprio pathfinding ("Caminhar ao Clicar") do Kakele.
+        for (fbStep in floatArrayOf(baseStep.coerceAtMost(2.2f), 1.15f)) {
             val fx = (charX + ux * tileSize * fbStep).coerceIn(w * 0.14f, w * 0.84f)
             val fy = (charY + uy * tileSize * fbStep).coerceIn(h * 0.14f, h * 0.80f)
             if (!isInsideUiExclusion(fx, fy, w, h)) {
                 val fp = frame.getPixel(fx.toInt(), fy.toInt())
-                if (!isWoodenFence(fp) && !isRedRoofOrWall(fp) && !isWater(fp)) {
+                if (!isPureVoidBlack(fp) && !isTargetRed(fp)) {
                     tapMap(now, fx, fy, jitter = 3f)
                     nextWpReadyTime = now + 780L
                     onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): $arrow")
@@ -1835,6 +1864,7 @@ class BestiaryEngine(
             }
         }
 
+        // Tier 3: Se o HUD cobrir todos os cliques na direção, anda pelo D-Pad
         val dir = if (abs(ux) >= abs(uy)) {
             if (ux > 0f) "R" else "L"
         } else {
@@ -1845,6 +1875,87 @@ class BestiaryEngine(
         lastTapTime = now
         nextWpReadyTime = now + 660L
         onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): $arrow (pad)")
+    }
+
+    /**
+     * Amostra automaticamente as cores do piso real ao redor dos pés do personagem.
+     * Como o boneco está sempre sobre chão caminhável, isso funciona em qualquer hunt sem cadastrar cores.
+     */
+    private fun sampleCurrentFloorColors(
+        bitmap: Bitmap,
+        charX: Float,
+        charY: Float,
+        tileSize: Float
+    ): IntArray {
+        val w = bitmap.width
+        val h = bitmap.height
+        val samples = IntArray(16)
+        var count = 0
+        val radii = floatArrayOf(0.75f, 1.05f)
+        val dirs = arrayOf(
+            Pair(1f, 0f), Pair(-1f, 0f), Pair(0f, 1f), Pair(0f, -1f),
+            Pair(0.71f, 0.71f), Pair(-0.71f, 0.71f), Pair(0.71f, -0.71f), Pair(-0.71f, -0.71f)
+        )
+        for (rMul in radii) {
+            val dist = tileSize * rMul
+            for ((dx, dy) in dirs) {
+                val sx = (charX + dx * dist).toInt().coerceIn(0, w - 1)
+                val sy = (charY + dy * dist).toInt().coerceIn(0, h - 1)
+                if (isInsideUiExclusion(sx.toFloat(), sy.toFloat(), w, h)) continue
+                val p = bitmap.getPixel(sx, sy)
+                if (isPureVoidBlack(p) || isTargetRed(p)) continue
+                samples[count++] = p
+            }
+        }
+        return if (count == samples.size) samples else samples.copyOf(count)
+    }
+
+    private fun isPureVoidBlack(pixel: Int): Boolean {
+        return Color.red(pixel) < 14 && Color.green(pixel) < 14 && Color.blue(pixel) < 14
+    }
+
+    /**
+     * Verifica se o quadrado (x, y) pertence ao mesmo tipo de piso onde o personagem está pisando agora.
+     * Se pelo menos 3 dos 5 pontos do quadrado combinarem com a paleta do chão atual, é chão caminhável
+     * em qualquer bioma (neve, areia, caverna, pedra, pântano, madeira, grama, gelo).
+     */
+    private fun isUniversalWalkableTile(
+        bitmap: Bitmap,
+        x: Int,
+        y: Int,
+        floorPalette: IntArray
+    ): Boolean {
+        if (floorPalette.size < 4) return !isPureVoidBlack(bitmap.getPixel(x.coerceIn(0, bitmap.width - 1), y.coerceIn(0, bitmap.height - 1)))
+        val w = bitmap.width
+        val h = bitmap.height
+        val checks = arrayOf(
+            intArrayOf(0, 0),
+            intArrayOf(-12, 0),
+            intArrayOf(12, 0),
+            intArrayOf(0, -12),
+            intArrayOf(0, 12)
+        )
+        var floorHits = 0
+        for (c in checks) {
+            val px = (x + c[0]).coerceIn(0, w - 1)
+            val py = (y + c[1]).coerceIn(0, h - 1)
+            val p = bitmap.getPixel(px, py)
+            if (isPureVoidBlack(p) || isTargetRed(p)) return false
+            val r = Color.red(p)
+            val g = Color.green(p)
+            val b = Color.blue(p)
+            // Precisa combinar com pelo menos 3 amostras do anel ao redor dos pés (filtra paredes/obstáculos)
+            var matchCount = 0
+            for (s in floorPalette) {
+                val diff = abs(r - Color.red(s)) + abs(g - Color.green(s)) + abs(b - Color.blue(s))
+                if (diff <= 66) {
+                    matchCount++
+                    if (matchCount >= 3) break
+                }
+            }
+            if (matchCount >= 3) floorHits++
+        }
+        return floorHits >= 3
     }
 
     /**
@@ -1870,7 +1981,7 @@ class BestiaryEngine(
         for (p in tpl) {
             sumLum += (((p shr 16) and 0xFF) + ((p shr 8) and 0xFF) + (p and 0xFF)) / 3
         }
-        if ((sumLum / tpl.size) < 22L) return null
+        if ((sumLum / tpl.size) < 8L) return null
 
         val w = frame.width
         val h = frame.height
@@ -1891,6 +2002,9 @@ class BestiaryEngine(
         val halfPW = patchW / 2
         val halfPH = patchH / 2
         val scanStep = (boxW / 32).coerceIn(2, 4)
+        val liveCenterX = (mmCenter.x.toInt() - boxX0).coerceIn(0, boxW - 1)
+        val liveCenterY = (mmCenter.y.toInt() - boxY0).coerceIn(0, boxH - 1)
+        val dotMaskR = (patchW * 0.14f).toInt().coerceIn(2, 8)
 
         val cR = IntArray(100)
         val cG = IntArray(100)
@@ -1908,9 +2022,11 @@ class BestiaryEngine(
             var sumTR = 0L; var sumTG = 0L; var sumTB = 0L
 
             for (gy in 0 until mmGrid) {
-                val py0 = (ly0 + gy * stepY).toInt().coerceIn(0, boxH - 1)
-                val py1 = (ly0 + (gy + 0.7f) * stepY).toInt().coerceIn(0, boxH - 1)
+                val pyc = (ly0 + (gy + 0.5f) * stepY).toInt().coerceIn(1, boxH - 2)
+                val py0 = (pyc - 1).coerceAtLeast(0)
+                val py1 = (pyc + 1).coerceAtMost(boxH - 1)
                 val row0 = py0 * boxW
+                val rowC = pyc * boxW
                 val row1 = py1 * boxW
                 for (gx in 0 until mmGrid) {
                     if (gx in 4..5 && gy in 4..5) continue
@@ -1918,18 +2034,20 @@ class BestiaryEngine(
                     val tr = (t shr 16) and 0xFF
                     val tg = (t shr 8) and 0xFF
                     val tb = t and 0xFF
-                    if (tr > 205 && tg > 205 && tb > 205) continue
 
-                    val px0 = (lx0 + gx * stepX).toInt().coerceIn(0, boxW - 1)
-                    val px1 = (lx0 + (gx + 0.7f) * stepX).toInt().coerceIn(0, boxW - 1)
+                    val pxc = (lx0 + (gx + 0.5f) * stepX).toInt().coerceIn(1, boxW - 2)
+                    // Ignora apenas o pontinho do jogador no centro real do minimapa ao vivo (permite neve branca!)
+                    if (abs(pxc - liveCenterX) <= dotMaskR && abs(pyc - liveCenterY) <= dotMaskR) continue
+                    val px0 = (pxc - 1).coerceAtLeast(0)
+                    val px1 = (pxc + 1).coerceAtMost(boxW - 1)
                     val p1 = pixels[row0 + px0]
                     val p2 = pixels[row0 + px1]
-                    val p3 = pixels[row1 + px0]
-                    val p4 = pixels[row1 + px1]
-                    val pr = (((p1 shr 16) and 0xFF) + ((p2 shr 16) and 0xFF) + ((p3 shr 16) and 0xFF) + ((p4 shr 16) and 0xFF)) / 4
-                    val pg = (((p1 shr 8) and 0xFF) + ((p2 shr 8) and 0xFF) + ((p3 shr 8) and 0xFF) + ((p4 shr 8) and 0xFF)) / 4
-                    val pb = ((p1 and 0xFF) + (p2 and 0xFF) + (p3 and 0xFF) + (p4 and 0xFF)) / 4
-                    if (pr > 205 && pg > 205 && pb > 205) continue
+                    val p3 = pixels[rowC + pxc]
+                    val p4 = pixels[row1 + px0]
+                    val p5 = pixels[row1 + px1]
+                    val pr = (((p1 shr 16) and 0xFF) + ((p2 shr 16) and 0xFF) + ((p3 shr 16) and 0xFF) + ((p4 shr 16) and 0xFF) + ((p5 shr 16) and 0xFF)) / 5
+                    val pg = (((p1 shr 8) and 0xFF) + ((p2 shr 8) and 0xFF) + ((p3 shr 8) and 0xFF) + ((p4 shr 8) and 0xFF) + ((p5 shr 8) and 0xFF)) / 5
+                    val pb = ((p1 and 0xFF) + (p2 and 0xFF) + (p3 and 0xFF) + (p4 and 0xFF) + (p5 and 0xFF)) / 5
 
                     diff += abs(pr - tr) + abs(pg - tg) + abs(pb - tb)
                     if (computeNcc) {
@@ -2579,6 +2697,7 @@ class BestiaryEngine(
         if (x < w * 0.24f && y > h * 0.62f) return true
         if (x > w * 0.88f && y < h * 0.25f) return true
         if (x > w * 0.78f && y > h * 0.56f) return true
+        if (y > h * 0.80f && x > w * 0.45f && x < w * 0.76f) return true
         return false
     }
 
@@ -2801,18 +2920,43 @@ class BestiaryEngine(
         return r in 115..195 && g in 36..72 && b <= 22 && (r - g) >= 75
     }
 
+    private fun isRedCaveFloor(pixel: Int): Boolean {
+        val r = Color.red(pixel)
+        val g = Color.green(pixel)
+        val b = Color.blue(pixel)
+        // Piso vermelho/bordô de cavernas do Kakele (~RGB 80..135, 16..55, 16..55)
+        return r in 76..145 && g in 14..58 && b in 14..58 && (r - g) >= 42 && abs(g - b) <= 18
+    }
+
+    private fun isStoneFloor(pixel: Int): Boolean {
+        val r = Color.red(pixel)
+        val g = Color.green(pixel)
+        val b = Color.blue(pixel)
+        // Piso de pedra cinza/bege de cidades, templos e masmorras
+        return r in 85..185 && g in 85..185 && b in 85..185 && abs(r - g) <= 22 && abs(g - b) <= 22
+    }
+
+    private fun isCaveWall(pixel: Int): Boolean {
+        val r = Color.red(pixel)
+        val g = Color.green(pixel)
+        val b = Color.blue(pixel)
+        // Parede marrom-escura de caverna (~RGB 50, 24, 3) ou preto sólido
+        return r <= 76 && g <= 46 && b <= 18
+    }
+
     private fun isRedRoofOrWall(pixel: Int): Boolean {
         val r = Color.red(pixel)
         val g = Color.green(pixel)
         val b = Color.blue(pixel)
-        return r >= 125 && g <= 62 && b <= 62 && (r - g) >= 70
+        // Apenas telhados vermelho-vivo externos (não confunde com piso bordô de caverna!)
+        return r >= 158 && g <= 52 && b <= 52 && (r - g) >= 105
     }
 
     private fun isTreeShadowOrDark(pixel: Int): Boolean {
         val r = Color.red(pixel)
         val g = Color.green(pixel)
         val b = Color.blue(pixel)
-        return r < 60 && g < 108 && b < 55
+        return r < 55 && g < 102 && b < 45
     }
 
     private fun isWater(pixel: Int): Boolean {
@@ -2822,7 +2966,8 @@ class BestiaryEngine(
         return b > 140 && b > r + 40 && b > g + 15
     }
 
-    private fun isValidGround(pixel: Int): Boolean = isBrownGround(pixel) || isGreenGrass(pixel)
+    private fun isValidGround(pixel: Int): Boolean =
+        isBrownGround(pixel) || isGreenGrass(pixel) || isRedCaveFloor(pixel) || isStoneFloor(pixel)
 
     private fun isCleanWalkableTile(
         bitmap: Bitmap,
@@ -2849,12 +2994,12 @@ class BestiaryEngine(
             val px = (x + c[0]).coerceIn(0, w - 1)
             val py = (y + c[1]).coerceIn(0, h - 1)
             val p = bitmap.getPixel(px, py)
-            if (isWoodenFence(p) || isRedRoofOrWall(p) || isPigPink(p) || isWater(p) || isTargetRed(p) || isTreeShadowOrDark(p)) {
+            if (isWoodenFence(p) || isCaveWall(p) || isRedRoofOrWall(p) || isPigPink(p) || isWater(p) || isTargetRed(p) || isTreeShadowOrDark(p)) {
                 return false
             }
             if (isValidGround(p)) validCount++
             if (isBrownGround(p)) brownCount++
         }
-        return if (preferBrown) brownCount >= 6 else validCount >= 6
+        return if (preferBrown) brownCount >= 6 else validCount >= 5
     }
 }

@@ -77,7 +77,7 @@ class BotService : AccessibilityService() {
     @Volatile
     private var isRecordingRoute = false
     private var lastRecordedTpl: IntArray? = null
-    private var recordLoopIntervalMs = 550L
+    private var recordLoopIntervalMs = 450L
     private var isLoopActive = false
     private var nextAvailableTapTime = 0L
     private var captureIntervalMs = 350L
@@ -547,7 +547,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v39"
+            text = "⠿ v41"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1414,7 +1414,13 @@ class BotService : AccessibilityService() {
             return
         }
         val rawName = huntNameEdit?.text?.toString()?.trim().orEmpty()
-        val name = if (rawName.isNotEmpty()) rawName else "Hunt ${huntKeysList().size + 1}"
+        val name = if (rawName.isNotEmpty()) {
+            rawName
+        } else {
+            var n = 1
+            while (savedHunts.has("Hunt $n")) n++
+            "Hunt $n"
+        }
         val arr = JSONArray()
         for (obj in draftWaypoints) arr.put(obj)
         savedHunts.put(name, arr)
@@ -1516,7 +1522,7 @@ class BotService : AccessibilityService() {
 
         draftWaypoints.clear()
         lastRecordedTpl = null
-        recordLoopIntervalMs = 550L
+        recordLoopIntervalMs = 450L
         isRecordingRoute = true
 
         recordRouteBtn?.text = "⏹ Parar (0)"
@@ -1592,7 +1598,7 @@ class BotService : AccessibilityService() {
                                                 val distNorm = prevVec?.let { hypot(it.x.toDouble(), it.y.toDouble()).toFloat() } ?: -1f
                                                 val centerMad = engine.compareMinimapTemplates(curTpl, prevTpl)
                                                 // Salva automaticamente a cada ~5-6 quadrados andados (sempre ligado ao anterior!)
-                                                if ((prevVec != null && distNorm >= 0.28f) || (prevVec == null && centerMad >= 15f)) {
+                                                if ((prevVec != null && distNorm >= 0.25f) || (prevVec == null && centerMad >= 14f)) {
                                                     lastRecordedTpl = curTpl
                                                     savedObj = JSONObject().apply {
                                                         put("tpl", curTpl.joinToString(","))
