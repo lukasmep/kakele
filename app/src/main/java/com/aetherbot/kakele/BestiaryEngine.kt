@@ -93,6 +93,19 @@ class BestiaryEngine(
     var touchpadCenter = PointF(0f, 0f)
     var minimapCenter = PointF(0f, 0f)
 
+    // Área atual do HUD flutuante na tela (evita cliques do bot em cima do próprio painel)
+    @Volatile private var hudLeft = 0f
+    @Volatile private var hudTop = 0f
+    @Volatile private var hudRight = 0f
+    @Volatile private var hudBottom = 0f
+
+    fun setHudRect(left: Float, top: Float, right: Float, bottom: Float) {
+        hudLeft = left
+        hudTop = top
+        hudRight = right
+        hudBottom = bottom
+    }
+
     // Reconhecimento por imagem (12x12 pixels do miolo do ícone)
     private val iconTemplates = mutableMapOf<String, IntArray>()
     private val lastTemplateScanTime = mutableMapOf<String, Long>()
@@ -666,6 +679,39 @@ class BestiaryEngine(
         val dxNorm = (match.point.x - mmCenter.x) / searchHalfW.toFloat().coerceAtLeast(1f)
         val dyNorm = (match.point.y - mmCenter.y) / searchHalfH.toFloat().coerceAtLeast(1f)
         return PointF(dxNorm, dyNorm)
+    }
+
+    fun isValidMinimapTemplate(tpl: IntArray): Boolean {
+        if (tpl.size != mmGrid * mmGrid) return false
+        var sumLum = 0L
+        for (p in tpl) {
+            sumLum += (((p shr 16) and 0xFF) + ((p shr 8) and 0xFF) + (p and 0xFF)) / 3
+        }
+        return (sumLum / tpl.size) >= 22L
+    }
+
+    /**
+     * Compara diretamente dois recortes 10x10 do minimapa (ignorando o pontinho branco do jogador).
+     * Usado pelo gravador automático de rota para saber o quanto o personagem se deslocou.
+     */
+    fun compareMinimapTemplates(t1: IntArray, t2: IntArray): Float {
+        if (t1.size != mmGrid * mmGrid || t2.size != mmGrid * mmGrid) return 999f
+        var diff = 0L
+        var count = 0
+        for (gy in 0 until mmGrid) {
+            for (gx in 0 until mmGrid) {
+                if (gx in 4..5 && gy in 4..5) continue
+                val p1 = t1[gy * mmGrid + gx]
+                val p2 = t2[gy * mmGrid + gx]
+                val r1 = (p1 shr 16) and 0xFF; val g1 = (p1 shr 8) and 0xFF; val b1 = p1 and 0xFF
+                val r2 = (p2 shr 16) and 0xFF; val g2 = (p2 shr 8) and 0xFF; val b2 = p2 and 0xFF
+                if ((r1 > 205 && g1 > 205 && b1 > 205) || (r2 > 205 && g2 > 205 && b2 > 205)) continue
+                diff += abs(r1 - r2) + abs(g1 - g2) + abs(b1 - b2)
+                count++
+            }
+        }
+        if (count < 40) return 999f
+        return diff.toFloat() / (count * 3f)
     }
 
     fun getTouchpadTarget(dir: String, screenW: Int, screenH: Int): PointF {
@@ -1711,49 +1757,63 @@ class BestiaryEngine(
             else -> "⬆"
         }
 
-        // 4) Passo proporcional à distância no minimapa: quando falta 1 tile, anda 1 tile (nunca passa do ponto!)
+        // 4) Passo proporcional à distância no minimapa, desviando automaticamente do HUD e de paredes/telhados
         val approxTiles = distMm / (searchHalfW.toFloat() * 0.13f).coerceAtLeast(4f)
         val stepTiles = approxTiles.coerceIn(1.0f, 3.2f)
         val angleList = if (wpStuckFrames >= 2) {
             floatArrayOf(0.78f, -0.78f, 1.35f, -1.35f, 0f)
         } else {
-            floatArrayOf(0f, 0.38f, -0.38f)
+            floatArrayOf(0f, 0.35f, -0.35f, 0.70f, -0.70f)
         }
+        val scales = if (stepTiles > 1.7f) floatArrayOf(1.0f, 0.62f) else floatArrayOf(1.0f)
 
-        for (ang in angleList) {
-            val cosA = kotlin.math.cos(ang.toDouble()).toFloat()
-            val sinA = kotlin.math.sin(ang.toDouble()).toFloat()
-            val rx = ux * cosA - uy * sinA
-            val ry = ux * sinA + uy * cosA
-            val tx = (charX + rx * tileSize * stepTiles).coerceIn(w * 0.14f, w * 0.84f)
-            val ty = (charY + ry * tileSize * stepTiles).coerceIn(h * 0.14f, h * 0.80f)
-            if (!isInsideUiExclusion(tx, ty, w, h) && isCleanWalkableTile(frame, tx.toInt(), ty.toInt(), preferBrown = false)) {
-                tapMap(now, tx, ty, jitter = 3f)
-                nextWpReadyTime = now + 800L
-                onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): $arrow")
-                return
+        for (sc in scales) {
+            val curStep = (stepTiles * sc).coerceAtLeast(1.0f)
+            for (ang in angleList) {
+                val cosA = kotlin.math.cos(ang.toDouble()).toFloat()
+                val sinA = kotlin.math.sin(ang.toDouble()).toFloat()
+                val rx = ux * cosA - uy * sinA
+                val ry = ux * sinA + uy * cosA
+                val tx = (charX + rx * tileSize * curStep).coerceIn(w * 0.14f, w * 0.84f)
+                val ty = (charY + ry * tileSize * curStep).coerceIn(h * 0.14f, h * 0.80f)
+                if (!isInsideUiExclusion(tx, ty, w, h) && isCleanWalkableTile(frame, tx.toInt(), ty.toInt(), preferBrown = false)) {
+                    tapMap(now, tx, ty, jitter = 3f)
+                    nextWpReadyTime = now + 800L
+                    onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): $arrow")
+                    return
+                }
             }
         }
 
-        val fallbackX = (charX + ux * tileSize * stepTiles.coerceAtMost(2.0f)).coerceIn(w * 0.14f, w * 0.84f)
-        val fallbackY = (charY + uy * tileSize * stepTiles.coerceAtMost(1.8f)).coerceIn(h * 0.14f, h * 0.80f)
-        if (!isInsideUiExclusion(fallbackX, fallbackY, w, h) && wpStuckFrames < 3) {
-            tapMap(now, fallbackX, fallbackY, jitter = 3f)
-            nextWpReadyTime = now + 800L
-            onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): $arrow")
+        // Fallback em pisos de pedra/caverna: tenta distância normal e curta fora do HUD e sem telhado/cerca
+        if (wpStuckFrames < 3) {
+            for (fbStep in floatArrayOf(stepTiles.coerceAtMost(2.0f), 1.15f)) {
+                val fx = (charX + ux * tileSize * fbStep).coerceIn(w * 0.14f, w * 0.84f)
+                val fy = (charY + uy * tileSize * fbStep).coerceIn(h * 0.14f, h * 0.80f)
+                if (!isInsideUiExclusion(fx, fy, w, h)) {
+                    val fp = frame.getPixel(fx.toInt(), fy.toInt())
+                    if (!isWoodenFence(fp) && !isRedRoofOrWall(fp) && !isWater(fp)) {
+                        tapMap(now, fx, fy, jitter = 3f)
+                        nextWpReadyTime = now + 800L
+                        onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): $arrow")
+                        return
+                    }
+                }
+            }
+        }
+
+        // Se o HUD ou obstáculos cobrem todos os cliques na direção, usa o Touchpad sem travar
+        val dir = if (abs(ux) >= abs(uy)) {
+            if (ux > 0f) "R" else "L"
         } else {
-            val dir = if (abs(ux) >= abs(uy)) {
-                if (ux > 0f) "R" else "L"
-            } else {
-                if (uy > 0f) "D" else "U"
-            }
-            val pt = getTouchpadTarget(dir, w, h)
-            onTap(pt.x, pt.y, 400L)
-            lastTapTime = now
-            nextWpReadyTime = now + 680L
-            wpStuckFrames = 0
-            onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): $arrow (pad)")
+            if (uy > 0f) "D" else "U"
         }
+        val pt = getTouchpadTarget(dir, w, h)
+        onTap(pt.x, pt.y, 400L)
+        lastTapTime = now
+        nextWpReadyTime = now + 680L
+        wpStuckFrames = 0
+        onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): $arrow (pad)")
     }
 
     /**
@@ -2462,6 +2522,9 @@ class BestiaryEngine(
     }
 
     private fun isInsideUiExclusion(x: Float, y: Float, w: Int, h: Int): Boolean {
+        if (hudRight > hudLeft && hudBottom > hudTop) {
+            if (x in hudLeft..hudRight && y in hudTop..hudBottom) return true
+        }
         if (x < w * 0.28f && y < h * 0.20f) return true
         if (x < w * 0.11f && y < h * 0.44f) return true
         if (x < w * 0.24f && y > h * 0.62f) return true
@@ -2689,6 +2752,13 @@ class BestiaryEngine(
         return r in 115..195 && g in 36..72 && b <= 22 && (r - g) >= 75
     }
 
+    private fun isRedRoofOrWall(pixel: Int): Boolean {
+        val r = Color.red(pixel)
+        val g = Color.green(pixel)
+        val b = Color.blue(pixel)
+        return r >= 125 && g <= 62 && b <= 62 && (r - g) >= 70
+    }
+
     private fun isTreeShadowOrDark(pixel: Int): Boolean {
         val r = Color.red(pixel)
         val g = Color.green(pixel)
@@ -2730,7 +2800,7 @@ class BestiaryEngine(
             val px = (x + c[0]).coerceIn(0, w - 1)
             val py = (y + c[1]).coerceIn(0, h - 1)
             val p = bitmap.getPixel(px, py)
-            if (isWoodenFence(p) || isPigPink(p) || isWater(p) || isTargetRed(p) || isTreeShadowOrDark(p)) {
+            if (isWoodenFence(p) || isRedRoofOrWall(p) || isPigPink(p) || isWater(p) || isTargetRed(p) || isTreeShadowOrDark(p)) {
                 return false
             }
             if (isValidGround(p)) validCount++

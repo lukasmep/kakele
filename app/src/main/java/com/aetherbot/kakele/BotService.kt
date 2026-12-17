@@ -37,6 +37,7 @@ import android.widget.Spinner
 import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.hypot
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -73,6 +74,10 @@ class BotService : AccessibilityService() {
 
     @Volatile
     private var isCalibrating = false
+    @Volatile
+    private var isRecordingRoute = false
+    private var lastRecordedTpl: IntArray? = null
+    private var recordLoopIntervalMs = 550L
     private var isLoopActive = false
     private var nextAvailableTapTime = 0L
     private var captureIntervalMs = 350L
@@ -92,6 +97,7 @@ class BotService : AccessibilityService() {
     private var bodyWrapView: LinearLayout? = null
     private var headerBarView: LinearLayout? = null
     private var minBtnView: TextView? = null
+    private var recMiniBtn: TextView? = null
     private var hurMiniBtn: TextView? = null
     private var atksMiniBtn: TextView? = null
     private var pauseMiniBtn: TextView? = null
@@ -120,6 +126,7 @@ class BotService : AccessibilityService() {
     // Aba Cave
     private var huntSpinner: Spinner? = null
     private var huntNameEdit: EditText? = null
+    private var recordRouteBtn: TextView? = null
     private var captureWpBtn: TextView? = null
     private var wpPreviewTv: TextView? = null
     private var wpToggleBtn: TextView? = null
@@ -209,8 +216,15 @@ class BotService : AccessibilityService() {
 
     private val frameLoop: Runnable = object : Runnable {
         override fun run() {
-            if (!isLoopActive || isCalibrating || engine.isPaused || !isAnyFeatureActive()) return
+            if (!isLoopActive || isCalibrating || isRecordingRoute || engine.isPaused || !isAnyFeatureActive()) return
             captureAndProcess()
+        }
+    }
+
+    private val recordLoop: Runnable = object : Runnable {
+        override fun run() {
+            if (!isRecordingRoute || isCalibrating) return
+            captureRouteTick()
         }
     }
 
@@ -251,6 +265,7 @@ class BotService : AccessibilityService() {
             params.x = params.x.coerceIn(0, maxX)
             params.y = params.y.coerceIn(0, maxY)
             runCatching { windowManager.updateViewLayout(view, params) }
+            syncHudBoundsToEngine()
         }
     }
 
@@ -404,6 +419,9 @@ class BotService : AccessibilityService() {
     }
 
     private fun stopAllInternal() {
+        isRecordingRoute = false
+        lastRecordedTpl = null
+        mainHandler.removeCallbacks(recordLoop)
         isLoopActive = false
         nextAvailableTapTime = 0L
         mainHandler.removeCallbacks(frameLoop)
@@ -426,7 +444,7 @@ class BotService : AccessibilityService() {
     }
 
     private fun ensureLoopRunning(forceRestart: Boolean = false) {
-        if (engine.isPaused || isCalibrating) return
+        if (engine.isPaused || isCalibrating || isRecordingRoute) return
         if (!isLoopActive || forceRestart) {
             captureIntervalMs = 350L
             isLoopActive = true
@@ -471,7 +489,23 @@ class BotService : AccessibilityService() {
             hudCard = null
             hudParams = null
             isMinimized = false
+            engine.setHudRect(0f, 0f, 0f, 0f)
         }
+    }
+
+    private fun syncHudBoundsToEngine() {
+        val p = hudParams
+        if (p == null || hudRoot == null) {
+            engine.setHudRect(0f, 0f, 0f, 0f)
+            return
+        }
+        val pad = dp(8).toFloat()
+        engine.setHudRect(
+            (p.x - pad).coerceAtLeast(0f),
+            (p.y - pad).coerceAtLeast(0f),
+            (p.x + p.width + pad).toFloat(),
+            (p.y + p.height + pad).toFloat()
+        )
     }
 
     // =========================================================================
@@ -506,7 +540,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v37"
+            text = "⠿ v38"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -536,6 +570,7 @@ class BotService : AccessibilityService() {
                     params.x = (winStartX + (event.rawX - dragStartX).toInt()).coerceIn(0, maxX)
                     params.y = (winStartY + (event.rawY - dragStartY).toInt()).coerceIn(0, maxY)
                     runCatching { windowManager.updateViewLayout(v, params) }
+                    syncHudBoundsToEngine()
                     true
                 }
                 else -> false
@@ -559,6 +594,9 @@ class BotService : AccessibilityService() {
         val pillLp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             marginStart = dp(3)
         }
+        recMiniBtn = makeHeaderPill("⏹ 0", "#DC2626") { stopRouteRecording(autoSave = true) }.apply {
+            visibility = View.GONE
+        }
         hurMiniBtn = makeHeaderPill("Hur") { toggleHurAction() }
         atksMiniBtn = makeHeaderPill("AtkS") { toggleAtkSAction() }
         pauseMiniBtn = makeHeaderPill("⏸") { togglePauseAction() }
@@ -566,6 +604,7 @@ class BotService : AccessibilityService() {
         minBtnView = makeHeaderPill("—") { toggleMinimizeAction() }
         val closeBtn = makeHeaderPill("✕", "#991B1B") { hideHudSafe() }
 
+        header.addView(recMiniBtn, pillLp)
         header.addView(hurMiniBtn, pillLp)
         header.addView(atksMiniBtn, pillLp)
         header.addView(pauseMiniBtn, pillLp)
@@ -715,6 +754,7 @@ class BotService : AccessibilityService() {
                     params.x = params.x.coerceIn(0, maxX)
                     params.y = params.y.coerceIn(0, maxY)
                     runCatching { windowManager.updateViewLayout(v, params) }
+                    syncHudBoundsToEngine()
                     true
                 }
                 else -> false
@@ -748,6 +788,7 @@ class BotService : AccessibilityService() {
         hudRoot = root
         hudParams = params
         windowManager.addView(root, params)
+        syncHudBoundsToEngine()
 
         switchTab("atk")
         refreshCalibButtonsUi()
@@ -1003,11 +1044,17 @@ class BotService : AccessibilityService() {
         huntNameEdit = edit
         col.addView(edit, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
 
-        captureWpBtn = makeActionBtn(ctx, "📍 Salvar Posição (0)", "#15803D") { captureMinimapWaypointAction() }
-        col.addView(captureWpBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) })
+        val recRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+        recordRouteBtn = makeActionBtn(ctx, "⏺ Gravar Rota", "#B91C1C") {
+            if (isRecordingRoute) stopRouteRecording(autoSave = true) else startRouteRecording()
+        }
+        captureWpBtn = makeActionBtn(ctx, "📍 +1", "#15803D") { captureMinimapWaypointAction() }
+        recRow.addView(recordRouteBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
+        recRow.addView(captureWpBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        col.addView(recRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) })
 
         wpPreviewTv = TextView(ctx).apply {
-            text = "Ande no jogo e salve pontos a cada 8-15 sqm."
+            text = "Toque em ⏺ Gravar Rota e ande pelo trajeto. Ao terminar toque em ⏹."
             textSize = 10f
             setTextColor(Color.parseColor("#7DD3FC"))
             setPadding(dp(6), dp(5), dp(6), dp(5))
@@ -1160,10 +1207,14 @@ class BotService : AccessibilityService() {
     }
 
     private fun toggleMinimizeAction() {
+        setMinimizedState(!isMinimized)
+    }
+
+    private fun setMinimizedState(minimized: Boolean) {
         setHudFocusable(false)
         val params = hudParams ?: return
         val view = hudRoot ?: return
-        isMinimized = !isMinimized
+        isMinimized = minimized
         bodyWrapView?.visibility = if (isMinimized) View.GONE else View.VISIBLE
         minBtnView?.text = if (isMinimized) "+" else "—"
         if (isMinimized) {
@@ -1178,6 +1229,7 @@ class BotService : AccessibilityService() {
         val maxY = (dm.heightPixels - params.height).coerceAtLeast(0)
         params.y = params.y.coerceIn(0, maxY)
         runCatching { windowManager.updateViewLayout(view, params) }
+        syncHudBoundsToEngine()
     }
 
     private fun changeGoal(delta: Int) {
@@ -1280,9 +1332,13 @@ class BotService : AccessibilityService() {
     // =========================================================================
 
     private fun renderWpPreview() {
-        captureWpBtn?.text = "📍 Salvar Posição (${draftWaypoints.size})"
+        captureWpBtn?.text = "📍 +1 (${draftWaypoints.size})"
+        if (isRecordingRoute) {
+            recordRouteBtn?.text = "⏹ Parar (${draftWaypoints.size})"
+            recMiniBtn?.text = "⏹ ${draftWaypoints.size}"
+        }
         if (draftWaypoints.isEmpty()) {
-            wpPreviewTv?.text = "Ande no jogo e salve pontos a cada 8-15 sqm."
+            wpPreviewTv?.text = "Toque em ⏺ Gravar Rota e ande pelo trajeto. Ao terminar toque em ⏹."
         } else {
             val labels = draftWaypoints.indices.joinToString(" → ") { "WP${it + 1}" }
             wpPreviewTv?.text = "${draftWaypoints.size} pontos: $labels"
@@ -1382,6 +1438,10 @@ class BotService : AccessibilityService() {
     }
 
     private fun toggleWaypointsAction() {
+        if (isRecordingRoute) {
+            stopRouteRecording(autoSave = true)
+            return
+        }
         val next = !engine.isWaypointsEnabled
         if (next) {
             if (draftWaypoints.isEmpty()) {
@@ -1416,6 +1476,252 @@ class BotService : AccessibilityService() {
             wpToggleBtn?.text = "Waypoints: OFF"
             wpToggleBtn?.background = makeBg(Color.parseColor("#1E293B"), 6, Color.argb(80, 148, 163, 184), 1)
             stopLoopIfIdle()
+        }
+    }
+
+    // =========================================================================
+    // GRAVADOR AUTOMÁTICO DE ROTA (⏺ Gravar Rota -> anda normal -> ⏹ Salva)
+    // =========================================================================
+
+    private fun startRouteRecording() {
+        if (isRecordingRoute) return
+
+        // Desliga funções de movimento/combate durante a gravação para não interferir no seu trajeto
+        if (engine.isWaypointsEnabled) {
+            engine.setWaypointsEnabled(false)
+            wpToggleBtn?.text = "Waypoints: OFF"
+            wpToggleBtn?.background = makeBg(Color.parseColor("#1E293B"), 6, Color.argb(80, 148, 163, 184), 1)
+        }
+        if (engine.isAutoAtkEnabled) {
+            engine.setAutoAtk(false)
+            autoAtkBtn?.text = "⚔ Auto Atk: OFF"
+            autoAtkBtn?.background = makeBg(Color.parseColor("#1E293B"), 6, Color.argb(80, 148, 163, 184), 1)
+        }
+        if (engine.isRunning) {
+            engine.stop()
+            bestiaryCheck?.isChecked = false
+        }
+
+        isLoopActive = false
+        mainHandler.removeCallbacks(frameLoop)
+        mainHandler.removeCallbacksAndMessages(tapToken)
+
+        draftWaypoints.clear()
+        lastRecordedTpl = null
+        recordLoopIntervalMs = 550L
+        isRecordingRoute = true
+
+        recordRouteBtn?.text = "⏹ Parar (0)"
+        recordRouteBtn?.background = makeBg(Color.parseColor("#D97706"), 6, Color.parseColor("#FBBF24"), 1)
+        recMiniBtn?.text = "⏹ 0"
+        recMiniBtn?.visibility = View.VISIBLE
+        renderWpPreview()
+        setStatusText("⏺ Gravando rota... Ande pelo mapa!")
+
+        // Minimiza o HUD para liberar a tela inteira enquanto você anda
+        setMinimizedState(true)
+
+        mainHandler.removeCallbacks(recordLoop)
+        mainHandler.postDelayed(recordLoop, 280L)
+    }
+
+    private fun stopRouteRecording(autoSave: Boolean) {
+        if (!isRecordingRoute) return
+        isRecordingRoute = false
+        mainHandler.removeCallbacks(recordLoop)
+
+        recMiniBtn?.visibility = View.GONE
+        recordRouteBtn?.text = "⏺ Gravar Rota"
+        recordRouteBtn?.background = makeBg(Color.parseColor("#B91C1C"), 6, Color.argb(90, 248, 113, 113), 1)
+
+        if (autoSave) {
+            setStatusText("Finalizando e salvando rota...")
+            captureFinalRecordedPointAndSave(1)
+        } else {
+            setMinimizedState(false)
+            switchTab("cave")
+            renderWpPreview()
+            setStatusText("Gravação cancelada")
+        }
+    }
+
+    private fun captureRouteTick() {
+        if (!isRecordingRoute || isCalibrating) return
+        if (!isProcessingFrame.compareAndSet(false, true)) {
+            mainHandler.postDelayed(recordLoop, 200L)
+            return
+        }
+
+        takeScreenshot(
+            Display.DEFAULT_DISPLAY,
+            mainExecutor,
+            object : TakeScreenshotCallback {
+                override fun onSuccess(screenshot: ScreenshotResult) {
+                    val hwBitmap = Bitmap.wrapHardwareBuffer(
+                        screenshot.hardwareBuffer,
+                        screenshot.colorSpace
+                    )
+                    screenshot.hardwareBuffer.close()
+                    if (hwBitmap != null) {
+                        val swBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                        hwBitmap.recycle()
+                        if (swBitmap != null) {
+                            workerExecutor.execute {
+                                var savedObj: JSONObject? = null
+                                try {
+                                    if (isRecordingRoute) {
+                                        val curTpl = engine.extractMinimapTemplate(swBitmap)
+                                        if (curTpl != null && engine.isValidMinimapTemplate(curTpl)) {
+                                            val prevTpl = lastRecordedTpl
+                                            if (prevTpl == null) {
+                                                // Ponto inicial (WP #1)
+                                                lastRecordedTpl = curTpl
+                                                savedObj = JSONObject().apply {
+                                                    put("tpl", curTpl.joinToString(","))
+                                                }
+                                            } else {
+                                                val prevVec = engine.measureOffsetToTemplate(swBitmap, prevTpl)
+                                                val distNorm = prevVec?.let { hypot(it.x.toDouble(), it.y.toDouble()).toFloat() } ?: -1f
+                                                val centerMad = engine.compareMinimapTemplates(curTpl, prevTpl)
+                                                // Salva automaticamente a cada ~5-6 quadrados andados (sempre ligado ao anterior!)
+                                                if ((prevVec != null && distNorm >= 0.36f) || (prevVec == null && centerMad >= 17f)) {
+                                                    lastRecordedTpl = curTpl
+                                                    savedObj = JSONObject().apply {
+                                                        put("tpl", curTpl.joinToString(","))
+                                                        if (prevVec != null) {
+                                                            put("dx", prevVec.x.toDouble())
+                                                            put("dy", prevVec.y.toDouble())
+                                                            put("hasVec", true)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } finally {
+                                    swBitmap.recycle()
+                                    isProcessingFrame.set(false)
+                                    val newPoint = savedObj
+                                    mainHandler.post {
+                                        if (newPoint != null && isRecordingRoute) {
+                                            val idx = draftWaypoints.size + 1
+                                            newPoint.put("label", "WP #$idx")
+                                            draftWaypoints.add(newPoint)
+                                            renderWpPreview()
+                                            setStatusText("⏺ Gravando: $idx pontos")
+                                        }
+                                        if (isRecordingRoute && !isCalibrating) {
+                                            mainHandler.postDelayed(recordLoop, recordLoopIntervalMs)
+                                        }
+                                    }
+                                }
+                            }
+                            return
+                        }
+                    }
+                    isProcessingFrame.set(false)
+                    if (isRecordingRoute && !isCalibrating) {
+                        mainHandler.postDelayed(recordLoop, recordLoopIntervalMs)
+                    }
+                }
+
+                override fun onFailure(errorCode: Int) {
+                    isProcessingFrame.set(false)
+                    if (errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+                        recordLoopIntervalMs = (recordLoopIntervalMs + 120L).coerceAtMost(1100L)
+                    }
+                    if (isRecordingRoute && !isCalibrating) {
+                        mainHandler.postDelayed(recordLoop, 350L)
+                    }
+                }
+            }
+        )
+    }
+
+    private fun captureFinalRecordedPointAndSave(attempt: Int) {
+        val delayMs = if (attempt == 1) 280L else 600L
+        mainHandler.postDelayed({
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val hwBitmap = Bitmap.wrapHardwareBuffer(
+                            screenshot.hardwareBuffer,
+                            screenshot.colorSpace
+                        )
+                        screenshot.hardwareBuffer.close()
+                        if (hwBitmap != null) {
+                            val swBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                            hwBitmap.recycle()
+                            if (swBitmap != null) {
+                                workerExecutor.execute {
+                                    var finalObj: JSONObject? = null
+                                    try {
+                                        val curTpl = engine.extractMinimapTemplate(swBitmap)
+                                        if (curTpl != null && engine.isValidMinimapTemplate(curTpl)) {
+                                            val prevTpl = lastRecordedTpl
+                                            if (prevTpl == null) {
+                                                finalObj = JSONObject().apply {
+                                                    put("tpl", curTpl.joinToString(","))
+                                                }
+                                            } else {
+                                                val prevVec = engine.measureOffsetToTemplate(swBitmap, prevTpl)
+                                                val distNorm = prevVec?.let { hypot(it.x.toDouble(), it.y.toDouble()).toFloat() } ?: -1f
+                                                val centerMad = engine.compareMinimapTemplates(curTpl, prevTpl)
+                                                if ((prevVec != null && distNorm >= 0.14f) || (prevVec == null && centerMad >= 11f)) {
+                                                    finalObj = JSONObject().apply {
+                                                        put("tpl", curTpl.joinToString(","))
+                                                        if (prevVec != null) {
+                                                            put("dx", prevVec.x.toDouble())
+                                                            put("dy", prevVec.y.toDouble())
+                                                            put("hasVec", true)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } finally {
+                                        swBitmap.recycle()
+                                        val pt = finalObj
+                                        mainHandler.post {
+                                            if (pt != null) {
+                                                val idx = draftWaypoints.size + 1
+                                                pt.put("label", "WP #$idx")
+                                                draftWaypoints.add(pt)
+                                            }
+                                            finishAutoSaveRecordedRoute()
+                                        }
+                                    }
+                                }
+                                return
+                            }
+                        }
+                        finishAutoSaveRecordedRoute()
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        if (attempt < 2) {
+                            captureFinalRecordedPointAndSave(attempt + 1)
+                        } else {
+                            finishAutoSaveRecordedRoute()
+                        }
+                    }
+                }
+            )
+        }, delayMs)
+    }
+
+    private fun finishAutoSaveRecordedRoute() {
+        lastRecordedTpl = null
+        setMinimizedState(false)
+        switchTab("cave")
+        renderWpPreview()
+        if (draftWaypoints.isNotEmpty()) {
+            saveCurrentHuntAction()
+            setStatusText("Rota salva (${draftWaypoints.size} pts)! Pode ligar.")
+        } else {
+            setStatusText("Nenhum ponto gravado — tente de novo")
         }
     }
 
@@ -1631,7 +1937,7 @@ class BotService : AccessibilityService() {
     }
 
     private fun captureAndProcess() {
-        if (isCalibrating || engine.isPaused) return
+        if (isCalibrating || isRecordingRoute || engine.isPaused) return
         if (!isProcessingFrame.compareAndSet(false, true)) {
             if (isLoopActive && isAnyFeatureActive()) {
                 mainHandler.postDelayed(frameLoop, 150L)
@@ -1656,7 +1962,7 @@ class BotService : AccessibilityService() {
                         if (swBitmap != null) {
                             workerExecutor.execute {
                                 try {
-                                    if (!engine.isPaused && !isCalibrating) {
+                                    if (!engine.isPaused && !isCalibrating && !isRecordingRoute) {
                                         engine.processFrame(swBitmap)
                                     }
                                 } finally {
