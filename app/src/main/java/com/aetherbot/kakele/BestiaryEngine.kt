@@ -1790,33 +1790,17 @@ class BestiaryEngine(
         if (wpStartedAt == 0L) wpStartedAt = now
         if (wpTotalStartedAt == 0L) wpTotalStartedAt = now
 
-        // 2) CORREÇÃO DE ÂNCORA PELO MINIMAPA INTEIRO (zera qualquer drift de odometria!)
-        //    Checa apenas o alvo atual e o próximo ponto imediato (nunca pula entre corredores distantes!)
+        // 2) CORREÇÃO DE ÂNCORA PELO MINIMAPA INTEIRO (zera drift sem nunca pular o WP da curva!)
         if (live12 != null) {
             val targetWp = activeWaypoints[idx]
             val (tMad, tNcc) = compareFullMinimap12(live12, targetWp.tpl)
-            if (tMad < 13.0f && tNcc >= 0.65f) {
+            if (tMad < 11.5f && tNcc >= 0.72f) {
                 livePosX = targetWp.wx
                 livePosY = targetWp.wy
                 advanceWaypoint(now)
                 nextWpReadyTime = now + 180L
                 onStatusChanged("WP ${idx + 1}/$n ✓ → WP ${currentWpIndex + 1} (${dirTag()})")
                 return
-            }
-
-            if (n > 1) {
-                val nextStep = stepIndex(idx, wpDirection)
-                val nextWp = activeWaypoints[nextStep.first]
-                val (nMad, nNcc) = compareFullMinimap12(live12, nextWp.tpl)
-                if (nMad < 12.5f && nNcc >= 0.68f) {
-                    livePosX = nextWp.wx
-                    livePosY = nextWp.wy
-                    val afterNext = stepIndex(nextStep.first, nextStep.second)
-                    gotoWaypoint(afterNext.first, afterNext.second, now, fromIdx = nextStep.first)
-                    nextWpReadyTime = now + 180L
-                    onStatusChanged("WP ${nextStep.first + 1}/$n ✓ → WP ${currentWpIndex + 1} (${dirTag()})")
-                    return
-                }
             }
         }
 
@@ -1872,61 +1856,81 @@ class BestiaryEngine(
             else -> "⬆"
         }
 
-        // 4) NAVEGAÇÃO UNIVERSAL (funciona em QUALQUER bioma: neve, areia, caverna, pântano, pedra, grama...)
+        // 4) NAVEGAÇÃO UNIVERSAL v45 (verifica piso no destino E no meio do caminho + movimento em "L" em corredores)
         val floorPalette = sampleCurrentFloorColors(frame, charX, charY, tileSize)
-        val baseStep = distTiles.coerceIn(1.0f, 3.0f)
+        val baseStep = distTiles.coerceIn(1.0f, 2.6f)
 
-        // Modo desvio: quando bate numa parede ou esquina, testa ±45°, ±90° e ±120° para virar no corredor aberto!
+        fun isClearWalkLine(tx: Float, ty: Float): Boolean {
+            if (isInsideUiExclusion(tx, ty, w, h)) return false
+            if (!isUniversalWalkableTile(frame, tx.toInt(), ty.toInt(), floorPalette)) return false
+            // Verifica o ponto médio entre o personagem e o clique (impede clicar através de quinas de paredes!)
+            val mx = (charX + tx) * 0.5f
+            val my = (charY + ty) * 0.5f
+            if (!isUniversalWalkableTile(frame, mx.toInt(), my.toInt(), floorPalette)) return false
+            return true
+        }
+
+        // Eixos puros (X e Y) em direção ao destino — no Kakele corredores são ortogonais!
+        val majorDirX = if (abs(ux) >= abs(uy)) (if (ux >= 0f) 1f else -1f) else 0f
+        val majorDirY = if (abs(ux) >= abs(uy)) 0f else (if (uy >= 0f) 1f else -1f)
+        val minorDirX = if (abs(ux) >= abs(uy)) 0f else (if (ux >= 0f) 1f else -1f)
+        val minorDirY = if (abs(ux) >= abs(uy)) (if (uy >= 0f) 1f else -1f) else 0f
+
+        // Se travou por 2+ frames (ex.: monstro passou na frente ou quina de parede):
+        // Alterna entre D-Pad no eixo principal, eixo secundário e reset para SEMPRE voltar a tentar reto!
         if (wpStuckFrames >= 2) {
-            val sideSign = if (wpStuckFrames % 2 == 0) 1f else -1f
-            val detourAngles = floatArrayOf(
-                0.78f * sideSign, -0.78f * sideSign,
-                1.57f * sideSign, -1.57f * sideSign,
-                2.09f * sideSign, -2.09f * sideSign
-            )
-            for (ang in detourAngles) {
-                val cosA = kotlin.math.cos(ang.toDouble()).toFloat()
-                val sinA = kotlin.math.sin(ang.toDouble()).toFloat()
-                val rx = ux * cosA - uy * sinA
-                val ry = ux * sinA + uy * cosA
-                val tx = (charX + rx * tileSize * 1.55f).coerceIn(w * 0.14f, w * 0.84f)
-                val ty = (charY + ry * tileSize * 1.55f).coerceIn(h * 0.14f, h * 0.78f)
-                if (!isInsideUiExclusion(tx, ty, w, h) && isUniversalWalkableTile(frame, tx.toInt(), ty.toInt(), floorPalette)) {
-                    tapMap(now, tx, ty, jitter = 2f)
-                    nextWpReadyTime = now + 760L
-                    onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): contornando $arrow")
-                    return
+            if (wpStuckFrames == 2) {
+                // Tentativa 1 de destravar: passo curto no eixo secundário (ex.: alinhar com a entrada do corredor)
+                if (minorDirX != 0f || minorDirY != 0f) {
+                    val tx = (charX + minorDirX * tileSize * 1.35f).coerceIn(w * 0.14f, w * 0.84f)
+                    val ty = (charY + minorDirY * tileSize * 1.35f).coerceIn(h * 0.14f, h * 0.78f)
+                    if (isClearWalkLine(tx, ty)) {
+                        tapMap(now, tx, ty, jitter = 2f)
+                        nextWpReadyTime = now + 720L
+                        onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): alinhando $arrow")
+                        return
+                    }
                 }
             }
-            // Fallback por D-Pad calibrado (centro 0.125w, 0.770h)
-            val dir = if (wpStuckFrames >= 4) {
-                if (abs(ux) >= abs(uy)) { if (uy >= 0f) "D" else "U" } else { if (ux >= 0f) "R" else "L" }
-            } else {
-                if (abs(ux) >= abs(uy)) { if (ux > 0f) "R" else "L" } else { if (uy > 0f) "D" else "U" }
+
+            // Tentativa 2+: usa o D-Pad calibrado (centro 0.125w, 0.770h) e reseta wpStuckFrames após 4
+            val dir = when {
+                wpStuckFrames == 3 && (minorDirX != 0f || minorDirY != 0f) -> {
+                    if (minorDirX != 0f) { if (minorDirX > 0f) "R" else "L" } else { if (minorDirY > 0f) "D" else "U" }
+                }
+                else -> {
+                    if (majorDirX != 0f) { if (majorDirX > 0f) "R" else "L" } else { if (majorDirY > 0f) "D" else "U" }
+                }
             }
             val pt = getTouchpadTarget(dir, w, h)
-            onTap(pt.x, pt.y, 420L)
+            onTap(pt.x, pt.y, 440L)
             lastTapTime = now
-            nextWpReadyTime = now + 660L
-            if (wpStuckFrames >= 5) wpStuckFrames = 0
+            nextWpReadyTime = now + 680L
+            // Reseta após 4 para nunca ficar preso para sempre em modo contornando!
+            if (wpStuckFrames >= 4) wpStuckFrames = 0
             onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): $arrow (pad)")
             return
         }
 
-        // Tier 1: Clica em um quadrado que combina com o piso real sob os pés do personagem (testa até ±120° para virar esquinas!)
-        val angleList = floatArrayOf(0f, 0.35f, -0.35f, 0.78f, -0.78f, 1.35f, -1.35f, 1.85f, -1.85f)
-        val scales = if (baseStep > 1.7f) floatArrayOf(1.0f, 0.62f) else floatArrayOf(1.0f)
+        // Tier 1: Tenta primeiro em linha reta (0°), depois eixos puros em "L" (X ou Y), depois ângulos suaves —
+        // sempre exigindo piso livre NO DESTINO e NO MEIO DO CAMINHO (zero cliques em paredes!)
+        val candidateDirs = arrayOf(
+            Pair(ux, uy),
+            Pair(majorDirX, majorDirY),
+            Pair(minorDirX, minorDirY),
+            Pair(ux * 0.92f - uy * 0.38f, ux * 0.38f + uy * 0.92f),
+            Pair(ux * 0.92f + uy * 0.38f, -ux * 0.38f + uy * 0.92f),
+            Pair(-minorDirX, -minorDirY)
+        )
+        val scales = if (baseStep > 1.6f) floatArrayOf(1.0f, 0.60f) else floatArrayOf(1.0f)
 
         for (sc in scales) {
-            val curStep = (baseStep * sc).coerceAtLeast(1.0f)
-            for (ang in angleList) {
-                val cosA = kotlin.math.cos(ang.toDouble()).toFloat()
-                val sinA = kotlin.math.sin(ang.toDouble()).toFloat()
-                val rx = ux * cosA - uy * sinA
-                val ry = ux * sinA + uy * cosA
+            val curStep = (baseStep * sc).coerceAtLeast(1.05f)
+            for ((rx, ry) in candidateDirs) {
+                if (rx == 0f && ry == 0f) continue
                 val tx = (charX + rx * tileSize * curStep).coerceIn(w * 0.14f, w * 0.84f)
                 val ty = (charY + ry * tileSize * curStep).coerceIn(h * 0.14f, h * 0.78f)
-                if (!isInsideUiExclusion(tx, ty, w, h) && isUniversalWalkableTile(frame, tx.toInt(), ty.toInt(), floorPalette)) {
+                if (isClearWalkLine(tx, ty)) {
                     tapMap(now, tx, ty, jitter = 3f)
                     nextWpReadyTime = now + 760L
                     onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): $arrow")
@@ -1935,12 +1939,11 @@ class BestiaryEngine(
             }
         }
 
-        // Tier 2: Se nenhum ângulo até ±120° combinou com o piso atual (ex.: ponte/escada ou HUD cobrindo),
-        //         usa D-Pad calibrado em vez de ficar clicando em paredes!
-        val dir = if (abs(ux) >= abs(uy)) {
-            if (ux > 0f) "R" else "L"
+        // Tier 2: Se não houve linha de chão livre (ex.: transição de piso/ponte ou HUD cobrindo), usa D-Pad
+        val dir = if (majorDirX != 0f) {
+            if (majorDirX > 0f) "R" else "L"
         } else {
-            if (uy > 0f) "D" else "U"
+            if (majorDirY > 0f) "D" else "U"
         }
         val pt = getTouchpadTarget(dir, w, h)
         onTap(pt.x, pt.y, 400L)
