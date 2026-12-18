@@ -1176,27 +1176,77 @@ class BestiaryEngine(
             return null
         }
 
-        var crop: Bitmap? = null
-        var scaled: Bitmap? = null
-        val recognizedText = try {
-            crop = Bitmap.createBitmap(frame, rx0, ry0, rw, rh)
-            // Amplia 3x para o Google ML Kit ler a fonte pequena com máxima precisão em qualquer terreno
-            scaled = Bitmap.createScaledBitmap(crop, rw * 3, rh * 3, true)
-            val input = InputImage.fromBitmap(scaled, 0)
-            val result = Tasks.await(mlKitRecognizer.process(input), 500L, TimeUnit.MILLISECONDS)
-            result.text
-        } catch (e: Exception) {
-            lastOcrRawDebug = "ml_err"
-            return null
-        } finally {
-            scaled?.recycle()
-            crop?.recycle()
+        // Passada 1: cria imagem de alto contraste (texto PRETO em fundo BRANCO puro)
+        // removendo grama verde/telhado marrom atrás dos números para o ML Kit nunca retornar "vazio".
+        val pixels = IntArray(rw * rh)
+        frame.getPixels(pixels, 0, rw, rx0, ry0, rw, rh)
+        val maskPixels = IntArray(rw * rh)
+        for (i in 0 until rw * rh) {
+            val p = pixels[i]
+            val r = (p shr 16) and 0xFF
+            val g = (p shr 8) and 0xFF
+            val b = p and 0xFF
+            val lum = (r + g + b) / 3
+            val sat = maxOf(r, g, b) - minOf(r, g, b)
+            // Pixel branco do texto (X,Y,Z) vira PRETO; qualquer fundo colorido/escuro vira BRANCO
+            maskPixels[i] = if (lum >= 182 && sat <= 42) Color.BLACK else Color.WHITE
         }
 
-        val cleanText = recognizedText.replace("\n", " ").trim()
-        lastOcrRawDebug = if (cleanText.isEmpty()) "vazio" else cleanText.take(14)
+        fun runMlKitOnBitmap(bmp: Bitmap): String {
+            return try {
+                val input = InputImage.fromBitmap(bmp, 0)
+                val result = Tasks.await(mlKitRecognizer.process(input), 450L, TimeUnit.MILLISECONDS)
+                result.text.replace("\n", " ").trim()
+            } catch (_: Exception) {
+                ""
+            }
+        }
 
-        val parsed = parseWorldCoordMlKit(cleanText) ?: return null
+        var cleanText = ""
+        var parsed: WorldCoord? = null
+
+        var maskBmp: Bitmap? = null
+        var maskScaled: Bitmap? = null
+        var paddedBmp: Bitmap? = null
+        try {
+            maskBmp = Bitmap.createBitmap(maskPixels, rw, rh, Bitmap.Config.ARGB_8888)
+            val sw = rw * 3
+            val sh = rh * 3
+            maskScaled = Bitmap.createScaledBitmap(maskBmp, sw, sh, true)
+            // Margem branca de 14px ao redor ajuda o detector de texto do ML Kit
+            val pad = 14
+            paddedBmp = Bitmap.createBitmap(sw + pad * 2, sh + pad * 2, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(paddedBmp)
+            canvas.drawColor(Color.WHITE)
+            canvas.drawBitmap(maskScaled, pad.toFloat(), pad.toFloat(), null)
+            cleanText = runMlKitOnBitmap(paddedBmp)
+            parsed = parseWorldCoordMlKit(cleanText)
+        } finally {
+            paddedBmp?.recycle()
+            maskScaled?.recycle()
+            maskBmp?.recycle()
+        }
+
+        // Passada 2 (fallback): se a máscara de alto contraste não fechou (X,Y,Z), tenta o recorte colorido 3x original
+        if (parsed == null) {
+            var crop: Bitmap? = null
+            var scaled: Bitmap? = null
+            try {
+                crop = Bitmap.createBitmap(frame, rx0, ry0, rw, rh)
+                scaled = Bitmap.createScaledBitmap(crop, rw * 3, rh * 3, true)
+                val raw2 = runMlKitOnBitmap(scaled)
+                if (raw2.isNotEmpty()) {
+                    cleanText = raw2
+                    parsed = parseWorldCoordMlKit(raw2)
+                }
+            } finally {
+                scaled?.recycle()
+                crop?.recycle()
+            }
+        }
+
+        lastOcrRawDebug = if (cleanText.isEmpty()) "vazio" else cleanText.take(14)
+        if (parsed == null) return null
         if (!applyTemporalFilter) return parsed
 
         // Filtro anti-glitch: permite caminhada normal com Hur (até 14,5 tiles em < 3,5s)
