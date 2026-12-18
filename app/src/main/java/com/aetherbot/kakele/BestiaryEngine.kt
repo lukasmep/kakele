@@ -1255,7 +1255,7 @@ class BestiaryEngine(
         val prev = lastValidCoord
         if (prev != null && now - lastValidCoordTime < 2500L && prev.z == parsed.z) {
             val jump = hypot((parsed.x - prev.x).toDouble(), (parsed.y - prev.y).toDouble())
-            if (jump > 4.5) {
+            if (jump > 6.5) {
                 val pend = pendingGlitchCoord
                 if (pend != null && hypot((parsed.x - pend.x).toDouble(), (parsed.y - pend.y).toDouble()) <= 2.5) {
                     lastValidCoord = parsed
@@ -2301,7 +2301,7 @@ class BestiaryEngine(
         // gravado (tolerância sub-tile), evitando avançar quando ainda falta metade do trecho.
         if (dist <= 0.5f && (wp.wz == 0 || wp.wz == cur.z)) {
             advanceWaypoint(now)
-            nextWpReadyTime = now + 220L
+            nextWpReadyTime = now + 80L
             onStatusChanged("WP ${idx + 1}/$n ✓ (${cur.x},${cur.y}) → WP ${currentWpIndex + 1} (${dirTag()})")
             return
         }
@@ -2336,14 +2336,18 @@ class BestiaryEngine(
 
         val pt = getTouchpadTarget(dir, frame.width, frame.height)
         val holdMs = when {
-            dist > 5.0f -> 260L
-            dist > 2.5f -> 140L
+            dist > 6.0f -> 520L
+            dist > 3.5f -> 340L
+            dist > 1.5f -> 170L
             else -> 80L
         }
+        // Espera mínima após soltar o D-Pad (o tempo de captura + ML Kit já cobre o intervalo),
+        // eliminando as pausas longas entre um passo e outro.
         val waitMs = when {
-            dist > 5.0f -> 420L
-            dist > 2.5f -> 360L
-            else -> 380L
+            dist > 6.0f -> 540L
+            dist > 3.5f -> 360L
+            dist > 1.5f -> 220L
+            else -> 220L
         }
 
         onTap(pt.x, pt.y, holdMs)
