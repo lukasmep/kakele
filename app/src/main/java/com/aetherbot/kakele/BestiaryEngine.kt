@@ -1166,43 +1166,73 @@ class BestiaryEngine(
         val pixels = IntArray(rw * rh)
         frame.getPixels(pixels, 0, rw, rx0, ry0, rw, rh)
 
+        val lumArr = IntArray(rw * rh)
+        val satArr = IntArray(rw * rh)
+        for (i in 0 until rw * rh) {
+            val p = pixels[i]
+            val r = (p shr 16) and 0xFF
+            val g = (p shr 8) and 0xFF
+            val b = p and 0xFF
+            lumArr[i] = (r + g + b) / 3
+            satArr[i] = maxOf(r, g, b) - minOf(r, g, b)
+        }
+
         val mask = BooleanArray(rw * rh)
         val gray = FloatArray(rw * rh)
         val rowCounts = IntArray(rh)
 
+        // Filtro v62 anti-fundo-claro (cidade/neve/telhado branco):
+        // O texto (X,Y,Z) do Kakele é BRANCO PURO (lum >= 220, sat <= 26) COM CONTORNO ESCURO (lum <= 135) a até 3 px!
+        // Pisos cinza-claros (lum 185..215) e blocos brancos sólidos do mapa são descartados automaticamente.
         for (y in 0 until rh) {
             val rowOff = y * rw
             var cnt = 0
             for (x in 0 until rw) {
-                val p = pixels[rowOff + x]
-                val r = (p shr 16) and 0xFF
-                val g = (p shr 8) and 0xFF
-                val b = p and 0xFF
-                val mx = maxOf(r, g, b)
-                val mn = minOf(r, g, b)
-                val sat = mx - mn
-                val lum = (r + g + b) / 3
-                if (sat <= 36 && lum >= 135) {
-                    gray[rowOff + x] = lum / 255f
+                val idx = rowOff + x
+                val lum = lumArr[idx]
+                val sat = satArr[idx]
+                if (sat <= 32 && lum >= 165) {
+                    gray[idx] = lum / 255f
                 }
-                // Apenas branco puro do texto (X,Y,Z), ignorando bordas cinzas dos botões do mapa
-                if (sat <= 32 && lum >= 185) {
-                    mask[rowOff + x] = true
-                    cnt++
+                if (sat <= 26 && lum >= 218) {
+                    var hasDarkOutline = false
+                    val oy0 = (y - 3).coerceAtLeast(0)
+                    val oy1 = (y + 3).coerceAtMost(rh - 1)
+                    val ox0 = (x - 3).coerceAtLeast(0)
+                    val ox1 = (x + 3).coerceAtMost(rw - 1)
+                    var yy = oy0
+                    while (yy <= oy1 && !hasDarkOutline) {
+                        val oRow = yy * rw
+                        var xx = ox0
+                        while (xx <= ox1) {
+                            if (lumArr[oRow + xx] <= 135) {
+                                hasDarkOutline = true
+                                break
+                            }
+                            xx++
+                        }
+                        yy++
+                    }
+                    if (hasDarkOutline) {
+                        mask[idx] = true
+                        cnt++
+                    }
                 }
             }
-            rowCounts[y] = cnt
+            // Ignora linha se quase toda branca (> 85% da largura = artefato de fundo)
+            rowCounts[y] = if (cnt > (rw * 0.85f).toInt()) 0 else cnt
         }
 
-        // Encontra a faixa vertical mais baixa com texto (>= 4 linhas consecutivas com pixels brancos)
-        val minBandH = (rh * 0.22f).toInt().coerceIn(4, 10)
+        // Encontra a faixa vertical mais baixa com texto (>= 4 linhas consecutivas com pixels brancos de texto)
+        val minBandH = (rh * 0.20f).toInt().coerceIn(4, 10)
+        val maxBandH = (rh * 0.65f).toInt().coerceAtLeast(minBandH + 6)
         var bandTop = -1
         var bandBot = -1
         var y = rh - 1
         while (y >= 0) {
             if (rowCounts[y] >= 3) {
                 val e = y
-                while (y >= 0 && rowCounts[y] >= 2) y--
+                while (y >= 0 && rowCounts[y] >= 2 && (e - y) < maxBandH) y--
                 val s = y + 1
                 if (e - s + 1 >= minBandH) {
                     bandTop = s
