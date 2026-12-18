@@ -6,6 +6,11 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PointF
 import android.graphics.Typeface
+import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.random.Random
@@ -140,7 +145,9 @@ class BestiaryEngine(
     private var lastValidCoordTime = 0L
     private var pendingGlitchCoord: WorldCoord? = null
     @Volatile var lastOcrRawDebug: String = ""
-    private val digitTemplates: Array<FloatArray> by lazy { buildDigitTemplates() }
+    private val mlKitRecognizer by lazy {
+        TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    }
 
     // Reconhecimento por imagem (12x12 pixels do miolo do ícone)
     private val iconTemplates = mutableMapOf<String, IntArray>()
@@ -989,13 +996,11 @@ class BestiaryEngine(
      * A moldura fixa fica apenas como fallback para telas em que a borda não foi detectada.
      */
     fun resolveMapaAndCoords(frame: Bitmap, applyTemporalFilter: Boolean = true): Pair<MapaRect, WorldCoord>? {
-        var detDbg = ""
         val detected = detectMapaCanvas(frame)
         if (detected != null) {
             val detectedCoord = readMapaCoords(frame, detected, applyTemporalFilter)
             if (detectedCoord != null) return Pair(detected, detectedCoord)
             if (lastOcrRawDebug.startsWith("chk:")) return null
-            detDbg = lastOcrRawDebug
         }
 
         val fixed = getFixedMapaCanvas(frame.width, frame.height)
@@ -1007,9 +1012,6 @@ class BestiaryEngine(
             mapaWinBottom = (fixed.winBottom + 6).coerceAtMost(frame.height).toFloat()
             lastMapaSeenTime = System.currentTimeMillis()
             return Pair(fixed, fixedCoord)
-        }
-        if (detDbg.isNotEmpty() && detDbg != "noband" && lastOcrRawDebug == "noband") {
-            lastOcrRawDebug = detDbg
         }
         return null
     }
@@ -1087,7 +1089,6 @@ class BestiaryEngine(
         val maxW = (gh * 0.78f).toInt()
         val yTol = (gh * 0.08f).toInt().coerceAtLeast(4)
         var bestSc = 0f
-        var bestWidth = 0
         var bestRect: MapaRect? = null
 
         for (i in 0 until vCount) {
@@ -1126,11 +1127,8 @@ class BestiaryEngine(
                 val botRatio = botHits.toFloat() / (dx + 1)
                 if (topRatio > 0.65f && botRatio > 0.65f) {
                     val sc = topRatio + botRatio
-                    // Entre bordas com pontuação quase igual, prefere a moldura EXTERNA mais larga (evita encurtar ~6px na direita)
-                    val isBetter = (sc > bestSc + 0.05f) || (abs(sc - bestSc) <= 0.05f && dx > bestWidth)
-                    if (isBetter) {
+                    if (sc > bestSc) {
                         bestSc = sc
-                        bestWidth = dx
                         val wLeft = (lx * step).coerceIn(0, w - 1)
                         val wRight = (rx * step).coerceIn(wLeft + 10, w - 1)
                         val wTop = (y0 * step).coerceIn(0, h - 1)
@@ -1138,9 +1136,9 @@ class BestiaryEngine(
                         val ww = wRight - wLeft
                         val wh = wBot - wTop
                         val cLeft = (wLeft + (ww * 0.030f).toInt()).coerceIn(0, w - 1)
-                        val cRight = (wRight - (ww * 0.022f).toInt()).coerceIn(cLeft + 10, w - 1)
-                        val cTop = (wTop + (wh * 0.082f).toInt()).coerceIn(0, h - 1)
-                        val cBot = (wBot - (wh * 0.115f).toInt()).coerceIn(cTop + 10, h - 1)
+                        val cRight = (wRight - (ww * 0.020f).toInt()).coerceIn(cLeft + 10, w - 1)
+                        val cTop = (wTop + (wh * 0.065f).toInt()).coerceIn(0, h - 1)
+                        val cBot = (wBot - (wh * 0.118f).toInt()).coerceIn(cTop + 10, h - 1)
                         bestRect = MapaRect(cLeft, cTop, cRight, cBot, wLeft, wTop, wRight, wBot)
                     }
                 }
@@ -1162,308 +1160,46 @@ class BestiaryEngine(
      * Usa templates 10x14 da fonte padrão do Android (Kotlin puro, sem bibliotecas externas).
      */
     fun readMapaCoords(frame: Bitmap, rect: MapaRect, applyTemporalFilter: Boolean = true): WorldCoord? {
-        val c1 = readMapaCoordsWithLum(frame, rect, applyTemporalFilter, lumThr = 195, satThr = 32)
-        if (c1 != null || lastOcrRawDebug.startsWith("chk:")) return c1
-        val dbg1 = lastOcrRawDebug
-        val c2 = readMapaCoordsWithLum(frame, rect, applyTemporalFilter, lumThr = 168, satThr = 38)
-        if (c2 != null || lastOcrRawDebug.startsWith("chk:")) return c2
-        if (dbg1.isNotEmpty() && dbg1 != "noband" && lastOcrRawDebug == "noband") {
-            lastOcrRawDebug = dbg1
-        }
-        return null
-    }
-
-    private fun readMapaCoordsWithLum(
-        frame: Bitmap,
-        rect: MapaRect,
-        applyTemporalFilter: Boolean,
-        lumThr: Int,
-        satThr: Int
-    ): WorldCoord? {
         val cw = rect.width
         val ch = rect.height
         if (cw < 80 || ch < 80) return null
 
-        val rx0 = (rect.cRight - (cw * 0.43f).toInt()).coerceIn(0, frame.width - 12)
-        val rx1 = (rect.cRight - 1).coerceIn(rx0 + 10, frame.width - 1)
-        // Faixa estrita no rodapé interno do mapa (0.088*ch), sempre ABAIXO dos 4 botões cinzas da direita!
-        val ry0 = (rect.cBot - (ch * 0.105f).toInt()).coerceIn(0, frame.height - 8)
-        val ry1 = (rect.cBot).coerceIn(ry0 + 5, frame.height - 1)
-        val rw = rx1 - rx0 + 1
-        val rh = ry1 - ry0 + 1
-        if (rw < 16 || rh < 5) {
+        // Recorta apenas o canto inferior direito interno do Mapa onde fica o texto (X,Y,Z)
+        val rx0 = (rect.cRight - (cw * 0.46f).toInt()).coerceIn(0, frame.width - 12)
+        val rx1 = (rect.cRight).coerceIn(rx0 + 10, frame.width)
+        val ry0 = (rect.cBot - (ch * 0.13f).toInt()).coerceIn(0, frame.height - 8)
+        val ry1 = (rect.cBot + 2).coerceIn(ry0 + 6, frame.height)
+        val rw = rx1 - rx0
+        val rh = ry1 - ry0
+        if (rw < 16 || rh < 6) {
             lastOcrRawDebug = "roi"
             return null
         }
 
-        val pixels = IntArray(rw * rh)
-        frame.getPixels(pixels, 0, rw, rx0, ry0, rw, rh)
-
-        val lumArr = IntArray(rw * rh)
-        val satArr = IntArray(rw * rh)
-        for (i in 0 until rw * rh) {
-            val p = pixels[i]
-            val r = (p shr 16) and 0xFF
-            val g = (p shr 8) and 0xFF
-            val b = p and 0xFF
-            lumArr[i] = (r + g + b) / 3
-            satArr[i] = maxOf(r, g, b) - minOf(r, g, b)
-        }
-
-        val mask = BooleanArray(rw * rh)
-        val gray = FloatArray(rw * rh)
-        val rowCounts = IntArray(rh)
-
-        // Filtro v62 anti-fundo-claro (cidade/neve/telhado branco):
-        // O texto (X,Y,Z) do Kakele é BRANCO PURO (lum >= 220, sat <= 26) COM CONTORNO ESCURO (lum <= 135) a até 3 px!
-        // Pisos cinza-claros (lum 185..215) e blocos brancos sólidos do mapa são descartados automaticamente.
-        for (y in 0 until rh) {
-            val rowOff = y * rw
-            var cnt = 0
-            for (x in 0 until rw) {
-                val idx = rowOff + x
-                val lum = lumArr[idx]
-                val sat = satArr[idx]
-                if (sat <= 32 && lum >= 165) {
-                    gray[idx] = lum / 255f
-                }
-                if (sat <= satThr && lum >= lumThr) {
-                    var hasContrastNeighbor = false
-                    val oy0 = (y - 3).coerceAtLeast(0)
-                    val oy1 = (y + 3).coerceAtMost(rh - 1)
-                    val ox0 = (x - 3).coerceAtLeast(0)
-                    val ox1 = (x + 3).coerceAtMost(rw - 1)
-                    var yy = oy0
-                    while (yy <= oy1 && !hasContrastNeighbor) {
-                        val oRow = yy * rw
-                        var xx = ox0
-                        while (xx <= ox1) {
-                            val nIdx = oRow + xx
-                            if (lumArr[nIdx] <= 175 || satArr[nIdx] >= 38) {
-                                hasContrastNeighbor = true
-                                break
-                            }
-                            xx++
-                        }
-                        yy++
-                    }
-                    if (hasContrastNeighbor) {
-                        mask[idx] = true
-                        cnt++
-                    }
-                }
-            }
-            // Ignora linha se quase toda branca (> 85% da largura = artefato de fundo)
-            rowCounts[y] = if (cnt > (rw * 0.85f).toInt()) 0 else cnt
-        }
-
-        // Encontra a faixa vertical mais baixa com texto (>= 4 linhas consecutivas com pixels brancos de texto)
-        val minBandH = (rh * 0.20f).toInt().coerceIn(4, 10)
-        val maxBandH = (rh * 0.65f).toInt().coerceAtLeast(minBandH + 6)
-        var bandTop = -1
-        var bandBot = -1
-        var y = rh - 1
-        while (y >= 0) {
-            if (rowCounts[y] >= 3) {
-                val e = y
-                while (y >= 0 && rowCounts[y] >= 2 && (e - y) < maxBandH) y--
-                val s = y + 1
-                if (e - s + 1 >= minBandH) {
-                    bandTop = s
-                    bandBot = e
-                    break
-                }
-            }
-            y--
-        }
-        if (bandTop < 0 || bandBot <= bandTop) {
-            lastOcrRawDebug = "noband"
+        var crop: Bitmap? = null
+        var scaled: Bitmap? = null
+        val recognizedText = try {
+            crop = Bitmap.createBitmap(frame, rx0, ry0, rw, rh)
+            // Amplia 3x para o Google ML Kit ler a fonte pequena com máxima precisão em qualquer terreno
+            scaled = Bitmap.createScaledBitmap(crop, rw * 3, rh * 3, true)
+            val input = InputImage.fromBitmap(scaled, 0)
+            val result = Tasks.await(mlKitRecognizer.process(input), 500L, TimeUnit.MILLISECONDS)
+            result.text
+        } catch (e: Exception) {
+            lastOcrRawDebug = "ml_err"
             return null
-        }
-        val textH = bandBot - bandTop + 1
-
-        // Segmenta blobs horizontais dentro da faixa de texto
-        val colInk = FloatArray(rw)
-        val colOn = BooleanArray(rw)
-        for (x in 0 until rw) {
-            var sum = 0f
-            var on = false
-            for (yy in bandTop..bandBot) {
-                val idx = yy * rw + x
-                sum += gray[idx]
-                if (mask[idx]) on = true
-            }
-            colInk[x] = sum
-            colOn[x] = on
+        } finally {
+            scaled?.recycle()
+            crop?.recycle()
         }
 
-        val rawBlobs = mutableListOf<Pair<Int, Int>>()
-        var inB = false
-        var bs = 0
-        for (x in 0 until rw) {
-            if (colOn[x]) {
-                if (!inB) { inB = true; bs = x }
-            } else if (inB) {
-                rawBlobs.add(Pair(bs, x - 1))
-                inB = false
-            }
-        }
-        if (inB) rawBlobs.add(Pair(bs, rw - 1))
-        if (rawBlobs.size < 3) {
-            lastOcrRawDebug = "b${rawBlobs.size}"
-            return null
-        }
+        val cleanText = recognizedText.replace("\n", " ").trim()
+        lastOcrRawDebug = if (cleanText.isEmpty()) "vazio" else cleanText.take(14)
 
-        // Divide apenas blobs muito largos (dois dígitos grudados) no vale de menor tinta
-        val blobs = mutableListOf<Pair<Int, Int>>()
-        for (rb in rawBlobs) {
-            val queue = ArrayDeque<Pair<Int, Int>>()
-            queue.add(rb)
-            while (queue.isNotEmpty()) {
-                val (a, b) = queue.removeFirst()
-                val bw = b - a + 1
-                if (bw > textH * 1.18f && bw >= 6) {
-                    val estChars = maxOf(2, kotlin.math.round(bw / (textH * 0.65f)).toInt())
-                    val target = a + bw / estChars
-                    val lo = (target - maxOf(2, textH / 4)).coerceAtLeast(a + 2)
-                    val hi = (target + maxOf(2, textH / 4)).coerceAtMost(b - 2)
-                    if (lo <= hi) {
-                        var splitX = lo
-                        var minInk = Float.MAX_VALUE
-                        for (sx in lo..hi) {
-                            if (colInk[sx] < minInk) {
-                                minInk = colInk[sx]
-                                splitX = sx
-                            }
-                        }
-                        queue.addFirst(Pair(splitX + 1, b))
-                        queue.addFirst(Pair(a, splitX))
-                    } else {
-                        blobs.add(Pair(a, b))
-                    }
-                } else {
-                    blobs.add(Pair(a, b))
-                }
-            }
-        }
-
-        // Pré-calcula a altura real dos dígitos (refH) para não confundir dígitos com vírgulas
-        val blobBounds = mutableListOf<IntArray>()
-        var refH = 0
-        var refBot = bandBot
-        for ((a, b) in blobs) {
-            var yMin = bandBot + 1
-            var yMax = bandTop - 1
-            for (yy in bandTop..bandBot) {
-                for (xx in a..b) {
-                    if (mask[yy * rw + xx]) {
-                        if (yy < yMin) yMin = yy
-                        if (yy > yMax) yMax = yy
-                    }
-                }
-            }
-            if (yMax < yMin) continue
-            val bh = yMax - yMin + 1
-            blobBounds.add(intArrayOf(a, b, yMin, yMax))
-            if (bh > refH) {
-                refH = bh
-                refBot = yMax
-            }
-        }
-        if (refH < 4) {
-            lastOcrRawDebug = "h$refH"
-            return null
-        }
-
-        // Filtro da DIREITA para a ESQUERDA (v67): o texto (X,Y,Z) fica sempre colado no canto direito.
-        // Qualquer pixel branco solto do mapa à esquerda (separado por um vão > 0.9*refH) é descartado!
-        val maxCharGap = maxOf(4, (refH * 0.90f).toInt())
-        var startIdx = blobBounds.size - 1
-        while (startIdx > 0) {
-            val prevRight = blobBounds[startIdx - 1][1]
-            val curLeft = blobBounds[startIdx][0]
-            if (curLeft - prevRight > maxCharGap) break
-            startIdx--
-        }
-        val cleanBlobs = blobBounds.subList(startIdx, blobBounds.size)
-
-        val tpls = digitTemplates
-        val sb = StringBuilder()
-        for (bb in cleanBlobs) {
-            val a = bb[0]; val b = bb[1]; val yMin = bb[2]; val yMax = bb[3]
-            val bh = yMax - yMin + 1
-            val bw = b - a + 1
-
-            // Vírgula: estreita, baixa (<= 56% da altura do dígito) e na metade inferior da linha
-            if (bh <= maxOf(2, (refH * 0.56f).toInt()) && bw <= maxOf(3, (refH * 0.52f).toInt()) && yMin >= refBot - (refH * 0.60f).toInt()) {
-                sb.append(',')
-                continue
-            }
-            // Ignora ruído minúsculo fora da base
-            if (bh < (refH * 0.55f).toInt()) continue
-
-            // Traço fino e alto = dígito '1'
-            if (bw <= maxOf(2, (refH * 0.34f).toInt()) && bh >= (refH * 0.72f).toInt()) {
-                sb.append('1')
-                continue
-            }
-
-            // Redimensiona blob para 10x14 e compara por NCC com templates 0..9
-            val norm = FloatArray(140)
-            var mean = 0f
-            for (ny in 0 until 14) {
-                val sy = (yMin + (ny + 0.5f) * bh / 14f).toInt().coerceIn(yMin, yMax)
-                for (nx in 0 until 10) {
-                    val sx = (a + (nx + 0.5f) * bw / 10f).toInt().coerceIn(a, b)
-                    val v = gray[sy * rw + sx]
-                    norm[ny * 10 + nx] = v
-                    mean += v
-                }
-            }
-            mean /= 140f
-            var normSq = 0.0
-            for (i in 0 until 140) {
-                val d = norm[i] - mean
-                normSq += (d * d).toDouble()
-            }
-            val nDen = kotlin.math.sqrt(normSq).coerceAtLeast(1e-5)
-
-            var bestDigit = -1
-            var bestNcc = -9f
-            for (d in 0..9) {
-                val t = tpls[d]
-                var tMean = 0f
-                for (i in 0 until 140) tMean += t[i]
-                tMean /= 140f
-                var num = 0.0
-                var tSq = 0.0
-                for (i in 0 until 140) {
-                    val dn = norm[i] - mean
-                    val dt = t[i] - tMean
-                    num += (dn * dt).toDouble()
-                    tSq += (dt * dt).toDouble()
-                }
-                var ncc = (num / (nDen * kotlin.math.sqrt(tSq).coerceAtLeast(1e-5))).toFloat()
-                if (d == 1 && bw > textH * 0.55f) ncc -= 0.25f
-                if (ncc > bestNcc) {
-                    bestNcc = ncc
-                    bestDigit = d
-                }
-            }
-            if (bestDigit in 0..9 && bestNcc > 0.25f) {
-                sb.append(bestDigit)
-            } else {
-                sb.append('?')
-            }
-        }
-
-        val rawStr = sb.toString()
-        lastOcrRawDebug = rawStr
-        val parsed = parseWorldCoord(rawStr) ?: return null
+        val parsed = parseWorldCoordMlKit(cleanText) ?: return null
         if (!applyTemporalFilter) return parsed
 
-        // Filtro anti-glitch equilibrado (v65): permite caminhada normal com Hur (até 14,5 tiles em < 3,5s)
-        // e rejeita saltos absurdos de 1 dígito (> 14,5 tiles), exigindo confirmação no frame seguinte
+        // Filtro anti-glitch: permite caminhada normal com Hur (até 14,5 tiles em < 3,5s)
         val now = System.currentTimeMillis()
         val prev = lastValidCoord
         if (prev != null && now - lastValidCoordTime < 3500L && prev.z == parsed.z) {
@@ -1486,6 +1222,24 @@ class BestiaryEngine(
         lastValidCoordTime = now
         pendingGlitchCoord = null
         return parsed
+    }
+
+    private fun parseWorldCoordMlKit(raw: String): WorldCoord? {
+        if (raw.isEmpty()) return null
+        // Corrige confusões comuns de OCR em fontes pequenas (O->0, l/I->1) apenas dentro de sequências numéricas
+        val normalized = raw
+            .replace('O', '0').replace('o', '0')
+            .replace('l', '1').replace('I', '1')
+        val regex = Regex("""(\d{1,4})\s*[,.;:]\s*(\d{1,4})\s*[,.;:]\s*(\d{1,2})""")
+        val matches = regex.findAll(normalized).toList()
+        if (matches.isEmpty()) return null
+        // Pega a última ocorrência (mais à direita no rodapé do Mapa)
+        val m = matches.last()
+        val x = m.groupValues[1].toIntOrNull() ?: return null
+        val y = m.groupValues[2].toIntOrNull() ?: return null
+        val z = m.groupValues[3].toIntOrNull() ?: return null
+        if (x !in 0..9999 || y !in 0..9999 || z !in 0..30) return null
+        return WorldCoord(x, y, z)
     }
 
     private fun parseWorldCoord(raw: String): WorldCoord? {
@@ -2501,8 +2255,8 @@ class BestiaryEngine(
             return
         }
 
-        // Progresso real pela coordenada exata (qualquer aproximação >= 0,5 tile zera o contador de travamento)
-        if (dist < wpBestDistTiles - 0.5f) {
+        // Progresso real pela coordenada exata
+        if (dist < wpBestDistTiles - 0.8f) {
             wpBestDistTiles = dist
             wpStartedAt = now
             wpStuckFrames = 0
@@ -2510,17 +2264,17 @@ class BestiaryEngine(
             wpStuckFrames++
         }
 
-        // Nunca pula waypoint por timeout: mantém o mesmo alvo e deixa a recuperação agir
+        // Nunca pula waypoint por timeout: isso fazia o personagem abandonar o destino
+        // mesmo quando ainda estava caminhando. Se não houver progresso, mantém o mesmo alvo.
         if (now - wpStartedAt > 9500L || now - wpTotalStartedAt > 18000L) {
             wpStartedAt = now
             wpTotalStartedAt = now
             wpBestDistTiles = dist
+            wpStuckFrames = 0
+            onStatusChanged("WP ${idx + 1}/$n: tentando alcançar (${cur.x},${cur.y})")
         }
 
-        val distStr = (Math.round(dist * 10f) / 10f).toString()
-
-        // 3) Ajuste fino de 1 a 2 tiles: usa passo ortogonal exato no D-Pad para cravar dist <= 0,75
-        //    (clicar no Mapa a apenas ~4px do centro do boneco frequentemente não move ou cai no tile vizinho)
+        // 3) Ajuste fino de 1 a 2 tiles pelo D-Pad para cravar o tile exato (<= 0,75)
         if (dist <= 2.0f) {
             val dir = if (abs(dx) >= abs(dy)) {
                 if (dx > 0f) "R" else "L"
@@ -2530,39 +2284,17 @@ class BestiaryEngine(
             val pt = getTouchpadTarget(dir, frame.width, frame.height)
             onTap(pt.x, pt.y, 160L)
             lastTapTime = now
-            nextWpReadyTime = now + 520L
+            nextWpReadyTime = now + 500L
             onStatusChanged("WP ${idx + 1}/$n (${dirTag()}) ajuste $dir (${cur.x},${cur.y})→(${wp.wx.toInt()},${wp.wy.toInt()})")
             return
         }
 
-        // 4) Recuperação sem abandonar o WP: se 4+ tentativas no Mapa não moveram o boneco,
-        //    dá 1 passo ortogonal no D-Pad em direção ao alvo para destravar e volta ao Mapa
-        if (wpStuckFrames >= 4) {
-            val dir = if (wpStuckFrames % 2 == 0) {
-                if (abs(dx) >= abs(dy)) (if (dx > 0f) "R" else "L") else (if (dy > 0f) "D" else "U")
-            } else {
-                if (abs(dx) >= abs(dy)) {
-                    if (dy != 0f) (if (dy > 0f) "D" else "U") else (if (dx > 0f) "R" else "L")
-                } else {
-                    if (dx != 0f) (if (dx > 0f) "R" else "L") else (if (dy > 0f) "D" else "U")
-                }
-            }
-            val pt = getTouchpadTarget(dir, frame.width, frame.height)
-            onTap(pt.x, pt.y, 240L)
-            lastTapTime = now
-            wpStuckFrames = 0
-            nextWpReadyTime = now + 620L
-            onStatusChanged("WP ${idx + 1}/$n (${dirTag()}) destravando $dir (${cur.x},${cur.y})")
-            return
-        }
-
-        // 5) Clique exato no Mapa a partir do centro real do canvas (escala medida: 44,0 tiles na largura).
-        //    Sem nudges aleatórios nem jitter; se travou 2-3x, encurta para 55% do trecho (ponto intermediário).
+        // 4) Calcula o clique a partir do centro do canvas detectado do Mapa.
+        // Sem nudges ou fatores variáveis: o destino não pode oscilar entre tiles.
         val pxPerTile = rect.width.toFloat() / 44.0f
         val maxClickTiles = 11.0f
-        val stepScale = if (wpStuckFrames in 2..3) 0.55f else 1.0f
-        var stepDx = (dx * stepScale).coerceIn(-maxClickTiles, maxClickTiles)
-        var stepDy = (dy * stepScale).coerceIn(-maxClickTiles, maxClickTiles)
+        var stepDx = dx.coerceIn(-maxClickTiles, maxClickTiles)
+        var stepDy = dy.coerceIn(-maxClickTiles, maxClickTiles)
         var clickX = rect.centerX + stepDx * pxPerTile
         var clickY = rect.centerY + stepDy * pxPerTile
 
@@ -2591,6 +2323,7 @@ class BestiaryEngine(
         tapMap(now, clickX, clickY, jitter = 0f)
         // Aguarda o personagem caminhar pelo pathfinding nativo (re-clica mais rápido se estiver perto)
         nextWpReadyTime = now + if (dist > 8f) 1350L else 900L
+        val distStr = (Math.round(dist * 10f) / 10f).toString()
         onStatusChanged("WP ${idx + 1}/$n (${dirTag()}) (${cur.x},${cur.y})→(${wp.wx.toInt()},${wp.wy.toInt()}) d$distStr")
     }
 
