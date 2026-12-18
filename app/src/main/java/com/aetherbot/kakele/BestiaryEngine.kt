@@ -2227,7 +2227,7 @@ class BestiaryEngine(
                 }
             }
             val initDir = if (waypointPingPong && n > 1 && nearIdx == n - 1) -1 else 1
-            if (nearDist <= 0.75f && n > 1) {
+            if (nearDist <= 1.05f && n > 1) {
                 val s = stepIndex(nearIdx, initDir)
                 gotoWaypoint(s.first, s.second, now, fromIdx = nearIdx)
             } else {
@@ -2248,7 +2248,7 @@ class BestiaryEngine(
         // 2) Chegou no waypoint!
         // As coordenadas globais são inteiras; só considera chegada quando está no tile
         // gravado (tolerância sub-tile), evitando avançar quando ainda falta metade do trecho.
-        if (dist <= 0.75f && (wp.wz == 0 || wp.wz == cur.z)) {
+        if (dist <= 1.05f && (wp.wz == 0 || wp.wz == cur.z)) {
             advanceWaypoint(now)
             nextWpReadyTime = now + 220L
             onStatusChanged("WP ${idx + 1}/$n ✓ (${cur.x},${cur.y}) → WP ${currentWpIndex + 1} (${dirTag()})")
@@ -2274,18 +2274,18 @@ class BestiaryEngine(
             onStatusChanged("WP ${idx + 1}/$n: tentando alcançar (${cur.x},${cur.y})")
         }
 
-        // 3) Ajuste fino de 1 a 2 tiles pelo D-Pad para cravar o tile exato (<= 0,75)
-        if (dist <= 2.0f) {
+        // 3) Ajuste fino de 1 a 2,5 tiles pelo D-Pad (55ms = 1 tile exato, sem pular por cima do destino!)
+        if (dist <= 2.5f) {
             val dir = if (abs(dx) >= abs(dy)) {
                 if (dx > 0f) "R" else "L"
             } else {
                 if (dy > 0f) "D" else "U"
             }
             val pt = getTouchpadTarget(dir, frame.width, frame.height)
-            onTap(pt.x, pt.y, 160L)
+            onTap(pt.x, pt.y, 55L)
             lastTapTime = now
-            nextWpReadyTime = now + 500L
-            onStatusChanged("WP ${idx + 1}/$n (${dirTag()}) ajuste $dir (${cur.x},${cur.y})→(${wp.wx.toInt()},${wp.wy.toInt()})")
+            nextWpReadyTime = now + 450L
+            onStatusChanged("WP ${idx + 1}/$n (${dirTag()}) passo $dir (${cur.x},${cur.y})→(${wp.wx.toInt()},${wp.wy.toInt()})")
             return
         }
 
@@ -2293,8 +2293,12 @@ class BestiaryEngine(
         // Sem nudges ou fatores variáveis: o destino não pode oscilar entre tiles.
         val pxPerTile = rect.width.toFloat() / 44.0f
         val maxClickTiles = 11.0f
-        var stepDx = dx.coerceIn(-maxClickTiles, maxClickTiles)
-        var stepDy = dy.coerceIn(-maxClickTiles, maxClickTiles)
+        // Freio anti-ultrapassagem: mira 2 tiles ANTES do ponto no Mapa para nunca passar direto por inércia;
+        // os últimos 1-2 tiles são cravados pelo passo curto (55ms) no D-Pad.
+        val safeDist = (dist - 2.0f).coerceAtLeast(1.0f).coerceAtMost(maxClickTiles)
+        val scale = safeDist / dist.coerceAtLeast(0.01f)
+        var stepDx = dx * scale
+        var stepDy = dy * scale
         var clickX = rect.centerX + stepDx * pxPerTile
         var clickY = rect.centerY + stepDy * pxPerTile
 
