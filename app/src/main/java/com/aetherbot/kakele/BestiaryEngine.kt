@@ -171,6 +171,7 @@ class BestiaryEngine(
     private var wpStartedAt = 0L
     private var wpNotFoundCount = 0
     private var wpStuckFrames = 0
+    private var wpStuckTotal = 0   // tentativas seguidas de andar sem a câmera mexer (parede = chegou)
     private var wpInitialized = false
     private val mmFullGrid = 12
 
@@ -192,7 +193,7 @@ class BestiaryEngine(
     private var wpBestDistTiles = Float.MAX_VALUE
     private var wpTotalStartedAt = 0L
     private var lastWpFullScanTime = 0L
-    private val wpNoProgressTimeoutMs = 8000L
+    private val wpNoProgressTimeoutMs = 5000L
     private val wpHardTimeoutMs = 14000L
 
     // Auto Atk estilo bot de Tibia
@@ -725,35 +726,72 @@ class BestiaryEngine(
         return Pair(mad, ncc)
     }
 
+    // =========================================================================
+    // ODOMETRIA PELA CÂMERA DO JOGO (v46)
+    // O minimapa é pequeno demais e, em corredores retos, não "mexe" de forma detectável:
+    // a odometria antiga devolvia ΔY = 0 (a perna vertical da rota nunca era gravada).
+    // A tela do jogo tem textura de sobra: medimos o quanto o cenário deslocou entre dois frames.
+    // =========================================================================
+    private val scrOdomGW = 76
+    private val scrOdomGH = 60
+    private val scrOdomMaxShiftX = 36
+    private val scrOdomMaxShiftY = 28
+    private val scrOdomCap = 40
+    private val scrOdomX0 = 0.22f
+    private val scrOdomX1 = 0.60f
+    private val scrOdomY0 = 0.22f
+    private val scrOdomY1 = 0.72f
+
     /**
-     * Captura o minimapa inteiro em grade 36x36 suavizada para Odometria Visual.
-     * Como o minimapa não tem monstros, textos de dano nem janelas do HUD em cima,
-     * mede (dx, dy) com precisão em qualquer bioma e até em corredores retos com Hur.
+     * Grade 76x60 em tons de cinza da região central do jogo (fora do HUD do bot, D-Pad e barras).
+     * Formato: [0]=largura real da região (px), [1]=altura real (px), depois 76*60 valores 0..255.
      */
     fun captureOdometryGrid(frame: Bitmap): IntArray? {
         val w = frame.width
         val h = frame.height
-        val center = getMinimapCenter(w, h)
-        val halfW = (w * 0.036f).toInt().coerceIn(22, 110)
-        val halfH = (h * 0.075f).toInt().coerceIn(22, 110)
-        val x0 = (center.x.toInt() - halfW).coerceAtLeast(0)
-        val y0 = (center.y.toInt() - halfH).coerceAtLeast(0)
-        val cropW = (halfW * 2).coerceAtMost(w - x0)
-        val cropH = (halfH * 2).coerceAtMost(h - y0)
-        if (cropW < 16 || cropH < 16) return null
+        val x0 = (w * scrOdomX0).toInt()
+        val x1 = (w * scrOdomX1).toInt()
+        val y0 = (h * scrOdomY0).toInt()
+        val y1 = (h * scrOdomY1).toInt()
+        val cw = x1 - x0
+        val ch = y1 - y0
+        if (cw < scrOdomGW || ch < scrOdomGH) return null
 
-        val crop = Bitmap.createBitmap(frame, x0, y0, cropW, cropH)
-        val scaled = Bitmap.createScaledBitmap(crop, mmOdomSize, mmOdomSize, true)
-        crop.recycle()
-        val out = IntArray(mmOdomSize * mmOdomSize)
-        scaled.getPixels(out, 0, mmOdomSize, 0, 0, mmOdomSize, mmOdomSize)
-        scaled.recycle()
+        val px = IntArray(cw * ch)
+        frame.getPixels(px, 0, cw, x0, y0, cw, ch)
+        val out = IntArray(scrOdomGW * scrOdomGH + 2)
+        out[0] = cw
+        out[1] = ch
+        for (gy in 0 until scrOdomGH) {
+            val sy0 = gy * ch / scrOdomGH
+            val sy1 = maxOf(sy0 + 1, (gy + 1) * ch / scrOdomGH)
+            val stepY = maxOf(1, (sy1 - sy0) / 4)
+            for (gx in 0 until scrOdomGW) {
+                val sx0 = gx * cw / scrOdomGW
+                val sx1 = maxOf(sx0 + 1, (gx + 1) * cw / scrOdomGW)
+                val stepX = maxOf(1, (sx1 - sx0) / 4)
+                var sum = 0
+                var n = 0
+                var yy = sy0
+                while (yy < sy1) {
+                    var xx = sx0
+                    while (xx < sx1) {
+                        val p = px[yy * cw + xx]
+                        sum += (((p shr 16) and 0xFF) * 30 + ((p shr 8) and 0xFF) * 59 + (p and 0xFF) * 11) / 100
+                        n++
+                        xx += stepX
+                    }
+                    yy += stepY
+                }
+                out[2 + gy * scrOdomGW + gx] = if (n > 0) sum / n else 0
+            }
+        }
         return out
     }
 
     /**
-     * Calcula quantos quadrados (dxTiles, dyTiles) o personagem andou entre prevGrid e curGrid
-     * deslizando o minimapa 36x36 inteiro (Full-Overlap) e ignorando o pontinho 4x4 central do jogador.
+     * Quantos "quadrados" (unidade = tileSize do bot = altura da tela * 0.105) o personagem andou
+     * entre prevGrid e curGrid. +X = direita, +Y = baixo.
      */
     fun estimateTileDisplacement(
         prevGrid: IntArray,
@@ -761,63 +799,68 @@ class BestiaryEngine(
         screenW: Int,
         screenH: Int
     ): PointF {
-        val sz = mmOdomSize
-        if (prevGrid.size != sz * sz || curGrid.size != sz * sz) return PointF(0f, 0f)
+        val gw = scrOdomGW
+        val gh = scrOdomGH
+        val total = gw * gh + 2
+        if (prevGrid.size != total || curGrid.size != total) return PointF(0f, 0f)
+        val regionW = prevGrid[0]
+        val regionH = prevGrid[1]
+        if (regionW <= 0 || regionH <= 0 || screenH <= 0) return PointF(0f, 0f)
 
-        val cMin = sz / 2 - 2
-        val cMax = sz / 2 + 1
+        // Caixa do próprio personagem (fica parado no centro da tela): ignorada na comparação
+        val cxc = ((0.5f - scrOdomX0) / (scrOdomX1 - scrOdomX0) * gw).toInt()
+        val cyc = ((0.5f - scrOdomY0) / (scrOdomY1 - scrOdomY0) * gh).toInt()
+        val cxMin = cxc - 5
+        val cxMax = cxc + 5
+        val cyMin = cyc - 7
+        val cyMax = cyc + 7
+        val cap = scrOdomCap
+        val maxX = scrOdomMaxShiftX
+        val maxY = scrOdomMaxShiftY
 
-        fun evalShiftScore(dx: Int, dy: Int, stride: Int): Float {
+        fun evalShift(dx: Int, dy: Int, stride: Int): Float {
             val px0 = if (dx < 0) -dx else 0
-            val px1 = if (dx > 0) sz - dx else sz
+            val px1 = if (dx > 0) gw - dx else gw
             val py0 = if (dy < 0) -dy else 0
-            val py1 = if (dy > 0) sz - dy else sz
-            if (px1 - px0 < 12 || py1 - py0 < 12) return 999f
-
-            var diff = 0L
+            val py1 = if (dy > 0) gh - dy else gh
+            if (px1 - px0 < gw / 2 || py1 - py0 < gh / 2) return 999f
+            var sum = 0L
             var cnt = 0
             var py = py0
             while (py < py1) {
                 val cy = py + dy
-                val pRow = py * sz
-                val cRow = cy * sz
-                val pInCenterY = py in cMin..cMax
-                val cInCenterY = cy in cMin..cMax
                 var px = px0
                 while (px < px1) {
                     val cx = px + dx
-                    // Ignora apenas o pontinho 4x4 do jogador no centro do minimapa
-                    if (!((pInCenterY && px in cMin..cMax) || (cInCenterY && cx in cMin..cMax))) {
-                        val p = prevGrid[pRow + px]
-                        val c = curGrid[cRow + cx]
-                        diff += abs(((p shr 16) and 0xFF) - ((c shr 16) and 0xFF)) +
-                            abs(((p shr 8) and 0xFF) - ((c shr 8) and 0xFF)) +
-                            abs((p and 0xFF) - (c and 0xFF))
+                    val inMaskPrev = px in cxMin..cxMax && py in cyMin..cyMax
+                    val inMaskCur = cx in cxMin..cxMax && cy in cyMin..cyMax
+                    if (!inMaskPrev && !inMaskCur) {
+                        val d = abs(prevGrid[2 + py * gw + px] - curGrid[2 + cy * gw + cx])
+                        sum += if (d > cap) cap else d
                         cnt++
                     }
                     px += stride
                 }
                 py += stride
             }
-            val minCells = if (stride == 2) 50 else 180
+            val minCells = if (stride == 2) 300 else 1200
             if (cnt < minCells) return 999f
-            val mad = diff.toFloat() / (cnt * 3f)
-            return mad + 0.12f * hypot(dx.toDouble(), dy.toDouble()).toFloat()
+            return sum.toFloat() / cnt + 0.02f * (abs(dx) + abs(dy))
         }
 
-        val m0 = evalShiftScore(0, 0, 1)
-        if (m0 < 3.5f) return PointF(0f, 0f)
+        // Quase idêntico = parado (monstro/animação pequena não conta como andar)
+        val m0 = evalShift(0, 0, 1)
+        if (m0 < 2.0f) return PointF(0f, 0f)
 
+        // Varredura grossa
         var bestSc = 999f
         var bestDx = 0
         var bestDy = 0
-
-        // Varredura grossa (step = 2, stride = 2) cobrindo até ±14 px no minimapa (~±7,8 tiles por captura!)
-        var dy = -mmOdomMaxShift
-        while (dy <= mmOdomMaxShift) {
-            var dx = -mmOdomMaxShift
-            while (dx <= mmOdomMaxShift) {
-                val sc = evalShiftScore(dx, dy, 2)
+        var dy = -maxY
+        while (dy <= maxY) {
+            var dx = -maxX
+            while (dx <= maxX) {
+                val sc = evalShift(dx, dy, 2)
                 if (sc < bestSc) {
                     bestSc = sc
                     bestDx = dx
@@ -828,32 +871,30 @@ class BestiaryEngine(
             dy += 2
         }
 
-        // Refinamento fino (+/- 2, stride = 1)
+        // Refinamento fino
         var refX = bestDx
         var refY = bestDy
-        bestSc = 999f
-        val yMin = (bestDy - 2).coerceAtLeast(-mmOdomMaxShift)
-        val yMax = (bestDy + 2).coerceAtMost(mmOdomMaxShift)
-        val xMin = (bestDx - 2).coerceAtLeast(-mmOdomMaxShift)
-        val xMax = (bestDx + 2).coerceAtMost(mmOdomMaxShift)
-        for (ry in yMin..yMax) {
-            for (rx in xMin..xMax) {
-                val sc = evalShiftScore(rx, ry, 1)
-                if (sc < bestSc) {
-                    bestSc = sc
+        var refSc = 999f
+        for (ry in (bestDy - 2)..(bestDy + 2)) {
+            for (rx in (bestDx - 2)..(bestDx + 2)) {
+                if (abs(rx) > maxX || abs(ry) > maxY) continue
+                val sc = evalShift(rx, ry, 1)
+                if (sc < refSc) {
+                    refSc = sc
                     refX = rx
                     refY = ry
                 }
             }
         }
 
-        val rawMad = bestSc - 0.12f * hypot(refX.toDouble(), refY.toDouble()).toFloat()
-        if (m0 <= bestSc + 0.8f || rawMad > 24.0f) return PointF(0f, 0f)
+        // Só aceita se o deslocamento melhora CLARAMENTE a comparação em relação a "não andou"
+        if (refSc > m0 * 0.75f || (refX == 0 && refY == 0)) return PointF(0f, 0f)
 
-        // Se o minimapa deslocou para a ESQUERDA (refX < 0), o personagem andou para a DIREITA (+dxTiles)
-        val dxTiles = -refX.toFloat() / mmOdomPxPerTile
-        val dyTiles = -refY.toFloat() / mmOdomPxPerTile
-        return PointF(dxTiles, dyTiles)
+        // Cenário foi para a esquerda/cima (ref < 0)  => personagem andou para direita/baixo (+)
+        val tileSize = screenH * 0.105f
+        val pxX = -refX.toFloat() * regionW / gw
+        val pxY = -refY.toFloat() * regionH / gh
+        return PointF(pxX / tileSize, pxY / tileSize)
     }
 
     fun getTouchpadTarget(dir: String, screenW: Int, screenH: Int): PointF {
@@ -936,8 +977,10 @@ class BestiaryEngine(
                 val prev = prevOdomGrid
                 if (prev != null && hasLivePos) {
                     val disp = estimateTileDisplacement(prev, curOdom, frame.width, frame.height)
-                    livePosX += disp.x
-                    livePosY += disp.y
+                    if (abs(disp.x) <= 6f && abs(disp.y) <= 6f) {
+                        livePosX += disp.x
+                        livePosY += disp.y
+                    }
                 }
                 prevOdomGrid = curOdom
             }
@@ -1633,6 +1676,7 @@ class BestiaryEngine(
         wpTotalStartedAt = now
         wpNotFoundCount = 0
         wpStuckFrames = 0
+        wpStuckTotal = 0
         wpBestDistTiles = Float.MAX_VALUE
     }
 
@@ -1648,6 +1692,7 @@ class BestiaryEngine(
         wpStartedAt = now
         wpTotalStartedAt = now
         wpStuckFrames = 0
+        wpStuckTotal = 0
         wpNotFoundCount = 0
         wpBestDistTiles = Float.MAX_VALUE
         nextWpReadyTime = now + 320L
@@ -1684,6 +1729,32 @@ class BestiaryEngine(
     }
 
     /**
+     * Igual a matchFullMinimapBest, mas devolve null quando outro ponto da rota, LONGE do melhor
+     * (> 3 unidades), tem pontuação quase igual (corredor repetido => minimapa não consegue dizer onde estamos).
+     */
+    private fun matchFullMinimapUnique(
+        live12: IntArray,
+        maxMad: Float,
+        minNcc: Float
+    ): Triple<Int, Float, Float>? {
+        val best = matchFullMinimapBest(live12, activeWaypoints.indices, maxMad, minNcc) ?: return null
+        val bScore = best.second + (1f - best.third) * 14f
+        val bw = activeWaypoints[best.first]
+        for (i in activeWaypoints.indices) {
+            if (i == best.first) continue
+            val ow = activeWaypoints[i]
+            val sep = hypot((ow.wx - bw.wx).toDouble(), (ow.wy - bw.wy).toDouble())
+            if (sep < 3.0) continue
+            val (mad, ncc) = compareFullMinimap12(live12, ow.tpl)
+            if (mad <= maxMad && ncc >= minNcc) {
+                val sc = mad + (1f - ncc) * 14f
+                if (sc - bScore < 2.5f) return null
+            }
+        }
+        return best
+    }
+
+    /**
      * Navegação Híbrida v42 (Odometria de Tela + Âncoras do Minimapa Inteiro 12x12):
      * - Funciona em 100% dos biomas, cavernas, neve, areia, corredores idênticos e grama lisa.
      * - Nunca confunde corredores parecidos (usa o minimapa inteiro 12x12 como âncora).
@@ -1716,7 +1787,7 @@ class BestiaryEngine(
         if (!wpInitialized) {
             wpInitialized = true
             val bestVisual = if (live12 != null) {
-                matchFullMinimapBest(live12, activeWaypoints.indices, maxMad = 22f, minNcc = 0.50f)
+                matchFullMinimapUnique(live12, maxMad = 22f, minNcc = 0.50f)
             } else null
 
             if (bestVisual != null) {
@@ -1791,10 +1862,16 @@ class BestiaryEngine(
         if (wpTotalStartedAt == 0L) wpTotalStartedAt = now
 
         // 2) CORREÇÃO DE ÂNCORA PELO MINIMAPA INTEIRO (zera drift sem nunca pular o WP da curva!)
-        if (live12 != null) {
+        // v46: só vale se a odometria também diz que o ponto está PERTO (corredores iguais enganavam o minimapa
+        // e o bot dava "✓" sem ter andado).
+        val preDist = hypot(
+            (activeWaypoints[idx].wx - livePosX).toDouble(),
+            (activeWaypoints[idx].wy - livePosY).toDouble()
+        ).toFloat()
+        if (live12 != null && preDist <= 3.2f) {
             val targetWp = activeWaypoints[idx]
             val (tMad, tNcc) = compareFullMinimap12(live12, targetWp.tpl)
-            if (tMad < 11.5f && tNcc >= 0.72f) {
+            if (tMad < 9.5f && tNcc >= 0.80f) {
                 livePosX = targetWp.wx
                 livePosY = targetWp.wy
                 advanceWaypoint(now)
@@ -1810,12 +1887,15 @@ class BestiaryEngine(
         val distTiles = hypot(dx.toDouble(), dy.toDouble()).toFloat()
 
         // 3) CHEGOU NO PONTO POR COORDENADA (tolerância ~1,25 quadrado)
-        if (distTiles <= 1.25f) {
+        if (distTiles <= 1.6f) {
             advanceWaypoint(now)
             nextWpReadyTime = now + 180L
             onStatusChanged("WP ${idx + 1}/$n ✓ → WP ${currentWpIndex + 1} (${dirTag()})")
             return
         }
+
+        fun f1(v: Float): String = (Math.round(v * 10f) / 10f).toString()
+        val dbg = " d${f1(distTiles)} (${f1(livePosX)},${f1(livePosY)})>(${f1(wp.wx)},${f1(wp.wy)})"
 
         // Progresso real: diminuiu a distância em tiles até o ponto
         if (distTiles < wpBestDistTiles - 0.35f) {
@@ -1828,7 +1908,11 @@ class BestiaryEngine(
             if (live12 != null && now - lastWpFullScanTime >= 2000L) {
                 lastWpFullScanTime = now
                 val resync = matchFullMinimapBest(live12, activeWaypoints.indices, maxMad = 18f, minNcc = 0.60f)
-                if (resync != null) {
+                val resyncOk = resync != null && hypot(
+                    (activeWaypoints[resync.first].wx - livePosX).toDouble(),
+                    (activeWaypoints[resync.first].wy - livePosY).toDouble()
+                ) <= 6.0
+                if (resync != null && resyncOk) {
                     val rIdx = resync.first
                     livePosX = activeWaypoints[rIdx].wx
                     livePosY = activeWaypoints[rIdx].wy
@@ -1840,11 +1924,11 @@ class BestiaryEngine(
                 }
             }
             advanceWaypoint(now)
-            onStatusChanged("WP ${idx + 1} pulado → WP ${currentWpIndex + 1} (${dirTag()})")
+            onStatusChanged("WP ${idx + 1} pulado$dbg → WP ${currentWpIndex + 1} (${dirTag()})")
             return
         }
 
-        if (!cameraMoved) wpStuckFrames++ else wpStuckFrames = 0
+        if (!cameraMoved) wpStuckFrames++ else { wpStuckFrames = 0; wpStuckTotal = 0 }
 
         val ux = dx / distTiles.coerceAtLeast(0.01f)
         val uy = dy / distTiles.coerceAtLeast(0.01f)
@@ -1856,9 +1940,9 @@ class BestiaryEngine(
             else -> "⬆"
         }
 
-        // 4) NAVEGAÇÃO UNIVERSAL v46 (Direção primeiro, Distância depois — vira esquinas em "T" sem andar pra trás!)
+        // 4) NAVEGAÇÃO UNIVERSAL v45 (verifica piso no destino E no meio do caminho + movimento em "L" em corredores)
         val floorPalette = sampleCurrentFloorColors(frame, charX, charY, tileSize)
-        val baseStep = distTiles.coerceIn(1.1f, 3.4f)
+        val baseStep = distTiles.coerceIn(1.0f, 2.6f)
 
         fun isClearWalkLine(tx: Float, ty: Float): Boolean {
             if (isInsideUiExclusion(tx, ty, w, h)) return false
@@ -1876,20 +1960,34 @@ class BestiaryEngine(
         val minorDirX = if (abs(ux) >= abs(uy)) 0f else (if (ux >= 0f) 1f else -1f)
         val minorDirY = if (abs(ux) >= abs(uy)) (if (uy >= 0f) 1f else -1f) else 0f
 
-        // Se travou por 2+ frames (ex.: monstro passou na frente ou quina):
-        // Tenta 1 passo curto no eixo secundário para entrar no corredor, depois D-Pad e reseta.
+        // Se travou por 2+ frames (ex.: monstro passou na frente ou quina de parede):
+        // Alterna entre D-Pad no eixo principal, eixo secundário e reset para SEMPRE voltar a tentar reto!
         if (wpStuckFrames >= 2) {
-            if (wpStuckFrames == 2 && (minorDirX != 0f || minorDirY != 0f)) {
-                val tx = (charX + minorDirX * tileSize * 1.25f).coerceIn(w * 0.14f, w * 0.84f)
-                val ty = (charY + minorDirY * tileSize * 1.25f).coerceIn(h * 0.14f, h * 0.78f)
-                if (isClearWalkLine(tx, ty)) {
-                    tapMap(now, tx, ty, jitter = 2f)
-                    nextWpReadyTime = now + 700L
-                    onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): alinhando $arrow")
-                    return
+            wpStuckTotal++
+            // Andou várias vezes em direção ao ponto e a câmera não mexeu: é parede/fim do corredor.
+            // Se a odometria diz que já está perto, conta como chegada em vez de ficar travado.
+            if (wpStuckTotal >= 5 && distTiles <= 3.5f) {
+                wpStuckTotal = 0
+                advanceWaypoint(now)
+                nextWpReadyTime = now + 180L
+                onStatusChanged("WP ${idx + 1}/$n ✓ (parede)$dbg → WP ${currentWpIndex + 1} (${dirTag()})")
+                return
+            }
+            if (wpStuckFrames == 2) {
+                // Tentativa 1 de destravar: passo curto no eixo secundário (ex.: alinhar com a entrada do corredor)
+                if (minorDirX != 0f || minorDirY != 0f) {
+                    val tx = (charX + minorDirX * tileSize * 1.35f).coerceIn(w * 0.14f, w * 0.84f)
+                    val ty = (charY + minorDirY * tileSize * 1.35f).coerceIn(h * 0.14f, h * 0.78f)
+                    if (isClearWalkLine(tx, ty)) {
+                        tapMap(now, tx, ty, jitter = 2f)
+                        nextWpReadyTime = now + 720L
+                        onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): alinhando $arrow$dbg")
+                        return
+                    }
                 }
             }
 
+            // Tentativa 2+: usa o D-Pad calibrado (centro 0.125w, 0.770h) e reseta wpStuckFrames após 4
             val dir = when {
                 wpStuckFrames == 3 && (minorDirX != 0f || minorDirY != 0f) -> {
                     if (minorDirX != 0f) { if (minorDirX > 0f) "R" else "L" } else { if (minorDirY > 0f) "D" else "U" }
@@ -1901,41 +1999,41 @@ class BestiaryEngine(
             val pt = getTouchpadTarget(dir, w, h)
             onTap(pt.x, pt.y, 440L)
             lastTapTime = now
-            nextWpReadyTime = now + 660L
+            nextWpReadyTime = now + 680L
+            // Reseta após 4 para nunca ficar preso para sempre em modo contornando!
             if (wpStuckFrames >= 4) wpStuckFrames = 0
-            onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): $arrow (pad)")
+            onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): $arrow (pad)$dbg")
             return
         }
 
-        // Tier 1: DIREÇÃO primeiro, DISTÂNCIA depois (nunca anda para trás em -minorDir!)
-        // Em cruzamentos "T", se 2,5 tiles à direita bate na parede oposta, testa 1,2 tile à direita e entra na curva!
+        // Tier 1: Tenta primeiro em linha reta (0°), depois eixos puros em "L" (X ou Y), depois ângulos suaves —
+        // sempre exigindo piso livre NO DESTINO e NO MEIO DO CAMINHO (zero cliques em paredes!)
         val candidateDirs = arrayOf(
             Pair(ux, uy),
             Pair(majorDirX, majorDirY),
             Pair(minorDirX, minorDirY),
             Pair(ux * 0.92f - uy * 0.38f, ux * 0.38f + uy * 0.92f),
-            Pair(ux * 0.92f + uy * 0.38f, -ux * 0.38f + uy * 0.92f)
+            Pair(ux * 0.92f + uy * 0.38f, -ux * 0.38f + uy * 0.92f),
+            Pair(-minorDirX, -minorDirY)
         )
-        val stepCandidates = floatArrayOf(baseStep, baseStep.coerceAtMost(2.0f), 1.15f)
+        val scales = if (baseStep > 1.6f) floatArrayOf(1.0f, 0.60f) else floatArrayOf(1.0f)
 
-        for ((rx, ry) in candidateDirs) {
-            if (rx == 0f && ry == 0f) continue
-            var lastTried = -1f
-            for (curStep in stepCandidates) {
-                if (abs(curStep - lastTried) < 0.25f) continue
-                lastTried = curStep
+        for (sc in scales) {
+            val curStep = (baseStep * sc).coerceAtLeast(1.05f)
+            for ((rx, ry) in candidateDirs) {
+                if (rx == 0f && ry == 0f) continue
                 val tx = (charX + rx * tileSize * curStep).coerceIn(w * 0.14f, w * 0.84f)
                 val ty = (charY + ry * tileSize * curStep).coerceIn(h * 0.14f, h * 0.78f)
                 if (isClearWalkLine(tx, ty)) {
                     tapMap(now, tx, ty, jitter = 3f)
-                    nextWpReadyTime = now + 720L
-                    onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): $arrow")
+                    nextWpReadyTime = now + 760L
+                    onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): $arrow$dbg")
                     return
                 }
             }
         }
 
-        // Tier 2: Se nenhum ângulo frontal/L teve chão livre (ex.: HUD cobrindo ou transição de piso), usa D-Pad
+        // Tier 2: Se não houve linha de chão livre (ex.: transição de piso/ponte ou HUD cobrindo), usa D-Pad
         val dir = if (majorDirX != 0f) {
             if (majorDirX > 0f) "R" else "L"
         } else {
@@ -1945,7 +2043,7 @@ class BestiaryEngine(
         onTap(pt.x, pt.y, 400L)
         lastTapTime = now
         nextWpReadyTime = now + 660L
-        onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): $arrow (pad)")
+        onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): $arrow (pad)$dbg")
     }
 
     /**

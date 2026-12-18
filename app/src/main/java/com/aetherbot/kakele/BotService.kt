@@ -96,6 +96,7 @@ class BotService : AccessibilityService() {
     private var currentTab = "atk"
     private var savedHunts = JSONObject()
     private val draftWaypoints = mutableListOf<JSONObject>()
+    private var wpReverse = false   // Loop inverso (N→1→N)
     private var suppressSpinnerEvent = false
     private var lastSelectedSpinnerPos = -1
 
@@ -339,6 +340,7 @@ class BotService : AccessibilityService() {
         engine.lowHpAlertThreshold = prefs.getInt("low_hp_alert_thr", 30)
         engine.isLowHpAlertEnabled = prefs.getBoolean("low_hp_alert_on", false)
         engine.waypointPingPong = prefs.getBoolean("wp_ping_pong", true)
+        wpReverse = prefs.getBoolean("wp_reverse", false)
 
         val keys = arrayOf("hurBtn", "atkSBtn", "chaseBtn", "attackBtn", "healSpellBtn", "hpPotBtn", "mpPotBtn")
         for (k in keys) {
@@ -554,7 +556,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v46"
+            text = "⠿ v45"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1097,7 +1099,7 @@ class BotService : AccessibilityService() {
         btnRow.addView(clearBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         col.addView(btnRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
 
-        val initModeLabel = if (engine.waypointPingPong) "Rota: Vai-e-Volta ⇄" else "Rota: Loop ↻"
+        val initModeLabel = wpModeLabel()
         wpModeBtn = makeActionBtn(ctx, initModeLabel, "#334155") { toggleWaypointModeAction() }
         col.addView(wpModeBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) })
 
@@ -1453,12 +1455,36 @@ class BotService : AccessibilityService() {
         setStatusText("Hunt removida")
     }
 
+    private fun wpModeLabel(): String = when {
+        engine.waypointPingPong -> "Rota: Vai-e-Volta ⇄"
+        wpReverse -> "Rota: Loop inverso ↺"
+        else -> "Rota: Loop ↻"
+    }
+
+    // Alterna: Vai-e-Volta ⇄  →  Loop ↻ (1→N→1)  →  Loop inverso ↺ (N→1→N)  →  ...
     private fun toggleWaypointModeAction() {
-        engine.waypointPingPong = !engine.waypointPingPong
+        if (engine.waypointPingPong) {
+            engine.waypointPingPong = false
+            wpReverse = false
+        } else if (!wpReverse) {
+            wpReverse = true
+        } else {
+            wpReverse = false
+            engine.waypointPingPong = true
+        }
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().putBoolean("wp_ping_pong", engine.waypointPingPong).apply()
-        wpModeBtn?.text = if (engine.waypointPingPong) "Rota: Vai-e-Volta ⇄" else "Rota: Loop ↻"
-        setStatusText(if (engine.waypointPingPong) "Modo Vai-e-Volta (1↔N) ativo" else "Modo Loop (1→N→1) ativo")
+        prefs.edit()
+            .putBoolean("wp_ping_pong", engine.waypointPingPong)
+            .putBoolean("wp_reverse", wpReverse)
+            .apply()
+        wpModeBtn?.text = wpModeLabel()
+        setStatusText(
+            when {
+                engine.waypointPingPong -> "Modo Vai-e-Volta (1↔N) ativo"
+                wpReverse -> "Modo Loop inverso (N→1→N): religue os Waypoints"
+                else -> "Modo Loop (1→N→1): religue os Waypoints"
+            }
+        )
     }
 
     private fun toggleWaypointsAction() {
@@ -1489,6 +1515,7 @@ class BotService : AccessibilityService() {
                 setStatusText("Hunt antiga! Regrave com ⏺ Gravar Rota")
                 return
             }
+            if (wpReverse && !engine.waypointPingPong) list.reverse()
             autoUnpauseIfNeeded()
             engine.loadMinimapWaypoints(list)
             engine.setWaypointsEnabled(true)
@@ -1626,7 +1653,7 @@ class BotService : AccessibilityService() {
 
                                         // Só grava novo ponto quando a odometria do minimapa confirmar deslocamento real (>= 2,5 tiles)!
                                         // Nunca grava pontos duplicados na mesma coordenada (evita quebrar a direção de volta).
-                                        if (full12 != null && (isFirst || distFromLast >= 2.5f || (mmChanged && distFromLast >= 1.6f))) {
+                                        if (full12 != null && (isFirst || distFromLast >= 2.0f || (mmChanged && distFromLast >= 1.4f))) {
                                             lastSavedRecX = recPosX
                                             lastSavedRecY = recPosY
                                             lastSavedFull12 = full12
