@@ -1322,37 +1322,42 @@ class BestiaryEngine(
             }
         }
 
-        // Passada 4 (v82): Quando o fundo atrás do texto é muito claro/cinza (ex.: 204,167,0),
-        // isola o CONTORNO PRETO das letras brancas (pixels escuros colados em pixels claros).
+        // Passada 4 (v85): Isola pixels claros que tenham contraste local forte com o contorno preto do Kakele,
+        // resolvendo casos em que metade do texto (ex.: "201,16") cai sobre piso branco/cinza e só "4,0" lê.
         if (parsed == null) {
-            val darkOutlineMask = IntArray(rw * rh) { Color.WHITE }
+            val adaptiveMask = IntArray(rw * rh) { Color.WHITE }
+            val luma = IntArray(rw * rh)
+            for (i in 0 until rw * rh) {
+                val p = pixels[i]
+                val r = (p shr 16) and 0xFF
+                val g = (p shr 8) and 0xFF
+                val b = p and 0xFF
+                luma[i] = (r + g + b) / 3
+            }
             for (y in 0 until rh) {
                 val rowOff = y * rw
                 for (x in 0 until rw) {
-                    if (isDark[rowOff + x]) {
-                        var nearBright = false
-                        val y0 = (y - 1).coerceAtLeast(0)
-                        val y1 = (y + 1).coerceAtMost(rh - 1)
-                        val x0 = (x - 1).coerceAtLeast(0)
-                        val x1 = (x + 1).coerceAtMost(rw - 1)
-                        loop2@ for (ny in y0..y1) {
-                            val nOff = ny * rw
-                            for (nx in x0..x1) {
-                                val p2 = pixels[nOff + nx]
-                                val r2 = (p2 shr 16) and 0xFF
-                                val g2 = (p2 shr 8) and 0xFF
-                                val b2 = p2 and 0xFF
-                                if (minOf(r2, g2, b2) >= 180) {
-                                    nearBright = true
-                                    break@loop2
-                                }
-                            }
+                    val c = luma[rowOff + x]
+                    if (c < 175) continue
+                    var minNeighbor = 255
+                    val y0 = (y - 2).coerceAtLeast(0)
+                    val y1 = (y + 2).coerceAtMost(rh - 1)
+                    val x0 = (x - 2).coerceAtLeast(0)
+                    val x1 = (x + 2).coerceAtMost(rw - 1)
+                    for (ny in y0..y1) {
+                        val nOff = ny * rw
+                        for (nx in x0..x1) {
+                            val v = luma[nOff + nx]
+                            if (v < minNeighbor) minNeighbor = v
                         }
-                        if (nearBright) darkOutlineMask[rowOff + x] = Color.BLACK
+                    }
+                    // Pixel do texto é branco e está colado no contorno preto (diferença >= 95)
+                    if (minNeighbor <= 115 && (c - minNeighbor) >= 95) {
+                        adaptiveMask[rowOff + x] = Color.BLACK
                     }
                 }
             }
-            val raw4 = runSmoothMask(darkOutlineMask)
+            val raw4 = runSmoothMask(adaptiveMask)
             if (raw4.isNotEmpty()) {
                 cleanText = raw4
                 parsed = parseWorldCoordMlKit(raw4)
@@ -2397,8 +2402,9 @@ class BestiaryEngine(
         if (resolved == null) {
             ocrMissStreak++
             val prev = lastValidCoord
-            // Se já estava andando e o OCR falhou 2x seguidas num piso claro/difícil, dá 1 passo firme (140ms)
-            // na direção do waypoint (sem limite de 8s!) para deslocar o fundo do Mapa e destravar a leitura.
+            // Se já estava andando e o OCR falhou 2x seguidas num piso claro/difícil:
+            // se já estava a <= 1.5 SQM do waypoint, avança para o próximo WP (evita loop L <-> R);
+            // caso contrário, dá 1 passo curto (60ms) para deslocar o fundo do Mapa sem pular 3 SQMs.
             if (wpInitialized && ocrMissStreak >= 2 && prev != null &&
                 !lastOcrRawDebug.startsWith("chk:")
             ) {
@@ -2406,16 +2412,26 @@ class BestiaryEngine(
                 val wp = activeWaypoints[idx]
                 val dx = wp.wx - prev.x.toFloat()
                 val dy = wp.wy - prev.y.toFloat()
+                val prevDist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+
+                if (prevDist <= 1.5f && n > 1) {
+                    advanceWaypoint(now)
+                    ocrMissStreak = 0
+                    nextWpReadyTime = now + 120L
+                    onStatusChanged("WP ${idx + 1}/$n (piso OCR) → WP ${currentWpIndex + 1}")
+                    return
+                }
+
                 val dir = if (abs(dx) >= abs(dy)) {
                     if (dx >= 0f) "R" else "L"
                 } else {
                     if (dy >= 0f) "D" else "U"
                 }
                 val pt = getTouchpadTarget(dir, frame.width, frame.height)
-                onTap(pt.x, pt.y, 140L)
+                onTap(pt.x, pt.y, 60L)
                 lastTapTime = now
                 ocrMissStreak = 0
-                nextWpReadyTime = now + 360L
+                nextWpReadyTime = now + 320L
                 onStatusChanged("WP ${idx + 1}/$n destravando OCR ($dir)")
                 return
             }
