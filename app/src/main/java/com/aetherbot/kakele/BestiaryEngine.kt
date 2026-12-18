@@ -1086,7 +1086,7 @@ class BestiaryEngine(
                         val cLeft = (wLeft + (ww * 0.030f).toInt()).coerceIn(0, w - 1)
                         val cRight = (wRight - (ww * 0.020f).toInt()).coerceIn(cLeft + 10, w - 1)
                         val cTop = (wTop + (wh * 0.065f).toInt()).coerceIn(0, h - 1)
-                        val cBot = (wBot - (wh * 0.088f).toInt()).coerceIn(cTop + 10, h - 1)
+                        val cBot = (wBot - (wh * 0.118f).toInt()).coerceIn(cTop + 10, h - 1)
                         bestRect = MapaRect(cLeft, cTop, cRight, cBot, wLeft, wTop, wRight, wBot)
                     }
                 }
@@ -1112,10 +1112,10 @@ class BestiaryEngine(
         val ch = rect.height
         if (cw < 80 || ch < 80) return null
 
-        val rx0 = (rect.cRight - (cw * 0.46f).toInt()).coerceIn(0, frame.width - 2)
-        val rx1 = (rect.winRight - 2).coerceIn(rx0 + 10, frame.width - 1)
-        val ry0 = (rect.cBot - (ch * 0.15f).toInt()).coerceIn(0, frame.height - 2)
-        val ry1 = (rect.cBot + (ch * 0.03f).toInt()).coerceIn(ry0 + 5, frame.height - 1)
+        val rx0 = (rect.cRight - (cw * 0.42f).toInt()).coerceIn(0, frame.width - 2)
+        val rx1 = (rect.cRight - 1).coerceIn(rx0 + 10, frame.width - 1)
+        val ry0 = (rect.cBot - (ch * 0.11f).toInt()).coerceIn(0, frame.height - 2)
+        val ry1 = (rect.cBot - 1).coerceIn(ry0 + 5, frame.height - 1)
         val rw = rx1 - rx0 + 1
         val rh = ry1 - ry0 + 1
         if (rw < 16 || rh < 5) return null
@@ -1251,7 +1251,7 @@ class BestiaryEngine(
             val bw = b - a + 1
 
             // Vírgula: pequena e posicionada na metade inferior da linha de texto
-            if (bh <= maxOf(2, (textH * 0.48f).toInt()) && (yMin - bandTop) >= (textH * 0.42f).toInt()) {
+            if (bh <= maxOf(2, (textH * 0.54f).toInt()) && (yMin - bandTop) >= (textH * 0.40f).toInt()) {
                 sb.append(',')
                 continue
             }
