@@ -1192,58 +1192,75 @@ class BestiaryEngine(
         var cleanText = ""
         var parsed: WorldCoord? = null
 
-        // Passada 1: recorte colorido 3x original (lê melhor sobre piso de madeira/telhado claro)
-        var crop: Bitmap? = null
-        var scaled: Bitmap? = null
-        try {
-            crop = Bitmap.createBitmap(frame, rx0, ry0, rw, rh)
-            scaled = Bitmap.createScaledBitmap(crop, rw * 3, rh * 3, true)
-            cleanText = runMlKitOnBitmap(scaled)
-            parsed = parseWorldCoordMlKit(cleanText)
-        } finally {
-            scaled?.recycle()
-            crop?.recycle()
-        }
+        val pixels = IntArray(rw * rh)
+        frame.getPixels(pixels, 0, rw, rx0, ry0, rw, rh)
 
-        // Passada 2 (fallback): máscara de alto contraste (texto PRETO em fundo BRANCO) para grama/fundo escuro
-        if (parsed == null) {
-            val pixels = IntArray(rw * rh)
-            frame.getPixels(pixels, 0, rw, rx0, ry0, rw, rh)
+        fun runMaskPass(minChannel: Int, maxSat: Int): String {
             val maskPixels = IntArray(rw * rh)
             for (i in 0 until rw * rh) {
                 val p = pixels[i]
                 val r = (p shr 16) and 0xFF
                 val g = (p shr 8) and 0xFF
                 val b = p and 0xFF
-                val lum = (r + g + b) / 3
                 val minC = minOf(r, g, b)
-                val sat = maxOf(r, g, b) - minC
-                // Aceita pixels brancos mesmo com leve contaminação azul/verde (ex.: texto sobre água azul ou grama)
-                val isTextPixel = (lum >= 170 && sat <= 72) || (minC >= 158)
-                maskPixels[i] = if (isTextPixel) Color.BLACK else Color.WHITE
+                val maxC = maxOf(r, g, b)
+                val sat = maxC - minC
+                // Apenas branco puro do texto (X,Y,Z) vira PRETO; água azul/ciano, grama, telhado e piso cinza viram BRANCO
+                maskPixels[i] = if (minC >= minChannel && sat <= maxSat) Color.BLACK else Color.WHITE
             }
             var maskBmp: Bitmap? = null
             var maskScaled: Bitmap? = null
             var paddedBmp: Bitmap? = null
-            try {
+            return try {
                 maskBmp = Bitmap.createBitmap(maskPixels, rw, rh, Bitmap.Config.ARGB_8888)
                 val sw = rw * 4
                 val sh = rh * 4
-                maskScaled = Bitmap.createScaledBitmap(maskBmp, sw, sh, true)
-                val pad = 16
+                // filter=false preserva a nitidez pixel-art da fonte do Kakele sem borrar as bordas
+                maskScaled = Bitmap.createScaledBitmap(maskBmp, sw, sh, false)
+                val pad = 18
                 paddedBmp = Bitmap.createBitmap(sw + pad * 2, sh + pad * 2, Bitmap.Config.ARGB_8888)
                 val canvas = Canvas(paddedBmp)
                 canvas.drawColor(Color.WHITE)
                 canvas.drawBitmap(maskScaled, pad.toFloat(), pad.toFloat(), null)
-                val raw2 = runMlKitOnBitmap(paddedBmp)
-                if (raw2.isNotEmpty()) {
-                    cleanText = raw2
-                    parsed = parseWorldCoordMlKit(raw2)
-                }
+                runMlKitOnBitmap(paddedBmp)
             } finally {
                 paddedBmp?.recycle()
                 maskScaled?.recycle()
                 maskBmp?.recycle()
+            }
+        }
+
+        // Passada 1: Máscara Branco Puro (minC >= 215, sat <= 35) — elimina 100% da água azul/rio/mar e pisos claros
+        val raw1 = runMaskPass(215, 35)
+        if (raw1.isNotEmpty()) {
+            cleanText = raw1
+            parsed = parseWorldCoordMlKit(raw1)
+        }
+
+        // Passada 2: Máscara Branco Suave (minC >= 190, sat <= 42) — cobre leve suavização da fonte
+        if (parsed == null) {
+            val raw2 = runMaskPass(190, 42)
+            if (raw2.isNotEmpty()) {
+                cleanText = raw2
+                parsed = parseWorldCoordMlKit(raw2)
+            }
+        }
+
+        // Passada 3 (fallback): recorte colorido 3x original
+        if (parsed == null) {
+            var crop: Bitmap? = null
+            var scaled: Bitmap? = null
+            try {
+                crop = Bitmap.createBitmap(frame, rx0, ry0, rw, rh)
+                scaled = Bitmap.createScaledBitmap(crop, rw * 3, rh * 3, true)
+                val raw3 = runMlKitOnBitmap(scaled)
+                if (raw3.isNotEmpty()) {
+                    cleanText = raw3
+                    parsed = parseWorldCoordMlKit(raw3)
+                }
+            } finally {
+                scaled?.recycle()
+                crop?.recycle()
             }
         }
 
