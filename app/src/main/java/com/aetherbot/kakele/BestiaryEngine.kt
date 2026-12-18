@@ -212,7 +212,6 @@ class BestiaryEngine(
     private var wpStartedAt = 0L
     private var wpNotFoundCount = 0
     private var wpStuckFrames = 0
-    private var wpRetry = 0       // novas tentativas no mesmo WP antes de pular
     private var wpStuckTotal = 0   // tentativas seguidas de andar sem a câmera mexer (parede = chegou)
     private var wpInitialized = false
     private val mmFullGrid = 12
@@ -2247,7 +2246,6 @@ class BestiaryEngine(
         wpNotFoundCount = 0
         wpStuckFrames = 0
         wpStuckTotal = 0
-        wpRetry = 0
         wpBestDistTiles = Float.MAX_VALUE
     }
 
@@ -2401,51 +2399,6 @@ class BestiaryEngine(
         return PointF(rect.centerX, rect.centerY)
     }
 
-    private fun distToSegment(px: Float, py: Float, ax: Float, ay: Float, bx: Float, by: Float): Float {
-        val sx = bx - ax
-        val sy = by - ay
-        val l2 = sx * sx + sy * sy
-        if (l2 < 1e-4f) return hypot((px - ax).toDouble(), (py - ay).toDouble()).toFloat()
-        val t = (((px - ax) * sx + (py - ay) * sy) / l2).coerceIn(0f, 1f)
-        return hypot((px - (ax + t * sx)).toDouble(), (py - (ay + t * sy)).toDouble()).toFloat()
-    }
-
-    /** Entra na rota gravada pelo trecho mais próximo, no sentido gravado (inverte só ao estar na ponta final). */
-    private fun initBigMapRoute(cur: WorldCoord, now: Long) {
-        val n = activeWaypoints.size
-        var bestSeg = -1
-        var bestD = Float.MAX_VALUE
-        for (i in 0 until n - 1) {
-            val a = activeWaypoints[i]
-            val b = activeWaypoints[i + 1]
-            if (a.wz != b.wz) continue
-            if (a.wz != 0 && a.wz != cur.z) continue
-            val d = distToSegment(cur.x.toFloat(), cur.y.toFloat(), a.wx, a.wy, b.wx, b.wy)
-            if (d < bestD) { bestD = d; bestSeg = i }
-        }
-        if (bestSeg < 0) {
-            // Rota de 1 ponto ou andares diferentes: usa o WP mais próximo
-            var nearIdx = 0
-            var nearDist = Float.MAX_VALUE
-            for (i in activeWaypoints.indices) {
-                val wp = activeWaypoints[i]
-                val floorPenalty = if (wp.wz != cur.z) 500f else 0f
-                val d = hypot((wp.wx - cur.x).toDouble(), (wp.wy - cur.y).toDouble()).toFloat() + floorPenalty
-                if (d < nearDist) { nearDist = d; nearIdx = i }
-            }
-            val initDir = if (waypointPingPong && n > 1 && nearIdx == n - 1) -1 else 1
-            gotoWaypoint(nearIdx, initDir, now, fromIdx = nearIdx)
-            return
-        }
-        val last = activeWaypoints[n - 1]
-        val dLast = hypot((last.wx - cur.x).toDouble(), (last.wy - cur.y).toDouble()).toFloat()
-        if (waypointPingPong && n > 1 && dLast <= 2.4f) {
-            gotoWaypoint(n - 2, -1, now, fromIdx = n - 1)
-        } else {
-            gotoWaypoint(bestSeg + 1, 1, now, fromIdx = bestSeg)
-        }
-    }
-
     private fun handleBigMapWaypointStep(frame: Bitmap, now: Long) {
         val n = activeWaypoints.size
         if (n == 0) return
@@ -2461,10 +2414,27 @@ class BestiaryEngine(
 
         fun dirTag(): String = if (wpDirection >= 0) "▶" else "◀"
 
-        // 1) Inicialização: entra na rota pelo TRECHO (segmento) mais próximo, seguindo o sentido gravado
+        // 1) Inicialização: começa no waypoint mais próximo de (cur.x, cur.y) no mesmo andar
         if (!wpInitialized) {
             wpInitialized = true
-            initBigMapRoute(cur, now)
+            var nearIdx = 0
+            var nearDist = Float.MAX_VALUE
+            for (i in activeWaypoints.indices) {
+                val wp = activeWaypoints[i]
+                val floorPenalty = if (wp.wz != cur.z) 500f else 0f
+                val d = hypot((wp.wx - cur.x).toDouble(), (wp.wy - cur.y).toDouble()).toFloat() + floorPenalty
+                if (d < nearDist) {
+                    nearDist = d
+                    nearIdx = i
+                }
+            }
+            val initDir = if (waypointPingPong && n > 1 && nearIdx == n - 1) -1 else 1
+            if (nearDist <= 2.4f && n > 1) {
+                val s = stepIndex(nearIdx, initDir)
+                gotoWaypoint(s.first, s.second, now, fromIdx = nearIdx)
+            } else {
+                gotoWaypoint(nearIdx, initDir, now, fromIdx = nearIdx)
+            }
             onStatusChanged("Mapa (${cur.x},${cur.y}) → WP ${currentWpIndex + 1}/$n (${dirTag()})")
         }
 
@@ -2477,33 +2447,8 @@ class BestiaryEngine(
         val dy = wp.wy - cur.y.toFloat()
         val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
 
-        // Trecho atual da rota gravada: prevWp -> wp (mesmo andar)
-        var tgtX = wp.wx
-        var tgtY = wp.wy
-        var passedEnd = false
-        val pi = prevWpIndex
-        if (pi in 0 until n && pi != idx) {
-            val pw = activeWaypoints[pi]
-            if (pw.wz == wp.wz) {
-                val sx = wp.wx - pw.wx
-                val sy = wp.wy - pw.wy
-                val sl = hypot(sx.toDouble(), sy.toDouble()).toFloat()
-                if (sl >= 0.5f) {
-                    val ux = sx / sl
-                    val uy = sy / sl
-                    val t = ((cur.x - pw.wx) * ux + (cur.y - pw.wy) * uy).coerceIn(0f, sl)
-                    val perp = kotlin.math.abs((cur.x - pw.wx) * uy - (cur.y - pw.wy) * ux)
-                    // Persegue um ponto da LINHA gravada no máximo 7 tiles à frente (nunca passa da esquina)
-                    val ahead = (t + 7f).coerceAtMost(sl)
-                    tgtX = pw.wx + ux * ahead
-                    tgtY = pw.wy + uy * ahead
-                    passedEnd = t >= sl - 0.6f && perp <= 2.0f
-                }
-            }
-        }
-
-        // 2) Chegou no waypoint! (esquinas: tolerância curta, para não cortar a curva)
-        if ((dist <= 1.6f || passedEnd) && (wp.wz == 0 || wp.wz == cur.z)) {
+        // 2) Chegou no waypoint!
+        if (dist <= 2.6f && (wp.wz == 0 || wp.wz == cur.z)) {
             advanceWaypoint(now)
             nextWpReadyTime = now + 220L
             onStatusChanged("WP ${idx + 1}/$n ✓ (${cur.x},${cur.y}) → WP ${currentWpIndex + 1} (${dirTag()})")
@@ -2521,15 +2466,6 @@ class BestiaryEngine(
 
         // Timeout se ficou preso > 11s no mesmo WP (ex.: andar diferente ou caminho bloqueado)
         if (now - wpStartedAt > 9500L || now - wpTotalStartedAt > 18000L) {
-            if (wpRetry < 2) {
-                wpRetry++
-                wpStartedAt = now
-                wpTotalStartedAt = now
-                wpBestDistTiles = Float.MAX_VALUE
-                wpStuckFrames = wpRetry * 2
-                onStatusChanged("WP ${idx + 1}/$n: tentando de novo ($wpRetry/2)")
-                return
-            }
             advanceWaypoint(now)
             onStatusChanged("WP ${idx + 1} pulado → WP ${currentWpIndex + 1}/$n (${dirTag()})")
             return
@@ -2557,16 +2493,8 @@ class BestiaryEngine(
             else -> 0f
         }
 
-        // Escala UNIFORME (mantém o ângulo) e arredonda para o centro do tile
-        val tdx = tgtX - cur.x.toFloat()
-        val tdy = tgtY - cur.y.toFloat()
-        val mxT = maxOf(kotlin.math.abs(tdx), kotlin.math.abs(tdy))
-        val capK = if (mxT > maxClickTiles) maxClickTiles / mxT else 1f
-        var stepDx = Math.round(tdx * capK * scaleFactor + nudgeX).toFloat()
-        var stepDy = Math.round(tdy * capK * scaleFactor + nudgeY).toFloat()
-        if (stepDx == 0f && stepDy == 0f) {
-            stepDx = if (tdx >= 0f) 1f else -1f
-        }
+        var stepDx = (dx * scaleFactor + nudgeX).coerceIn(-maxClickTiles, maxClickTiles)
+        var stepDy = (dy * scaleFactor + nudgeY).coerceIn(-maxClickTiles, maxClickTiles)
         var clickX = rect.centerX + stepDx * pxPerTile
         var clickY = rect.centerY + stepDy * pxPerTile
 
