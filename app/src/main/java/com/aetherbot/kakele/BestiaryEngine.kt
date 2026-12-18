@@ -990,6 +990,7 @@ class BestiaryEngine(
     fun resolveMapaAndCoords(frame: Bitmap, applyTemporalFilter: Boolean = true): Pair<MapaRect, WorldCoord>? {
         val fixed = getFixedMapaCanvas(frame.width, frame.height)
         val fixedCoord = readMapaCoords(frame, fixed, applyTemporalFilter)
+        if (fixedCoord == null && lastOcrRawDebug.startsWith("chk:")) return null
         if (fixedCoord != null) {
             mapaWinLeft = (fixed.winLeft - 6).coerceAtLeast(0).toFloat()
             mapaWinTop = (fixed.winTop - 6).coerceAtLeast(0).toFloat()
@@ -1405,7 +1406,7 @@ class BestiaryEngine(
                     bestDigit = d
                 }
             }
-            if (bestDigit in 0..9 && bestNcc > 0.42f) {
+            if (bestDigit in 0..9 && bestNcc > 0.36f) {
                 sb.append(bestDigit)
             } else {
                 sb.append('?')
@@ -1417,15 +1418,15 @@ class BestiaryEngine(
         val parsed = parseWorldCoord(rawStr) ?: return null
         if (!applyTemporalFilter) return parsed
 
-        // Filtro anti-glitch rigoroso (v64): rejeita qualquer salto > 7,5 tiles em < 3s (ex.: dígito 201 lido como 215)
-        // a menos que a próxima leitura confirme a mesma região (<= 3 tiles de diferença)
+        // Filtro anti-glitch equilibrado (v65): permite caminhada normal com Hur (até 14,5 tiles em < 3,5s)
+        // e rejeita saltos absurdos de 1 dígito (> 14,5 tiles), exigindo confirmação no frame seguinte
         val now = System.currentTimeMillis()
         val prev = lastValidCoord
         if (prev != null && now - lastValidCoordTime < 3500L && prev.z == parsed.z) {
             val jump = hypot((parsed.x - prev.x).toDouble(), (parsed.y - prev.y).toDouble())
-            if (jump > 7.5) {
+            if (jump > 14.5) {
                 val pend = pendingGlitchCoord
-                if (pend != null && hypot((parsed.x - pend.x).toDouble(), (parsed.y - pend.y).toDouble()) <= 3.0) {
+                if (pend != null && hypot((parsed.x - pend.x).toDouble(), (parsed.y - pend.y).toDouble()) <= 4.5) {
                     lastValidCoord = parsed
                     lastValidCoordTime = now
                     pendingGlitchCoord = null
