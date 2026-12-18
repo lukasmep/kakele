@@ -1249,14 +1249,15 @@ class BestiaryEngine(
         if (parsed == null) return null
         if (!applyTemporalFilter) return parsed
 
-        // Filtro anti-glitch: permite caminhada normal com Hur (até 14,5 tiles em < 3,5s)
+        // Filtro anti-glitch rigoroso para D-Pad (v75):
+        // Andando no D-Pad o boneco nunca salta > 4,5 tiles em < 2,5s (bloqueia erros de 1 dígito como 212 -> 203!)
         val now = System.currentTimeMillis()
         val prev = lastValidCoord
-        if (prev != null && now - lastValidCoordTime < 3500L && prev.z == parsed.z) {
+        if (prev != null && now - lastValidCoordTime < 2500L && prev.z == parsed.z) {
             val jump = hypot((parsed.x - prev.x).toDouble(), (parsed.y - prev.y).toDouble())
-            if (jump > 14.5) {
+            if (jump > 4.5) {
                 val pend = pendingGlitchCoord
-                if (pend != null && hypot((parsed.x - pend.x).toDouble(), (parsed.y - pend.y).toDouble()) <= 4.5) {
+                if (pend != null && hypot((parsed.x - pend.x).toDouble(), (parsed.y - pend.y).toDouble()) <= 2.5) {
                     lastValidCoord = parsed
                     lastValidCoordTime = now
                     pendingGlitchCoord = null
@@ -2277,7 +2278,7 @@ class BestiaryEngine(
                 }
             }
             val initDir = if (waypointPingPong && n > 1 && nearIdx == n - 1) -1 else 1
-            if (nearDist <= 1.05f && n > 1) {
+            if (nearDist <= 0.5f && n > 1) {
                 val s = stepIndex(nearIdx, initDir)
                 gotoWaypoint(s.first, s.second, now, fromIdx = nearIdx)
             } else {
@@ -2298,7 +2299,7 @@ class BestiaryEngine(
         // 2) Chegou no waypoint!
         // As coordenadas globais são inteiras; só considera chegada quando está no tile
         // gravado (tolerância sub-tile), evitando avançar quando ainda falta metade do trecho.
-        if (dist <= 1.05f && (wp.wz == 0 || wp.wz == cur.z)) {
+        if (dist <= 0.5f && (wp.wz == 0 || wp.wz == cur.z)) {
             advanceWaypoint(now)
             nextWpReadyTime = now + 220L
             onStatusChanged("WP ${idx + 1}/$n ✓ (${cur.x},${cur.y}) → WP ${currentWpIndex + 1} (${dirTag()})")
@@ -2336,8 +2337,8 @@ class BestiaryEngine(
         val pt = getTouchpadTarget(dir, frame.width, frame.height)
         val holdMs = when {
             dist > 5.0f -> 260L
-            dist > 2.5f -> 130L
-            else -> 55L
+            dist > 2.5f -> 140L
+            else -> 80L
         }
         val waitMs = when {
             dist > 5.0f -> 420L
