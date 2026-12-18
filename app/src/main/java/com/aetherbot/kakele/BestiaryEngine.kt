@@ -223,6 +223,9 @@ class BestiaryEngine(
     private var lastDpadCoordY = Int.MIN_VALUE
     private var sameCoordHits = 0
     private var ocrMissStreak = 0
+    private var routeValidated = false
+    private var routeVisitedCount = 0
+    private var routeCleanLap = true
     private var wpStuckTotal = 0   // tentativas seguidas de andar sem a câmera mexer (parede = chegou)
     private var wpInitialized = false
     private val mmFullGrid = 12
@@ -674,6 +677,9 @@ class BestiaryEngine(
         wpDirection = 1
         wpBestDistTiles = Float.MAX_VALUE
         wpTotalStartedAt = wpStartedAt
+        routeValidated = false
+        routeVisitedCount = 0
+        routeCleanLap = true
         if (enabled) {
             if (activeWaypoints.isEmpty()) {
                 waypointsEnabledFlag = false
@@ -1313,6 +1319,43 @@ class BestiaryEngine(
             if (raw3.isNotEmpty()) {
                 cleanText = raw3
                 parsed = parseWorldCoordMlKit(raw3)
+            }
+        }
+
+        // Passada 4 (v82): Quando o fundo atrás do texto é muito claro/cinza (ex.: 204,167,0),
+        // isola o CONTORNO PRETO das letras brancas (pixels escuros colados em pixels claros).
+        if (parsed == null) {
+            val darkOutlineMask = IntArray(rw * rh) { Color.WHITE }
+            for (y in 0 until rh) {
+                val rowOff = y * rw
+                for (x in 0 until rw) {
+                    if (isDark[rowOff + x]) {
+                        var nearBright = false
+                        val y0 = (y - 1).coerceAtLeast(0)
+                        val y1 = (y + 1).coerceAtMost(rh - 1)
+                        val x0 = (x - 1).coerceAtLeast(0)
+                        val x1 = (x + 1).coerceAtMost(rw - 1)
+                        loop2@ for (ny in y0..y1) {
+                            val nOff = ny * rw
+                            for (nx in x0..x1) {
+                                val p2 = pixels[nOff + nx]
+                                val r2 = (p2 shr 16) and 0xFF
+                                val g2 = (p2 shr 8) and 0xFF
+                                val b2 = p2 and 0xFF
+                                if (minOf(r2, g2, b2) >= 180) {
+                                    nearBright = true
+                                    break@loop2
+                                }
+                            }
+                        }
+                        if (nearBright) darkOutlineMask[rowOff + x] = Color.BLACK
+                    }
+                }
+            }
+            val raw4 = runSmoothMask(darkOutlineMask)
+            if (raw4.isNotEmpty()) {
+                cleanText = raw4
+                parsed = parseWorldCoordMlKit(raw4)
             }
         }
 
@@ -2354,10 +2397,10 @@ class BestiaryEngine(
         if (resolved == null) {
             ocrMissStreak++
             val prev = lastValidCoord
-            // Se já estava andando e o OCR falhou 2x seguidas num piso difícil, dá 1 passo curto (80ms)
-            // na direção do waypoint para deslocar o fundo do Mapa e destravar a leitura na hora!
+            // Se já estava andando e o OCR falhou 2x seguidas num piso claro/difícil, dá 1 passo firme (140ms)
+            // na direção do waypoint (sem limite de 8s!) para deslocar o fundo do Mapa e destravar a leitura.
             if (wpInitialized && ocrMissStreak >= 2 && prev != null &&
-                now - lastValidCoordTime < 8000L && !lastOcrRawDebug.startsWith("chk:")
+                !lastOcrRawDebug.startsWith("chk:")
             ) {
                 val idx = currentWpIndex % n
                 val wp = activeWaypoints[idx]
@@ -2369,15 +2412,21 @@ class BestiaryEngine(
                     if (dy >= 0f) "D" else "U"
                 }
                 val pt = getTouchpadTarget(dir, frame.width, frame.height)
-                onTap(pt.x, pt.y, 80L)
+                onTap(pt.x, pt.y, 140L)
                 lastTapTime = now
                 ocrMissStreak = 0
-                nextWpReadyTime = now + 380L
+                nextWpReadyTime = now + 360L
                 onStatusChanged("WP ${idx + 1}/$n destravando OCR ($dir)")
                 return
             }
-            onStatusChanged("Encaixe o Mapa na Guia (OCR:${lastOcrRawDebug.take(8)})")
-            nextWpReadyTime = now + 380L
+            val mapVisible = (now - lastMapaSeenTime) < 10000L
+            val msg = if (mapVisible) {
+                "Lendo coord... (OCR:${lastOcrRawDebug.take(8)})"
+            } else {
+                "Encaixe o Mapa na Guia (OCR:${lastOcrRawDebug.take(8)})"
+            }
+            onStatusChanged(msg)
+            nextWpReadyTime = now + 340L
             return
         }
         ocrMissStreak = 0
@@ -2419,13 +2468,60 @@ class BestiaryEngine(
         val dy = wp.wy - cur.y.toFloat()
         val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
 
-        // 2) Chegou no waypoint!
+        // 2a) Modo Rápido (rota validada): se uma passada longa em linha reta já passou por um
+        // waypoint intermediário colinear (ex.: gravado a cada 2 passos), avança automaticamente sem voltar atrás!
+        if (routeValidated && n > 1 && (wp.wz == 0 || wp.wz == cur.z)) {
+            var skipped = 0
+            while (skipped < 3) {
+                val cIdx = currentWpIndex % n
+                val cWp = activeWaypoints[cIdx]
+                val nextStep = stepIndex(cIdx, wpDirection)
+                val nIdx = nextStep.first
+                if (nIdx == cIdx) break
+                val nWp = activeWaypoints[nIdx]
+                if (nWp.wz != cWp.wz) break
+                val segDx = nWp.wx - cWp.wx
+                val segDy = nWp.wy - cWp.wy
+                val sameH = abs(segDy) <= 0.5f && abs(cur.y - cWp.wy) <= 0.5f && abs(segDx) >= 1f
+                val sameV = abs(segDx) <= 0.5f && abs(cur.x - cWp.wx) <= 0.5f && abs(segDy) >= 1f
+                val passedH = sameH && ((segDx > 0f && cur.x >= cWp.wx && cur.x <= nWp.wx) || (segDx < 0f && cur.x <= cWp.wx && cur.x >= nWp.wx))
+                val passedV = sameV && ((segDy > 0f && cur.y >= cWp.wy && cur.y <= nWp.wy) || (segDy < 0f && cur.y <= cWp.wy && cur.y >= nWp.wy))
+                if (passedH || passedV) {
+                    gotoWaypoint(nIdx, nextStep.second, now, fromIdx = cIdx)
+                    skipped++
+                } else {
+                    break
+                }
+            }
+            if (skipped > 0) {
+                nextWpReadyTime = now + 40L
+                onStatusChanged("⚡ WP ${currentWpIndex + 1}/$n (${dirTag()}) (${cur.x},${cur.y})")
+                return
+            }
+        }
+
+        // 2b) Chegou no waypoint!
         // As coordenadas globais são inteiras; só considera chegada quando está no tile
         // gravado (tolerância sub-tile), evitando avançar quando ainda falta metade do trecho.
         if (dist <= 0.5f && (wp.wz == 0 || wp.wz == cur.z)) {
             advanceWaypoint(now)
+            if (!routeValidated) {
+                routeVisitedCount++
+                if (routeVisitedCount >= n) {
+                    if (routeCleanLap) {
+                        routeValidated = true
+                        onStatusChanged("Rota validada ✓ Modo Rápido ⚡ (${cur.x},${cur.y})")
+                        nextWpReadyTime = now + 80L
+                        return
+                    } else {
+                        routeVisitedCount = 0
+                        routeCleanLap = true
+                    }
+                }
+            }
             nextWpReadyTime = now + 80L
-            onStatusChanged("WP ${idx + 1}/$n ✓ (${cur.x},${cur.y}) → WP ${currentWpIndex + 1} (${dirTag()})")
+            val speedTag = if (routeValidated) "⚡" else "✓"
+            onStatusChanged("WP ${idx + 1}/$n $speedTag (${cur.x},${cur.y}) → WP ${currentWpIndex + 1} (${dirTag()})")
             return
         }
 
@@ -2470,26 +2566,74 @@ class BestiaryEngine(
         }
 
         val pt = getTouchpadTarget(dir, frame.width, frame.height)
-        // Usa a distância APENAS do eixo escolhido (axisDist) em vez da diagonal total (dist),
-        // evitando segurar tempo longo para andar só 1-2 tiles de lado e cair na grama!
+        // Usa a distância APENAS do eixo escolhido (axisDist) em vez da diagonal total (dist).
         val axisDist = if (goHorizontal) abs(dx) else abs(dy)
+
+        // Olhar à frente (v83): após a 1ª volta validada, soma os próximos waypoints que continuam
+        // na MESMA linha reta (sem curvar) para correr rápido mesmo em rotas gravadas a cada 2 passos,
+        // reduzindo automaticamente para passo curto ao chegar perto de uma esquina!
+        var effectiveDist = axisDist
+        if (routeValidated && !useSecondaryAxis && n > 1) {
+            var scanIdx = idx
+            var scanDir = wpDirection
+            var lastWp = wp
+            val moveSign = if (goHorizontal) (if (dx > 0f) 1f else -1f) else (if (dy > 0f) 1f else -1f)
+            var stepsAhead = 0
+            while (stepsAhead < 6) {
+                val nxt = stepIndex(scanIdx, scanDir)
+                if (nxt.first == scanIdx || nxt.second != scanDir) break
+                val nWp = activeWaypoints[nxt.first]
+                if (nWp.wz != lastWp.wz) break
+                val sDx = nWp.wx - lastWp.wx
+                val sDy = nWp.wy - lastWp.wy
+                val continuesStraight = if (goHorizontal) {
+                    abs(sDy) <= 0.5f && (sDx * moveSign) > 0.5f
+                } else {
+                    abs(sDx) <= 0.5f && (sDy * moveSign) > 0.5f
+                }
+                if (!continuesStraight) break
+                effectiveDist = if (goHorizontal) abs(nWp.wx - cur.x.toFloat()) else abs(nWp.wy - cur.y.toFloat())
+                lastWp = nWp
+                scanIdx = nxt.first
+                stepsAhead++
+            }
+        }
+
+        if (useSecondaryAxis) {
+            routeCleanLap = false
+        }
+
         val holdMs = if (useSecondaryAxis) {
             80L
-        } else {
+        } else if (!routeValidated) {
+            // 1ª volta (Validação): ritmo seguro para confirmar cada curva e ponto sem errar
             when {
-                axisDist > 6.0f -> 520L
-                axisDist > 3.5f -> 340L
-                axisDist > 1.5f -> 170L
+                axisDist > 3.5f -> 260L
+                axisDist > 1.5f -> 150L
+                else -> 80L
+            }
+        } else {
+            // 2ª volta em diante (Modo Rápido): passadas longas nas retas, passo curto nas esquinas
+            when {
+                effectiveDist > 6.0f -> 520L
+                effectiveDist > 3.5f -> 340L
+                effectiveDist > 1.5f -> 170L
                 else -> 80L
             }
         }
         val waitMs = if (useSecondaryAxis) {
             240L
+        } else if (!routeValidated) {
+            when {
+                axisDist > 3.5f -> 300L
+                axisDist > 1.5f -> 230L
+                else -> 220L
+            }
         } else {
             when {
-                axisDist > 6.0f -> 540L
-                axisDist > 3.5f -> 360L
-                axisDist > 1.5f -> 220L
+                effectiveDist > 6.0f -> 540L
+                effectiveDist > 3.5f -> 360L
+                effectiveDist > 1.5f -> 220L
                 else -> 220L
             }
         }
@@ -2501,7 +2645,8 @@ class BestiaryEngine(
         lastTapTime = now
         nextWpReadyTime = now + waitMs
         val distStr = (Math.round(dist * 10f) / 10f).toString()
-        onStatusChanged("WP ${idx + 1}/$n (${dirTag()}) pad $dir (${cur.x},${cur.y})→(${wp.wx.toInt()},${wp.wy.toInt()}) d$distStr")
+        val modeTag = if (routeValidated) "⚡" else "1ª"
+        onStatusChanged("$modeTag WP ${idx + 1}/$n (${dirTag()}) pad $dir (${cur.x},${cur.y})→(${wp.wx.toInt()},${wp.wy.toInt()}) d$distStr")
     }
 
     private fun handleWaypointStep(frame: Bitmap, now: Long, cameraMoved: Boolean) {

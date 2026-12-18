@@ -89,6 +89,8 @@ class BotService : AccessibilityService() {
     private var prevRecDirY = 0f
     private var hasPrevRecDir = false
     private var recordLoopIntervalMs = 380L
+    // Migalhas de pão: toda posição nova lida durante a gravação (x, y, z). A rota final é reconstruída a partir delas.
+    private val recCrumbs: MutableList<FloatArray> = java.util.Collections.synchronizedList(mutableListOf<FloatArray>())
     private var isLoopActive = false
     private var nextAvailableTapTime = 0L
     private var captureIntervalMs = 350L
@@ -569,7 +571,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v68"
+            text = "⠿ v83"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1638,6 +1640,7 @@ class BotService : AccessibilityService() {
             engine.setWaypointsEnabled(true)
             wpToggleBtn?.text = "Waypoints: ON"
             wpToggleBtn?.background = makeBg(Color.parseColor("#16A34A"), 6, Color.parseColor("#4ADE80"), 1)
+            setMinimizedState(true)
             ensureLoopRunning(forceRestart = true)
         } else {
             engine.setWaypointsEnabled(false)
@@ -1674,6 +1677,7 @@ class BotService : AccessibilityService() {
         mainHandler.removeCallbacksAndMessages(tapToken)
 
         draftWaypoints.clear()
+        recCrumbs.clear()
         lastRecOdomGrid = null
         recPosX = 0f
         recPosY = 0f
@@ -1751,12 +1755,18 @@ class BotService : AccessibilityService() {
                                 var statusHint: String? = null
                                 try {
                                     if (isRecordingRoute) {
-                                        val resolved = engine.resolveMapaAndCoords(swBitmap, applyTemporalFilter = true)
+                                        val resolved = engine.resolveMapaAndCoords(swBitmap, applyTemporalFilter = false)
                                         if (resolved == null) {
                                             statusHint = "(OCR:${engine.lastOcrRawDebug.take(10)})"
                                         } else {
                                             val coord = resolved.second
                                             run {
+                                                synchronized(recCrumbs) {
+                                                    val lc = recCrumbs.lastOrNull()
+                                                    if (lc == null || lc[0] != coord.x.toFloat() || lc[1] != coord.y.toFloat() || lc[2] != coord.z.toFloat()) {
+                                                        recCrumbs.add(floatArrayOf(coord.x.toFloat(), coord.y.toFloat(), coord.z.toFloat()))
+                                                    }
+                                                }
                                                 val isFirst = draftWaypoints.isEmpty()
                                                 val dx = coord.x - lastSavedRecX
                                                 val dy = coord.y - lastSavedRecY
@@ -1773,8 +1783,8 @@ class BotService : AccessibilityService() {
                                                     }
                                                 }
 
-                                                // Salva o 1º ponto, a cada >= 6 tiles, em curvas (>= 60°) ou ao mudar de andar!
-                                                if (isFirst || floorChanged || dist >= 6.0f || (turnedCorner && dist >= 3.0f)) {
+                                                // Salva o 1º ponto, a cada >= 2 passos, em curvas ou ao mudar de andar!
+                                                if (isFirst || floorChanged || dist >= 2.0f || (turnedCorner && dist >= 1.5f)) {
                                                     if (!isFirst && dist >= 1.5f) {
                                                         prevRecDirX = dx / dist
                                                         prevRecDirY = dy / dist
@@ -1866,13 +1876,13 @@ class BotService : AccessibilityService() {
                                 workerExecutor.execute {
                                     var finalObj: JSONObject? = null
                                     try {
-                                        val coord = engine.resolveMapaAndCoords(swBitmap, applyTemporalFilter = true)?.second
+                                        val coord = engine.resolveMapaAndCoords(swBitmap, applyTemporalFilter = false)?.second
                                         if (coord != null) {
                                             val dist = hypot(
                                                 (coord.x - lastSavedRecX).toDouble(),
                                                 (coord.y - lastSavedRecY).toDouble()
                                             ).toFloat()
-                                            if (draftWaypoints.isEmpty() || dist >= 2.0f || coord.z != lastSavedRecZ) {
+                                            if (draftWaypoints.isEmpty() || dist >= 1.0f || coord.z != lastSavedRecZ) {
                                                 recPosX = coord.x.toFloat()
                                                 recPosY = coord.y.toFloat()
                                                 lastSavedRecX = coord.x.toFloat()
@@ -1918,7 +1928,113 @@ class BotService : AccessibilityService() {
         }, delayMs)
     }
 
+    /**
+     * Reconstrói a rota a partir das migalhas gravadas:
+     * 1) Corredores do Kakele são ortogonais: entre duas amostras em diagonal, insere a ESQUINA real
+     *    continuando no eixo do trecho anterior (a amostra com Hur cai depois da esquina, não nela).
+     * 2) Remove pontos colineares (só ficam início, esquinas e fim).
+     */
+    private fun rebuildRouteFromCrumbs() {
+        try {
+            val crumbs: MutableList<FloatArray> = synchronized(recCrumbs) { recCrumbs.map { it.copyOf() }.toMutableList() }
+            if (crumbs.size < 2) return
+            if (draftWaypoints.any { !it.optBoolean("isGlobalCoord", false) }) return
+
+            // Garante que o último ponto salvo (capturado ao parar) entre nas migalhas
+            val lastDraft = draftWaypoints.lastOrNull()
+            if (lastDraft != null) {
+                val lx = lastDraft.optInt("wx").toFloat()
+                val ly = lastDraft.optInt("wy").toFloat()
+                val lz = lastDraft.optInt("wz").toFloat()
+                val c = crumbs.last()
+                if (c[0] != lx || c[1] != ly || c[2] != lz) crumbs.add(floatArrayOf(lx, ly, lz))
+            }
+
+            val out = mutableListOf<FloatArray>()
+            var axisX: Boolean? = null   // true = último trecho foi horizontal
+            for (c in crumbs) {
+                if (out.isEmpty()) { out.add(c); continue }
+                val a = out.last()
+                if (c[2] != a[2]) { out.add(c); axisX = null; continue }
+                val dx = c[0] - a[0]
+                val dy = c[1] - a[1]
+                if (dx == 0f && dy == 0f) continue
+                if (dx != 0f && dy != 0f) {
+                    val xFirst = axisX ?: (kotlin.math.abs(dx) >= kotlin.math.abs(dy))
+                    val corner = if (xFirst) floatArrayOf(c[0], a[1], a[2]) else floatArrayOf(a[0], c[1], a[2])
+                    out.add(corner)
+                    axisX = !xFirst
+                } else {
+                    axisX = (dy == 0f)
+                }
+                out.add(c)
+            }
+
+            // Remove colineares (mesmo eixo e mesmo sentido)
+            var changed = true
+            while (changed && out.size > 2) {
+                changed = false
+                var i = 1
+                while (i < out.size - 1) {
+                    val p = out[i - 1]; val q = out[i]; val r = out[i + 1]
+                    val sameFloor = p[2] == q[2] && q[2] == r[2]
+                    val collinear = sameFloor && (
+                        (p[0] == q[0] && q[0] == r[0] && (q[1] - p[1]) * (r[1] - q[1]) >= 0f) ||
+                        (p[1] == q[1] && q[1] == r[1] && (q[0] - p[0]) * (r[0] - q[0]) >= 0f)
+                    )
+                    if (collinear) { out.removeAt(i); changed = true } else i++
+                }
+            }
+
+            // Subdivide cada trecho reto ortogonal a cada 2 passos mantendo todas as esquinas exatas
+            val dense = mutableListOf<FloatArray>()
+            for (i in out.indices) {
+                val curP = out[i]
+                if (dense.isEmpty()) {
+                    dense.add(curP)
+                    continue
+                }
+                val prevP = dense.last()
+                if (curP[2] != prevP[2]) {
+                    dense.add(curP)
+                    continue
+                }
+                val segDx = (curP[0] - prevP[0]).toInt()
+                val segDy = (curP[1] - prevP[1]).toInt()
+                val totalSteps = kotlin.math.max(kotlin.math.abs(segDx), kotlin.math.abs(segDy))
+                if (totalSteps > 2 && (segDx == 0 || segDy == 0)) {
+                    val stepX = if (segDx == 0) 0 else if (segDx > 0) 1 else -1
+                    val stepY = if (segDy == 0) 0 else if (segDy > 0) 1 else -1
+                    var s = 2
+                    while (s < totalSteps) {
+                        dense.add(floatArrayOf(prevP[0] + stepX * s, prevP[1] + stepY * s, curP[2]))
+                        s += 2
+                    }
+                }
+                dense.add(curP)
+            }
+
+            draftWaypoints.clear()
+            for ((i, p) in dense.withIndex()) {
+                draftWaypoints.add(JSONObject().apply {
+                    put("wx", p[0].toInt())
+                    put("wy", p[1].toInt())
+                    put("wz", p[2].toInt())
+                    put("hasCoords", true)
+                    put("isGlobalCoord", true)
+                    put("label", "WP #${i + 1}")
+                })
+            }
+            val endP = dense.last()
+            recPosX = endP[0]
+            recPosY = endP[1]
+        } catch (t: Throwable) {
+            // Se algo falhar, mantém os pontos já salvos pelo gravador
+        }
+    }
+
     private fun finishAutoSaveRecordedRoute() {
+        rebuildRouteFromCrumbs()
         lastRecOdomGrid = null
         lastSavedFull12 = null
         hasPrevRecDir = false
