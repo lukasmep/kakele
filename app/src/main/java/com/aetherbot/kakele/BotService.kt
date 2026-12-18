@@ -569,7 +569,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v59"
+            text = "⠿ v60"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))

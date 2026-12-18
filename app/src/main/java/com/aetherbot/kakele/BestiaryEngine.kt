@@ -2412,7 +2412,7 @@ class BestiaryEngine(
         val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
 
         // 2) Chegou no waypoint!
-        if (dist <= 2.2f && (wp.wz == 0 || wp.wz == cur.z)) {
+        if (dist <= 2.6f && (wp.wz == 0 || wp.wz == cur.z)) {
             advanceWaypoint(now)
             nextWpReadyTime = now + 220L
             onStatusChanged("WP ${idx + 1}/$n ✓ (${cur.x},${cur.y}) → WP ${currentWpIndex + 1} (${dirTag()})")
@@ -2435,12 +2435,11 @@ class BestiaryEngine(
             return
         }
 
-        // 3) Calcula clique a partir do PONTINHO BRANCO REAL do jogador no Mapa (escala real: 44,5 tiles na largura)
-        val playerDot = findPlayerDotInMapa(frame, rect)
+        // 3) Calcula clique a partir do CENTRO EXATO do canvas do Mapa (onde o personagem fica fixo no Kakele)
         val pxPerTile = rect.width.toFloat() / 44.5f
-        val maxClickTiles = 15.0f
+        val maxClickTiles = 14.0f
 
-        // Se o clique anterior não moveu ("Não é possível chegar lá."), alterna pequenos ajustes (±1 tile)
+        // Se o clique anterior deu "Não é possível chegar lá.", alterna pequenos ajustes (±1 tile)
         // e encurta o clique para acertar exatamente o meio do corredor caminhável
         val scaleFactor = when {
             wpStuckFrames >= 4 -> 0.50f
@@ -2460,8 +2459,8 @@ class BestiaryEngine(
 
         var stepDx = (dx * scaleFactor + nudgeX).coerceIn(-maxClickTiles, maxClickTiles)
         var stepDy = (dy * scaleFactor + nudgeY).coerceIn(-maxClickTiles, maxClickTiles)
-        var clickX = playerDot.x + stepDx * pxPerTile
-        var clickY = playerDot.y + stepDy * pxPerTile
+        var clickX = rect.centerX + stepDx * pxPerTile
+        var clickY = rect.centerY + stepDy * pxPerTile
 
         // Protege margem interna do Mapa e evita clicar em cima do texto de coordenadas no canto inferior direito
         val pad = (rect.width * 0.05f).coerceAtLeast(6f)
@@ -2470,16 +2469,16 @@ class BestiaryEngine(
         if (clickX >= coordZoneX && clickY >= coordZoneY) {
             stepDx *= 0.72f
             stepDy *= 0.72f
-            clickX = playerDot.x + stepDx * pxPerTile
-            clickY = playerDot.y + stepDy * pxPerTile
+            clickX = rect.centerX + stepDx * pxPerTile
+            clickY = rect.centerY + stepDy * pxPerTile
         }
 
         // Evita clicar em cima do nosso HUD flutuante se estiver sobreposto ao Mapa
         if (hudRight > hudLeft && hudBottom > hudTop && clickX in hudLeft..hudRight && clickY in hudTop..hudBottom) {
             stepDx *= 0.55f
             stepDy *= 0.55f
-            clickX = playerDot.x + stepDx * pxPerTile
-            clickY = playerDot.y + stepDy * pxPerTile
+            clickX = rect.centerX + stepDx * pxPerTile
+            clickY = rect.centerY + stepDy * pxPerTile
         }
 
         clickX = clickX.coerceIn(rect.cLeft + pad, rect.cRight - pad)
