@@ -1151,7 +1151,7 @@ class BestiaryEngine(
         val ch = rect.height
         if (cw < 80 || ch < 80) return null
 
-        val rx0 = (rect.cRight - (cw * 0.36f).toInt()).coerceIn(0, frame.width - 12)
+        val rx0 = (rect.cRight - (cw * 0.43f).toInt()).coerceIn(0, frame.width - 12)
         val rx1 = (rect.cRight - 1).coerceIn(rx0 + 10, frame.width - 1)
         // Faixa estrita no rodapé interno do mapa (0.088*ch), sempre ABAIXO dos 4 botões cinzas da direita!
         val ry0 = (rect.cBot - (ch * 0.088f).toInt()).coerceIn(0, frame.height - 8)

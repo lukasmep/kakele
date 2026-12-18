@@ -569,7 +569,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v60"
+            text = "⠿ v61"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1526,7 +1526,7 @@ class BotService : AccessibilityService() {
         )
 
         // Marcação amarela indicando onde devem ficar os números brancos (X,Y,Z)
-        val coordHintW = ((rect.cRight - rect.cLeft) * 0.38f).toInt().coerceAtLeast(dp(50))
+        val coordHintW = ((rect.cRight - rect.cLeft) * 0.43f).toInt().coerceAtLeast(dp(56))
         val coordHintH = ((rect.cBot - rect.cTop) * 0.095f).toInt().coerceAtLeast(dp(16))
         val coordBox = TextView(this).apply {
             text = "X,Y,Z"
@@ -1597,6 +1597,7 @@ class BotService : AccessibilityService() {
     }
 
     private fun toggleWaypointsAction() {
+        removeMapGuideOverlay()
         if (isRecordingRoute) {
             stopRouteRecording(autoSave = true)
             return
@@ -1686,6 +1687,7 @@ class BotService : AccessibilityService() {
         prevRecDirY = 0f
         engine.setKnownStartPosition(0f, 0f, false)
         recordLoopIntervalMs = 380L
+        removeMapGuideOverlay()
         isRecordingRoute = true
 
         recordRouteBtn?.text = "⏹ Parar (0)"
@@ -1936,6 +1938,7 @@ class BotService : AccessibilityService() {
     }
 
     private fun captureMinimapWaypointAction() {
+        removeMapGuideOverlay()
         isCalibrating = true
         isLoopActive = false
         mainHandler.removeCallbacks(frameLoop)
