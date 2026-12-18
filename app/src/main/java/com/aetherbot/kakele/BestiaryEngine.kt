@@ -193,7 +193,7 @@ class BestiaryEngine(
     private var wpBestDistTiles = Float.MAX_VALUE
     private var wpTotalStartedAt = 0L
     private var lastWpFullScanTime = 0L
-    private val wpNoProgressTimeoutMs = 5000L
+    private val wpNoProgressTimeoutMs = 7000L
     private val wpHardTimeoutMs = 14000L
 
     // Auto Atk estilo bot de Tibia
@@ -807,13 +807,20 @@ class BestiaryEngine(
         val regionH = prevGrid[1]
         if (regionW <= 0 || regionH <= 0 || screenH <= 0) return PointF(0f, 0f)
 
-        // Caixa do próprio personagem (fica parado no centro da tela): ignorada na comparação
+        // Caixa do próprio personagem + HUD flutuante (ficam fixos na tela): ignorados na comparação
         val cxc = ((0.5f - scrOdomX0) / (scrOdomX1 - scrOdomX0) * gw).toInt()
         val cyc = ((0.5f - scrOdomY0) / (scrOdomY1 - scrOdomY0) * gh).toInt()
         val cxMin = cxc - 5
         val cxMax = cxc + 5
         val cyMin = cyc - 7
         val cyMax = cyc + 7
+        val hudActive = hudRight > hudLeft && hudBottom > hudTop
+        val ox0Px = screenW * scrOdomX0
+        val oy0Px = screenH * scrOdomY0
+        val hxMin = if (hudActive) (((hudLeft - ox0Px) / regionW) * gw).toInt() else -999
+        val hxMax = if (hudActive) (((hudRight - ox0Px) / regionW) * gw).toInt() else -999
+        val hyMin = if (hudActive) (((hudTop - oy0Px) / regionH) * gh).toInt() else -999
+        val hyMax = if (hudActive) (((hudBottom - oy0Px) / regionH) * gh).toInt() else -999
         val cap = scrOdomCap
         val maxX = scrOdomMaxShiftX
         val maxY = scrOdomMaxShiftY
@@ -832,8 +839,10 @@ class BestiaryEngine(
                 var px = px0
                 while (px < px1) {
                     val cx = px + dx
-                    val inMaskPrev = px in cxMin..cxMax && py in cyMin..cyMax
-                    val inMaskCur = cx in cxMin..cxMax && cy in cyMin..cyMax
+                    val inMaskPrev = (px in cxMin..cxMax && py in cyMin..cyMax) ||
+                        (hudActive && px in hxMin..hxMax && py in hyMin..hyMax)
+                    val inMaskCur = (cx in cxMin..cxMax && cy in cyMin..cyMax) ||
+                        (hudActive && cx in hxMin..hxMax && cy in hyMin..hyMax)
                     if (!inMaskPrev && !inMaskCur) {
                         val d = abs(prevGrid[2 + py * gw + px] - curGrid[2 + cy * gw + cx])
                         sum += if (d > cap) cap else d
@@ -843,7 +852,7 @@ class BestiaryEngine(
                 }
                 py += stride
             }
-            val minCells = if (stride == 2) 300 else 1200
+            val minCells = if (stride == 2) 220 else 900
             if (cnt < minCells) return 999f
             return sum.toFloat() / cnt + 0.02f * (abs(dx) + abs(dy))
         }
@@ -1940,17 +1949,28 @@ class BestiaryEngine(
             else -> "⬆"
         }
 
-        // 4) NAVEGAÇÃO UNIVERSAL v45 (verifica piso no destino E no meio do caminho + movimento em "L" em corredores)
+        // 4) NAVEGAÇÃO UNIVERSAL v47:
+        //    - Amostra piso estritamente DENTRO do tile do personagem (nunca aprende parede abaixo dos pés!)
+        //    - Ignora a barra de vida/nome do próprio boneco ao checar linha livre para CIMA
+        //    - Direção primeiro, distância depois e sem passo para trás (-minorDir removido)
         val floorPalette = sampleCurrentFloorColors(frame, charX, charY, tileSize)
-        val baseStep = distTiles.coerceIn(1.0f, 2.6f)
+        val baseStep = distTiles.coerceIn(1.1f, 3.2f)
+
+        fun isPlayerNameOverlay(x: Float, y: Float): Boolean {
+            return abs(x - charX) < tileSize * 0.72f &&
+                y in (charY - tileSize * 1.48f)..(charY + tileSize * 0.12f)
+        }
 
         fun isClearWalkLine(tx: Float, ty: Float): Boolean {
             if (isInsideUiExclusion(tx, ty, w, h)) return false
             if (!isUniversalWalkableTile(frame, tx.toInt(), ty.toInt(), floorPalette)) return false
-            // Verifica o ponto médio entre o personagem e o clique (impede clicar através de quinas de paredes!)
+            // Verifica o ponto médio entre o personagem e o clique (impede clicar através de quinas de paredes),
+            // pulando a checagem apenas quando o ponto médio cai em cima do nome/barra de vida do próprio jogador!
             val mx = (charX + tx) * 0.5f
             val my = (charY + ty) * 0.5f
-            if (!isUniversalWalkableTile(frame, mx.toInt(), my.toInt(), floorPalette)) return false
+            if (!isPlayerNameOverlay(mx, my) && !isUniversalWalkableTile(frame, mx.toInt(), my.toInt(), floorPalette)) {
+                return false
+            }
             return true
         }
 
@@ -1961,33 +1981,26 @@ class BestiaryEngine(
         val minorDirY = if (abs(ux) >= abs(uy)) (if (uy >= 0f) 1f else -1f) else 0f
 
         // Se travou por 2+ frames (ex.: monstro passou na frente ou quina de parede):
-        // Alterna entre D-Pad no eixo principal, eixo secundário e reset para SEMPRE voltar a tentar reto!
         if (wpStuckFrames >= 2) {
             wpStuckTotal++
-            // Andou várias vezes em direção ao ponto e a câmera não mexeu: é parede/fim do corredor.
-            // Se a odometria diz que já está perto, conta como chegada em vez de ficar travado.
-            if (wpStuckTotal >= 5 && distTiles <= 3.5f) {
+            if (wpStuckTotal >= 7 && distTiles <= 2.2f) {
                 wpStuckTotal = 0
                 advanceWaypoint(now)
                 nextWpReadyTime = now + 180L
                 onStatusChanged("WP ${idx + 1}/$n ✓ (parede)$dbg → WP ${currentWpIndex + 1} (${dirTag()})")
                 return
             }
-            if (wpStuckFrames == 2) {
-                // Tentativa 1 de destravar: passo curto no eixo secundário (ex.: alinhar com a entrada do corredor)
-                if (minorDirX != 0f || minorDirY != 0f) {
-                    val tx = (charX + minorDirX * tileSize * 1.35f).coerceIn(w * 0.14f, w * 0.84f)
-                    val ty = (charY + minorDirY * tileSize * 1.35f).coerceIn(h * 0.14f, h * 0.78f)
-                    if (isClearWalkLine(tx, ty)) {
-                        tapMap(now, tx, ty, jitter = 2f)
-                        nextWpReadyTime = now + 720L
-                        onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): alinhando $arrow$dbg")
-                        return
-                    }
+            if (wpStuckFrames == 2 && (minorDirX != 0f || minorDirY != 0f)) {
+                val tx = (charX + minorDirX * tileSize * 1.20f).coerceIn(w * 0.14f, w * 0.84f)
+                val ty = (charY + minorDirY * tileSize * 1.20f).coerceIn(h * 0.14f, h * 0.78f)
+                if (isClearWalkLine(tx, ty)) {
+                    tapMap(now, tx, ty, jitter = 2f)
+                    nextWpReadyTime = now + 700L
+                    onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): alinhando $arrow$dbg")
+                    return
                 }
             }
 
-            // Tentativa 2+: usa o D-Pad calibrado (centro 0.125w, 0.770h) e reseta wpStuckFrames após 4
             val dir = when {
                 wpStuckFrames == 3 && (minorDirX != 0f || minorDirY != 0f) -> {
                     if (minorDirX != 0f) { if (minorDirX > 0f) "R" else "L" } else { if (minorDirY > 0f) "D" else "U" }
@@ -1999,34 +2012,33 @@ class BestiaryEngine(
             val pt = getTouchpadTarget(dir, w, h)
             onTap(pt.x, pt.y, 440L)
             lastTapTime = now
-            nextWpReadyTime = now + 680L
-            // Reseta após 4 para nunca ficar preso para sempre em modo contornando!
+            nextWpReadyTime = now + 660L
             if (wpStuckFrames >= 4) wpStuckFrames = 0
             onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): $arrow (pad)$dbg")
             return
         }
 
-        // Tier 1: Tenta primeiro em linha reta (0°), depois eixos puros em "L" (X ou Y), depois ângulos suaves —
-        // sempre exigindo piso livre NO DESTINO e NO MEIO DO CAMINHO (zero cliques em paredes!)
+        // Tier 1: DIREÇÃO primeiro, DISTÂNCIA depois (sem -minorDir para nunca clicar para trás/parede oposta!)
         val candidateDirs = arrayOf(
             Pair(ux, uy),
             Pair(majorDirX, majorDirY),
             Pair(minorDirX, minorDirY),
             Pair(ux * 0.92f - uy * 0.38f, ux * 0.38f + uy * 0.92f),
-            Pair(ux * 0.92f + uy * 0.38f, -ux * 0.38f + uy * 0.92f),
-            Pair(-minorDirX, -minorDirY)
+            Pair(ux * 0.92f + uy * 0.38f, -ux * 0.38f + uy * 0.92f)
         )
-        val scales = if (baseStep > 1.6f) floatArrayOf(1.0f, 0.60f) else floatArrayOf(1.0f)
+        val stepCandidates = floatArrayOf(baseStep, baseStep.coerceAtMost(2.0f), 1.15f)
 
-        for (sc in scales) {
-            val curStep = (baseStep * sc).coerceAtLeast(1.05f)
-            for ((rx, ry) in candidateDirs) {
-                if (rx == 0f && ry == 0f) continue
+        for ((rx, ry) in candidateDirs) {
+            if (rx == 0f && ry == 0f) continue
+            var lastTried = -1f
+            for (curStep in stepCandidates) {
+                if (abs(curStep - lastTried) < 0.25f) continue
+                lastTried = curStep
                 val tx = (charX + rx * tileSize * curStep).coerceIn(w * 0.14f, w * 0.84f)
                 val ty = (charY + ry * tileSize * curStep).coerceIn(h * 0.14f, h * 0.78f)
                 if (isClearWalkLine(tx, ty)) {
                     tapMap(now, tx, ty, jitter = 3f)
-                    nextWpReadyTime = now + 760L
+                    nextWpReadyTime = now + 720L
                     onStatusChanged("WP ${idx + 1}/$n (${dirTag()}): $arrow$dbg")
                     return
                 }
@@ -2047,8 +2059,8 @@ class BestiaryEngine(
     }
 
     /**
-     * Amostra o piso estritamente AO REDOR DOS PÉS do personagem (raio curto 0,36..0,54 tile),
-     * filtrando para manter apenas o grupo de cor dominante do piso — nunca aprende paredes vizinhas!
+     * Amostra o piso ESTRITAMENTE DENTRO DO QUADRADO DO PERSONAGEM (|dx| <= 0,44 tile, dy em [-0,15..+0,42] tile).
+     * Nunca cruza a borda (+/- 0,50 tile) para dentro de paredes vizinhas — mesmo encostado na parede de baixo!
      */
     private fun sampleCurrentFloorColors(
         bitmap: Bitmap,
@@ -2058,19 +2070,22 @@ class BestiaryEngine(
     ): IntArray {
         val w = bitmap.width
         val h = bitmap.height
-        val feetY = charY + tileSize * 0.22f
         val raw = IntArray(12)
         var rawCount = 0
         val offsets = arrayOf(
-            Pair(-0.42f, 0.25f), Pair(0.42f, 0.25f),
-            Pair(-0.32f, 0.44f), Pair(0.32f, 0.44f), Pair(0f, 0.48f),
-            Pair(-0.48f, 0.0f), Pair(0.48f, 0.0f),
-            Pair(-0.35f, -0.35f), Pair(0.35f, -0.35f),
-            Pair(0f, 0.65f), Pair(-0.55f, 0.35f), Pair(0.55f, 0.35f)
+            // Cantos inferiores internos do próprio tile (ao lado das botas, SEM sair do quadrado!)
+            Pair(-0.42f, 0.36f), Pair(0.42f, 0.36f),
+            Pair(-0.34f, 0.42f), Pair(0.34f, 0.42f),
+            Pair(-0.22f, 0.42f), Pair(0.22f, 0.42f),
+            // Laterais internas do próprio tile (ao lado das pernas/cintura)
+            Pair(-0.42f, 0.18f), Pair(0.42f, 0.18f),
+            Pair(-0.42f, 0.00f), Pair(0.42f, 0.00f),
+            // Cantos superiores internos do próprio tile (ao lado dos ombros)
+            Pair(-0.40f, -0.16f), Pair(0.40f, -0.16f)
         )
         for ((ox, oy) in offsets) {
             val sx = (charX + ox * tileSize).toInt().coerceIn(0, w - 1)
-            val sy = (feetY + oy * tileSize).toInt().coerceIn(0, h - 1)
+            val sy = (charY + oy * tileSize).toInt().coerceIn(0, h - 1)
             if (isInsideUiExclusion(sx.toFloat(), sy.toFloat(), w, h)) continue
             val p = bitmap.getPixel(sx, sy)
             if (isPureVoidBlack(p) || isTargetRed(p)) continue
@@ -2078,7 +2093,7 @@ class BestiaryEngine(
         }
         if (rawCount < 4) return raw.copyOf(rawCount)
 
-        // Mantém apenas o cluster de cor dominante (o piso real sob os pés), descartando qualquer parede na borda
+        // Mantém apenas o cluster de cor dominante (piso real), descartando qualquer pixel do sprite do personagem
         var bestAnchor = raw[0]
         var bestPeers = -1
         for (i in 0 until rawCount) {
