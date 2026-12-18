@@ -219,6 +219,9 @@ class BestiaryEngine(
     private var wpStartedAt = 0L
     private var wpNotFoundCount = 0
     private var wpStuckFrames = 0
+    private var lastDpadCoordX = Int.MIN_VALUE
+    private var lastDpadCoordY = Int.MIN_VALUE
+    private var sameCoordHits = 0
     private var wpStuckTotal = 0   // tentativas seguidas de andar sem a câmera mexer (parede = chegou)
     private var wpInitialized = false
     private val mmFullGrid = 12
@@ -1164,11 +1167,11 @@ class BestiaryEngine(
         val ch = rect.height
         if (cw < 80 || ch < 80) return null
 
-        // Recorta apenas o canto inferior direito interno do Mapa onde fica o texto (X,Y,Z)
-        val rx0 = (rect.cRight - (cw * 0.46f).toInt()).coerceIn(0, frame.width - 12)
+        // Recorta o canto inferior direito interno do Mapa com folga extra para não cortar dígitos
+        val rx0 = (rect.cRight - (cw * 0.50f).toInt()).coerceIn(0, frame.width - 12)
         val rx1 = (rect.cRight).coerceIn(rx0 + 10, frame.width)
-        val ry0 = (rect.cBot - (ch * 0.13f).toInt()).coerceIn(0, frame.height - 8)
-        val ry1 = (rect.cBot + 2).coerceIn(ry0 + 6, frame.height)
+        val ry0 = (rect.cBot - (ch * 0.16f).toInt()).coerceIn(0, frame.height - 8)
+        val ry1 = (rect.cBot + 4).coerceIn(ry0 + 6, frame.height)
         val rw = rx1 - rx0
         val rh = ry1 - ry0
         if (rw < 16 || rh < 6) {
@@ -1176,26 +1179,10 @@ class BestiaryEngine(
             return null
         }
 
-        // Passada 1: cria imagem de alto contraste (texto PRETO em fundo BRANCO puro)
-        // removendo grama verde/telhado marrom atrás dos números para o ML Kit nunca retornar "vazio".
-        val pixels = IntArray(rw * rh)
-        frame.getPixels(pixels, 0, rw, rx0, ry0, rw, rh)
-        val maskPixels = IntArray(rw * rh)
-        for (i in 0 until rw * rh) {
-            val p = pixels[i]
-            val r = (p shr 16) and 0xFF
-            val g = (p shr 8) and 0xFF
-            val b = p and 0xFF
-            val lum = (r + g + b) / 3
-            val sat = maxOf(r, g, b) - minOf(r, g, b)
-            // Pixel branco do texto (X,Y,Z) vira PRETO; qualquer fundo colorido/escuro vira BRANCO
-            maskPixels[i] = if (lum >= 182 && sat <= 42) Color.BLACK else Color.WHITE
-        }
-
         fun runMlKitOnBitmap(bmp: Bitmap): String {
             return try {
                 val input = InputImage.fromBitmap(bmp, 0)
-                val result = Tasks.await(mlKitRecognizer.process(input), 450L, TimeUnit.MILLISECONDS)
+                val result = Tasks.await(mlKitRecognizer.process(input), 900L, TimeUnit.MILLISECONDS)
                 result.text.replace("\n", " ").trim()
             } catch (_: Exception) {
                 ""
@@ -1205,43 +1192,55 @@ class BestiaryEngine(
         var cleanText = ""
         var parsed: WorldCoord? = null
 
-        var maskBmp: Bitmap? = null
-        var maskScaled: Bitmap? = null
-        var paddedBmp: Bitmap? = null
+        // Passada 1: recorte colorido 3x original (lê melhor sobre piso de madeira/telhado claro)
+        var crop: Bitmap? = null
+        var scaled: Bitmap? = null
         try {
-            maskBmp = Bitmap.createBitmap(maskPixels, rw, rh, Bitmap.Config.ARGB_8888)
-            val sw = rw * 3
-            val sh = rh * 3
-            maskScaled = Bitmap.createScaledBitmap(maskBmp, sw, sh, true)
-            // Margem branca de 14px ao redor ajuda o detector de texto do ML Kit
-            val pad = 14
-            paddedBmp = Bitmap.createBitmap(sw + pad * 2, sh + pad * 2, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(paddedBmp)
-            canvas.drawColor(Color.WHITE)
-            canvas.drawBitmap(maskScaled, pad.toFloat(), pad.toFloat(), null)
-            cleanText = runMlKitOnBitmap(paddedBmp)
+            crop = Bitmap.createBitmap(frame, rx0, ry0, rw, rh)
+            scaled = Bitmap.createScaledBitmap(crop, rw * 3, rh * 3, true)
+            cleanText = runMlKitOnBitmap(scaled)
             parsed = parseWorldCoordMlKit(cleanText)
         } finally {
-            paddedBmp?.recycle()
-            maskScaled?.recycle()
-            maskBmp?.recycle()
+            scaled?.recycle()
+            crop?.recycle()
         }
 
-        // Passada 2 (fallback): se a máscara de alto contraste não fechou (X,Y,Z), tenta o recorte colorido 3x original
+        // Passada 2 (fallback): máscara de alto contraste (texto PRETO em fundo BRANCO) para grama/fundo escuro
         if (parsed == null) {
-            var crop: Bitmap? = null
-            var scaled: Bitmap? = null
+            val pixels = IntArray(rw * rh)
+            frame.getPixels(pixels, 0, rw, rx0, ry0, rw, rh)
+            val maskPixels = IntArray(rw * rh)
+            for (i in 0 until rw * rh) {
+                val p = pixels[i]
+                val r = (p shr 16) and 0xFF
+                val g = (p shr 8) and 0xFF
+                val b = p and 0xFF
+                val lum = (r + g + b) / 3
+                val sat = maxOf(r, g, b) - minOf(r, g, b)
+                maskPixels[i] = if (lum >= 182 && sat <= 42) Color.BLACK else Color.WHITE
+            }
+            var maskBmp: Bitmap? = null
+            var maskScaled: Bitmap? = null
+            var paddedBmp: Bitmap? = null
             try {
-                crop = Bitmap.createBitmap(frame, rx0, ry0, rw, rh)
-                scaled = Bitmap.createScaledBitmap(crop, rw * 3, rh * 3, true)
-                val raw2 = runMlKitOnBitmap(scaled)
+                maskBmp = Bitmap.createBitmap(maskPixels, rw, rh, Bitmap.Config.ARGB_8888)
+                val sw = rw * 3
+                val sh = rh * 3
+                maskScaled = Bitmap.createScaledBitmap(maskBmp, sw, sh, true)
+                val pad = 14
+                paddedBmp = Bitmap.createBitmap(sw + pad * 2, sh + pad * 2, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(paddedBmp)
+                canvas.drawColor(Color.WHITE)
+                canvas.drawBitmap(maskScaled, pad.toFloat(), pad.toFloat(), null)
+                val raw2 = runMlKitOnBitmap(paddedBmp)
                 if (raw2.isNotEmpty()) {
                     cleanText = raw2
                     parsed = parseWorldCoordMlKit(raw2)
                 }
             } finally {
-                scaled?.recycle()
-                crop?.recycle()
+                paddedBmp?.recycle()
+                maskScaled?.recycle()
+                maskBmp?.recycle()
             }
         }
 
@@ -1281,7 +1280,7 @@ class BestiaryEngine(
         val normalized = raw
             .replace('O', '0').replace('o', '0')
             .replace('l', '1').replace('I', '1')
-        val regex = Regex("""(\d{1,4})\s*[,.;:]\s*(\d{1,4})\s*[,.;:]\s*(\d{1,2})""")
+        val regex = Regex("""(\d{1,4})\s*[,.;:\s]\s*(\d{1,4})\s*[,.;:\s]\s*(\d{1,2})""")
         val matches = regex.findAll(normalized).toList()
         if (matches.isEmpty()) return null
         // Pega a última ocorrência (mais à direita no rodapé do Mapa)
@@ -2326,9 +2325,21 @@ class BestiaryEngine(
         }
 
         // 3) Navegação 100% D-Pad guiada por coordenadas exatas (X,Y,Z) do Google ML Kit:
-        //    - Nunca clica no Mapa (zero erro de escala, zero erro de centro, zero desvio para a grama!)
-        //    - Escolhe sempre o eixo com maior diferença (X ou Y) e dá passo contínuo longe / passo curto perto.
-        val dir = if (abs(dx) >= abs(dy)) {
+        //    - Detecta se o boneco ficou parado no mesmo tile (ex.: bateu numa cerca/quina na curva)
+        //      e alterna automaticamente para o eixo secundário para contornar o obstáculo!
+        if (cur.x == lastDpadCoordX && cur.y == lastDpadCoordY) {
+            sameCoordHits++
+        } else {
+            lastDpadCoordX = cur.x
+            lastDpadCoordY = cur.y
+            sameCoordHits = 0
+        }
+
+        val preferHorizontal = abs(dx) >= abs(dy)
+        val useSecondaryAxis = (sameCoordHits >= 2) && (abs(dx) >= 0.5f && abs(dy) >= 0.5f)
+        val goHorizontal = if (useSecondaryAxis) !preferHorizontal else preferHorizontal
+
+        val dir = if (goHorizontal) {
             if (dx > 0f) "R" else "L"
         } else {
             if (dy > 0f) "D" else "U"
