@@ -565,7 +565,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v55"
+            text = "⠿ v56"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1704,6 +1704,8 @@ class BotService : AccessibilityService() {
                                             }
                                         }
                                     }
+                                } catch (t: Throwable) {
+                                    statusHint = "(E:${t.javaClass.simpleName.take(8)})"
                                 } finally {
                                     swBitmap.recycle()
                                     isProcessingFrame.set(false)
@@ -1739,6 +1741,8 @@ class BotService : AccessibilityService() {
                     isProcessingFrame.set(false)
                     if (errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
                         recordLoopIntervalMs = (recordLoopIntervalMs + 100L).coerceAtMost(950L)
+                    } else if (isRecordingRoute) {
+                        recMiniBtn?.text = "⏹ ${draftWaypoints.size} (cap:$errorCode)"
                     }
                     if (isRecordingRoute && !isCalibrating) {
                         mainHandler.postDelayed(recordLoop, 300L)

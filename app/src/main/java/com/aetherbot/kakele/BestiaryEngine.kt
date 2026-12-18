@@ -1112,13 +1112,16 @@ class BestiaryEngine(
         val ch = rect.height
         if (cw < 80 || ch < 80) return null
 
-        val rx0 = (rect.cRight - (cw * 0.42f).toInt()).coerceIn(0, frame.width - 2)
+        val rx0 = (rect.cRight - (cw * 0.38f).toInt()).coerceIn(0, frame.width - 12)
         val rx1 = (rect.cRight - 1).coerceIn(rx0 + 10, frame.width - 1)
-        val ry0 = (rect.cBot - (ch * 0.11f).toInt()).coerceIn(0, frame.height - 2)
-        val ry1 = (rect.cBot - 1).coerceIn(ry0 + 5, frame.height - 1)
+        val ry0 = (rect.cBot - (ch * 0.14f).toInt()).coerceIn(0, frame.height - 8)
+        val ry1 = (rect.cBot).coerceIn(ry0 + 5, frame.height - 1)
         val rw = rx1 - rx0 + 1
         val rh = ry1 - ry0 + 1
-        if (rw < 16 || rh < 5) return null
+        if (rw < 16 || rh < 5) {
+            lastOcrRawDebug = "roi"
+            return null
+        }
 
         val pixels = IntArray(rw * rh)
         frame.getPixels(pixels, 0, rw, rx0, ry0, rw, rh)
@@ -1139,10 +1142,10 @@ class BestiaryEngine(
                 val mn = minOf(r, g, b)
                 val sat = mx - mn
                 val lum = (r + g + b) / 3
-                if (sat <= 42 && lum >= 115) {
+                if (sat <= 45 && lum >= 110) {
                     gray[rowOff + x] = lum / 255f
                 }
-                if (sat <= 38 && lum >= 175) {
+                if (sat <= 42 && lum >= 152) {
                     mask[rowOff + x] = true
                     cnt++
                 }
@@ -1151,7 +1154,7 @@ class BestiaryEngine(
         }
 
         // Encontra a faixa vertical mais baixa com texto (>= 4 linhas consecutivas com pixels brancos)
-        val minBandH = (rh * 0.28f).toInt().coerceIn(4, 10)
+        val minBandH = (rh * 0.22f).toInt().coerceIn(4, 10)
         var bandTop = -1
         var bandBot = -1
         var y = rh - 1
@@ -1168,7 +1171,10 @@ class BestiaryEngine(
             }
             y--
         }
-        if (bandTop < 0 || bandBot <= bandTop) return null
+        if (bandTop < 0 || bandBot <= bandTop) {
+            lastOcrRawDebug = "noband"
+            return null
+        }
         val textH = bandBot - bandTop + 1
 
         // Segmenta blobs horizontais dentro da faixa de texto
@@ -1198,7 +1204,10 @@ class BestiaryEngine(
             }
         }
         if (inB) rawBlobs.add(Pair(bs, rw - 1))
-        if (rawBlobs.size < 3) return null
+        if (rawBlobs.size < 3) {
+            lastOcrRawDebug = "b${rawBlobs.size}"
+            return null
+        }
 
         // Divide apenas blobs muito largos (dois dígitos grudados) no vale de menor tinta
         val blobs = mutableListOf<Pair<Int, Int>>()
