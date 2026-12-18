@@ -1194,26 +1194,27 @@ class BestiaryEngine(
                 if (sat <= 32 && lum >= 165) {
                     gray[idx] = lum / 255f
                 }
-                if (sat <= 26 && lum >= 218) {
-                    var hasDarkOutline = false
+                if (sat <= 30 && lum >= 210) {
+                    var hasContrastNeighbor = false
                     val oy0 = (y - 3).coerceAtLeast(0)
                     val oy1 = (y + 3).coerceAtMost(rh - 1)
                     val ox0 = (x - 3).coerceAtLeast(0)
                     val ox1 = (x + 3).coerceAtMost(rw - 1)
                     var yy = oy0
-                    while (yy <= oy1 && !hasDarkOutline) {
+                    while (yy <= oy1 && !hasContrastNeighbor) {
                         val oRow = yy * rw
                         var xx = ox0
                         while (xx <= ox1) {
-                            if (lumArr[oRow + xx] <= 135) {
-                                hasDarkOutline = true
+                            val nIdx = oRow + xx
+                            if (lumArr[nIdx] <= 175 || satArr[nIdx] >= 38) {
+                                hasContrastNeighbor = true
                                 break
                             }
                             xx++
                         }
                         yy++
                     }
-                    if (hasDarkOutline) {
+                    if (hasContrastNeighbor) {
                         mask[idx] = true
                         cnt++
                     }
