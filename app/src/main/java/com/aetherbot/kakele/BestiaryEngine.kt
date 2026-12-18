@@ -2324,61 +2324,32 @@ class BestiaryEngine(
             onStatusChanged("WP ${idx + 1}/$n: tentando alcançar (${cur.x},${cur.y})")
         }
 
-        // 3) Ajuste fino de 1 a 2,5 tiles pelo D-Pad (55ms = 1 tile exato, sem pular por cima do destino!)
-        if (dist <= 2.5f) {
-            val dir = if (abs(dx) >= abs(dy)) {
-                if (dx > 0f) "R" else "L"
-            } else {
-                if (dy > 0f) "D" else "U"
-            }
-            val pt = getTouchpadTarget(dir, frame.width, frame.height)
-            onTap(pt.x, pt.y, 55L)
-            lastTapTime = now
-            nextWpReadyTime = now + 450L
-            onStatusChanged("WP ${idx + 1}/$n (${dirTag()}) passo $dir (${cur.x},${cur.y})→(${wp.wx.toInt()},${wp.wy.toInt()})")
-            return
+        // 3) Navegação 100% D-Pad guiada por coordenadas exatas (X,Y,Z) do Google ML Kit:
+        //    - Nunca clica no Mapa (zero erro de escala, zero erro de centro, zero desvio para a grama!)
+        //    - Escolhe sempre o eixo com maior diferença (X ou Y) e dá passo contínuo longe / passo curto perto.
+        val dir = if (abs(dx) >= abs(dy)) {
+            if (dx > 0f) "R" else "L"
+        } else {
+            if (dy > 0f) "D" else "U"
         }
 
-        // 4) Calcula o clique a partir do centro do canvas detectado do Mapa.
-        // Sem nudges ou fatores variáveis: o destino não pode oscilar entre tiles.
-        val pxPerTile = rect.width.toFloat() / 44.0f
-        val maxClickTiles = 11.0f
-        // Freio anti-ultrapassagem: mira 2 tiles ANTES do ponto no Mapa para nunca passar direto por inércia;
-        // os últimos 1-2 tiles são cravados pelo passo curto (55ms) no D-Pad.
-        val safeDist = (dist - 2.0f).coerceAtLeast(1.0f).coerceAtMost(maxClickTiles)
-        val scale = safeDist / dist.coerceAtLeast(0.01f)
-        var stepDx = dx * scale
-        var stepDy = dy * scale
-        var clickX = rect.centerX + stepDx * pxPerTile
-        var clickY = rect.centerY + stepDy * pxPerTile
-
-        // Protege margem interna do Mapa e evita clicar em cima do texto de coordenadas no canto inferior direito
-        val pad = (rect.width * 0.05f).coerceAtLeast(6f)
-        val coordZoneX = rect.cRight - rect.width * 0.44f
-        val coordZoneY = rect.cBot - rect.height * 0.14f
-        if (clickX >= coordZoneX && clickY >= coordZoneY) {
-            stepDx *= 0.72f
-            stepDy *= 0.72f
-            clickX = rect.centerX + stepDx * pxPerTile
-            clickY = rect.centerY + stepDy * pxPerTile
+        val pt = getTouchpadTarget(dir, frame.width, frame.height)
+        val holdMs = when {
+            dist > 5.0f -> 260L
+            dist > 2.5f -> 130L
+            else -> 55L
+        }
+        val waitMs = when {
+            dist > 5.0f -> 420L
+            dist > 2.5f -> 360L
+            else -> 380L
         }
 
-        // Evita clicar em cima do nosso HUD flutuante se estiver sobreposto ao Mapa
-        if (hudRight > hudLeft && hudBottom > hudTop && clickX in hudLeft..hudRight && clickY in hudTop..hudBottom) {
-            stepDx *= 0.55f
-            stepDy *= 0.55f
-            clickX = rect.centerX + stepDx * pxPerTile
-            clickY = rect.centerY + stepDy * pxPerTile
-        }
-
-        clickX = clickX.coerceIn(rect.cLeft + pad, rect.cRight - pad)
-        clickY = clickY.coerceIn(rect.cTop + pad, rect.cBot - pad)
-
-        tapMap(now, clickX, clickY, jitter = 0f)
-        // Aguarda o personagem caminhar pelo pathfinding nativo (re-clica mais rápido se estiver perto)
-        nextWpReadyTime = now + if (dist > 8f) 1350L else 900L
+        onTap(pt.x, pt.y, holdMs)
+        lastTapTime = now
+        nextWpReadyTime = now + waitMs
         val distStr = (Math.round(dist * 10f) / 10f).toString()
-        onStatusChanged("WP ${idx + 1}/$n (${dirTag()}) (${cur.x},${cur.y})→(${wp.wx.toInt()},${wp.wy.toInt()}) d$distStr")
+        onStatusChanged("WP ${idx + 1}/$n (${dirTag()}) pad $dir (${cur.x},${cur.y})→(${wp.wx.toInt()},${wp.wy.toInt()}) d$distStr")
     }
 
     private fun handleWaypointStep(frame: Bitmap, now: Long, cameraMoved: Boolean) {
