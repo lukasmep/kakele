@@ -1405,8 +1405,10 @@ class BestiaryEngine(
                     bestDigit = d
                 }
             }
-            if (bestDigit in 0..9 && bestNcc > 0.28f) {
+            if (bestDigit in 0..9 && bestNcc > 0.42f) {
                 sb.append(bestDigit)
+            } else {
+                sb.append('?')
             }
         }
 
@@ -1415,20 +1417,22 @@ class BestiaryEngine(
         val parsed = parseWorldCoord(rawStr) ?: return null
         if (!applyTemporalFilter) return parsed
 
-        // Filtro anti-glitch: rejeita salto impossível (> 30 tiles em < 4s no mesmo andar) a menos que se repita
+        // Filtro anti-glitch rigoroso (v64): rejeita qualquer salto > 7,5 tiles em < 3s (ex.: dígito 201 lido como 215)
+        // a menos que a próxima leitura confirme a mesma região (<= 3 tiles de diferença)
         val now = System.currentTimeMillis()
         val prev = lastValidCoord
-        if (prev != null && now - lastValidCoordTime < 4500L && prev.z == parsed.z) {
+        if (prev != null && now - lastValidCoordTime < 3500L && prev.z == parsed.z) {
             val jump = hypot((parsed.x - prev.x).toDouble(), (parsed.y - prev.y).toDouble())
-            if (jump > 30.0) {
+            if (jump > 7.5) {
                 val pend = pendingGlitchCoord
-                if (pend != null && hypot((parsed.x - pend.x).toDouble(), (parsed.y - pend.y).toDouble()) <= 6.0) {
+                if (pend != null && hypot((parsed.x - pend.x).toDouble(), (parsed.y - pend.y).toDouble()) <= 3.0) {
                     lastValidCoord = parsed
                     lastValidCoordTime = now
                     pendingGlitchCoord = null
                     return parsed
                 }
                 pendingGlitchCoord = parsed
+                lastOcrRawDebug = "chk:${parsed.x},${parsed.y}"
                 return null
             }
         }
@@ -2468,7 +2472,7 @@ class BestiaryEngine(
 
         // 3) Calcula clique a partir do CENTRO EXATO do canvas do Mapa (onde o personagem fica fixo no Kakele)
         val pxPerTile = rect.width.toFloat() / 44.5f
-        val maxClickTiles = 14.0f
+        val maxClickTiles = 11.0f
 
         // Se o clique anterior deu "Não é possível chegar lá.", alterna pequenos ajustes (±1 tile)
         // e encurta o clique para acertar exatamente o meio do corredor caminhável
