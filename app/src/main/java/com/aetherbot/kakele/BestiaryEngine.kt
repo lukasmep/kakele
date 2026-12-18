@@ -737,10 +737,10 @@ class BestiaryEngine(
     private val scrOdomMaxShiftX = 36
     private val scrOdomMaxShiftY = 28
     private val scrOdomCap = 40
-    private val scrOdomX0 = 0.22f
-    private val scrOdomX1 = 0.60f
-    private val scrOdomY0 = 0.22f
-    private val scrOdomY1 = 0.72f
+    private val scrOdomX0 = 0.16f
+    private val scrOdomX1 = 0.84f
+    private val scrOdomY0 = 0.18f
+    private val scrOdomY1 = 0.76f
 
     /**
      * Grade 76x60 em tons de cinza da região central do jogo (fora do HUD do bot, D-Pad e barras).
@@ -1764,7 +1764,33 @@ class BestiaryEngine(
     }
 
     /**
-     * Navegação Híbrida v42 (Odometria de Tela + Âncoras do Minimapa Inteiro 12x12):
+     * Verifica se o waypoint targetIdx tem assinatura de minimapa 12x12 ÚNICA em relação
+     * a qualquer outro ponto da rota distante (> 3 tiles). Se for única, permite zerar
+     * qualquer drift de odometria mesmo que a distância estimada esteja > 3,5 tiles!
+     */
+    private fun isUniqueMinimapMatch(
+        live12: IntArray,
+        targetIdx: Int,
+        targetMad: Float,
+        targetNcc: Float,
+        minGap: Float = 2.5f
+    ): Boolean {
+        val tw = activeWaypoints[targetIdx]
+        val tScore = targetMad + (1f - targetNcc) * 14f
+        for (i in activeWaypoints.indices) {
+            if (i == targetIdx) continue
+            val ow = activeWaypoints[i]
+            val sep = hypot((ow.wx - tw.wx).toDouble(), (ow.wy - tw.wy).toDouble())
+            if (sep < 3.0) continue
+            val (mad, ncc) = compareFullMinimap12(live12, ow.tpl)
+            val oScore = mad + (1f - ncc) * 14f
+            if (oScore - tScore < minGap) return false
+        }
+        return true
+    }
+
+    /**
+     * Navegação Híbrida v48 (Odometria de Tela + Âncoras do Minimapa Inteiro 12x12):
      * - Funciona em 100% dos biomas, cavernas, neve, areia, corredores idênticos e grama lisa.
      * - Nunca confunde corredores parecidos (usa o minimapa inteiro 12x12 como âncora).
      * - Nunca trava com "Fora da rota" quando o ponto está a vários quadrados de distância.
@@ -1870,23 +1896,52 @@ class BestiaryEngine(
         if (wpStartedAt == 0L) wpStartedAt = now
         if (wpTotalStartedAt == 0L) wpTotalStartedAt = now
 
-        // 2) CORREÇÃO DE ÂNCORA PELO MINIMAPA INTEIRO (zera drift sem nunca pular o WP da curva!)
-        // v46: só vale se a odometria também diz que o ponto está PERTO (corredores iguais enganavam o minimapa
-        // e o bot dava "✓" sem ter andado).
+        // 2) CORREÇÃO DE ÂNCORA PELO MINIMAPA INTEIRO (v48):
+        //    - Se o alvo atual combina forte com o minimapa E (está perto OU é único na rota),
+        //      zera o drift da odometria IMEDIATAMENTE (impede travar na escada com livePos=5.3 vs WP1=0.0!).
+        //    - Também checa se chegamos em um marco único da ponta (WP 1 ou WP N) ou vizinho imediato.
         val preDist = hypot(
             (activeWaypoints[idx].wx - livePosX).toDouble(),
             (activeWaypoints[idx].wy - livePosY).toDouble()
         ).toFloat()
-        if (live12 != null && preDist <= 3.2f) {
+        if (live12 != null) {
             val targetWp = activeWaypoints[idx]
             val (tMad, tNcc) = compareFullMinimap12(live12, targetWp.tpl)
-            if (tMad < 9.5f && tNcc >= 0.80f) {
+            val nearMatch = preDist <= 3.5f && tMad < 11.0f && tNcc >= 0.76f
+            val uniqueMatch = tMad < 13.0f && tNcc >= 0.72f && isUniqueMinimapMatch(live12, idx, tMad, tNcc)
+            if (nearMatch || uniqueMatch) {
                 livePosX = targetWp.wx
                 livePosY = targetWp.wy
                 advanceWaypoint(now)
                 nextWpReadyTime = now + 180L
                 onStatusChanged("WP ${idx + 1}/$n ✓ → WP ${currentWpIndex + 1} (${dirTag()})")
                 return
+            }
+
+            // Se a odometria acumulou drift e já estamos em cima do WP anterior (ex.: chegamos na ponta WP 1),
+            // corrige a coordenada silenciosamente para apontar na direção certa!
+            if (preDist > 2.5f && n > 1) {
+                val uniqueAny = matchFullMinimapUnique(live12, maxMad = 11.5f, minNcc = 0.78f)
+                if (uniqueAny != null && uniqueAny.first != idx) {
+                    val uIdx = uniqueAny.first
+                    val uWp = activeWaypoints[uIdx]
+                    val driftFromLive = hypot((uWp.wx - livePosX).toDouble(), (uWp.wy - livePosY).toDouble()).toFloat()
+                    if (driftFromLive > 2.2f) {
+                        livePosX = uWp.wx
+                        livePosY = uWp.wy
+                        // Se era uma ponta (WP 1 ou WP N), garante o sentido correto de volta
+                        val newDir = when {
+                            waypointPingPong && uIdx == 0 -> 1
+                            waypointPingPong && uIdx == n - 1 -> -1
+                            else -> wpDirection
+                        }
+                        val s = stepIndex(uIdx, newDir)
+                        gotoWaypoint(s.first, s.second, now, fromIdx = uIdx)
+                        nextWpReadyTime = now + 180L
+                        onStatusChanged("Âncora WP ${uIdx + 1}/$n ✓ → WP ${currentWpIndex + 1} (${dirTag()})")
+                        return
+                    }
+                }
             }
         }
 
@@ -1895,7 +1950,7 @@ class BestiaryEngine(
         val dy = wp.wy - livePosY
         val distTiles = hypot(dx.toDouble(), dy.toDouble()).toFloat()
 
-        // 3) CHEGOU NO PONTO POR COORDENADA (tolerância ~1,25 quadrado)
+        // 3) CHEGOU NO PONTO POR COORDENADA (tolerância ~1,6 quadrado)
         if (distTiles <= 1.6f) {
             advanceWaypoint(now)
             nextWpReadyTime = now + 180L
@@ -1912,16 +1967,19 @@ class BestiaryEngine(
             wpStartedAt = now
         }
 
-        // Timeout por falta de progresso ou limite máximo: re-sincroniza pelo minimapa inteiro ou avança!
+        // Timeout por falta de progresso ou limite máximo: re-sincroniza pelo minimapa inteiro (sem limite curto se for único!)
         if (now - wpStartedAt > wpNoProgressTimeoutMs || now - wpTotalStartedAt > wpHardTimeoutMs) {
-            if (live12 != null && now - lastWpFullScanTime >= 2000L) {
+            if (live12 != null && now - lastWpFullScanTime >= 1500L) {
                 lastWpFullScanTime = now
-                val resync = matchFullMinimapBest(live12, activeWaypoints.indices, maxMad = 18f, minNcc = 0.60f)
-                val resyncOk = resync != null && hypot(
-                    (activeWaypoints[resync.first].wx - livePosX).toDouble(),
-                    (activeWaypoints[resync.first].wy - livePosY).toDouble()
-                ) <= 6.0
-                if (resync != null && resyncOk) {
+                // 1) Tenta primeiro casamento ÚNICO em qualquer ponto da rota (resolve drift de 5+ tiles na escada!)
+                val resyncUnique = matchFullMinimapUnique(live12, maxMad = 22f, minNcc = 0.55f)
+                val resync = resyncUnique ?: matchFullMinimapBest(live12, activeWaypoints.indices, maxMad = 18f, minNcc = 0.60f)?.takeIf {
+                    hypot(
+                        (activeWaypoints[it.first].wx - livePosX).toDouble(),
+                        (activeWaypoints[it.first].wy - livePosY).toDouble()
+                    ) <= 7.0
+                }
+                if (resync != null) {
                     val rIdx = resync.first
                     livePosX = activeWaypoints[rIdx].wx
                     livePosY = activeWaypoints[rIdx].wy
@@ -1931,6 +1989,12 @@ class BestiaryEngine(
                     onStatusChanged("Re-sincronizado no WP ${rIdx + 1} → WP ${currentWpIndex + 1} (${dirTag()})")
                     return
                 }
+            }
+            // Se não achou pelo minimapa e pulou o WP (ex.: encostado na parede do WP 1),
+            // ajusta livePos para a coordenada do WP pulado se estava relativamente perto, evitando repetir a mesma parede
+            if (distTiles <= 6.0f) {
+                livePosX = wp.wx
+                livePosY = wp.wy
             }
             advanceWaypoint(now)
             onStatusChanged("WP ${idx + 1} pulado$dbg → WP ${currentWpIndex + 1} (${dirTag()})")
@@ -1983,8 +2047,10 @@ class BestiaryEngine(
         // Se travou por 2+ frames (ex.: monstro passou na frente ou quina de parede):
         if (wpStuckFrames >= 2) {
             wpStuckTotal++
-            if (wpStuckTotal >= 7 && distTiles <= 2.2f) {
+            if (wpStuckTotal >= 6 && distTiles <= 3.0f) {
                 wpStuckTotal = 0
+                livePosX = wp.wx
+                livePosY = wp.wy
                 advanceWaypoint(now)
                 nextWpReadyTime = now + 180L
                 onStatusChanged("WP ${idx + 1}/$n ✓ (parede)$dbg → WP ${currentWpIndex + 1} (${dirTag()})")
