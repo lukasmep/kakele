@@ -222,6 +222,7 @@ class BestiaryEngine(
     private var lastDpadCoordX = Int.MIN_VALUE
     private var lastDpadCoordY = Int.MIN_VALUE
     private var sameCoordHits = 0
+    private var ocrMissStreak = 0
     private var wpStuckTotal = 0   // tentativas seguidas de andar sem a câmera mexer (parede = chegou)
     private var wpInitialized = false
     private val mmFullGrid = 12
@@ -1007,6 +1008,12 @@ class BestiaryEngine(
         }
 
         val fixed = getFixedMapaCanvas(frame.width, frame.height)
+        if (detected != null &&
+            abs(detected.cRight - fixed.cRight) <= 18 &&
+            abs(detected.cBot - fixed.cBot) <= 18
+        ) {
+            return null
+        }
         val fixedCoord = readMapaCoords(frame, fixed, applyTemporalFilter)
         if (fixedCoord != null) {
             mapaWinLeft = (fixed.winLeft - 6).coerceAtLeast(0).toFloat()
@@ -1167,11 +1174,11 @@ class BestiaryEngine(
         val ch = rect.height
         if (cw < 80 || ch < 80) return null
 
-        // Recorta o canto inferior direito interno do Mapa com folga extra para não cortar dígitos
-        val rx0 = (rect.cRight - (cw * 0.50f).toInt()).coerceIn(0, frame.width - 12)
-        val rx1 = (rect.cRight).coerceIn(rx0 + 10, frame.width)
+        // Recorta o canto inferior direito interno do Mapa com folga na direita/base para nunca cortar ",0"
+        val rx0 = (rect.cRight - (cw * 0.52f).toInt()).coerceIn(0, frame.width - 12)
+        val rx1 = (rect.cRight + 6).coerceIn(rx0 + 10, frame.width)
         val ry0 = (rect.cBot - (ch * 0.16f).toInt()).coerceIn(0, frame.height - 8)
-        val ry1 = (rect.cBot + 4).coerceIn(ry0 + 6, frame.height)
+        val ry1 = (rect.cBot + 6).coerceIn(ry0 + 6, frame.height)
         val rw = rx1 - rx0
         val rh = ry1 - ry0
         if (rw < 16 || rh < 6) {
@@ -1195,19 +1202,7 @@ class BestiaryEngine(
         val pixels = IntArray(rw * rh)
         frame.getPixels(pixels, 0, rw, rx0, ry0, rw, rh)
 
-        fun runMaskPass(minChannel: Int, maxSat: Int): String {
-            val maskPixels = IntArray(rw * rh)
-            for (i in 0 until rw * rh) {
-                val p = pixels[i]
-                val r = (p shr 16) and 0xFF
-                val g = (p shr 8) and 0xFF
-                val b = p and 0xFF
-                val minC = minOf(r, g, b)
-                val maxC = maxOf(r, g, b)
-                val sat = maxC - minC
-                // Apenas branco puro do texto (X,Y,Z) vira PRETO; água azul/ciano, grama, telhado e piso cinza viram BRANCO
-                maskPixels[i] = if (minC >= minChannel && sat <= maxSat) Color.BLACK else Color.WHITE
-            }
+        fun runSmoothMask(maskPixels: IntArray): String {
             var maskBmp: Bitmap? = null
             var maskScaled: Bitmap? = null
             var paddedBmp: Bitmap? = null
@@ -1215,9 +1210,9 @@ class BestiaryEngine(
                 maskBmp = Bitmap.createBitmap(maskPixels, rw, rh, Bitmap.Config.ARGB_8888)
                 val sw = rw * 4
                 val sh = rh * 4
-                // filter=false preserva a nitidez pixel-art da fonte do Kakele sem borrar as bordas
-                maskScaled = Bitmap.createScaledBitmap(maskBmp, sw, sh, false)
-                val pad = 18
+                // filter=true suaviza os degraus pixelados para a rede neural do ML Kit reconhecer os dígitos
+                maskScaled = Bitmap.createScaledBitmap(maskBmp, sw, sh, true)
+                val pad = 24
                 paddedBmp = Bitmap.createBitmap(sw + pad * 2, sh + pad * 2, Bitmap.Config.ARGB_8888)
                 val canvas = Canvas(paddedBmp)
                 canvas.drawColor(Color.WHITE)
@@ -1230,47 +1225,94 @@ class BestiaryEngine(
             }
         }
 
-        // Passada 1: Máscara Branco Puro (minC >= 215, sat <= 35) — elimina 100% da água azul/rio/mar e pisos claros
-        val raw1 = runMaskPass(215, 35)
+        // Passada 1 (v81): Texto branco COM contorno escuro do Kakele ao redor (raio 2px).
+        // Apaga 100% do piso cinza de pedra, telhados claros, grama e água azul, preservando só (X,Y,Z)!
+        val isDark = BooleanArray(rw * rh)
+        for (i in 0 until rw * rh) {
+            val p = pixels[i]
+            val r = (p shr 16) and 0xFF
+            val g = (p shr 8) and 0xFF
+            val b = p and 0xFF
+            if (maxOf(r, g, b) <= 95) isDark[i] = true
+        }
+        val outlineMask = IntArray(rw * rh) { Color.WHITE }
+        for (y in 0 until rh) {
+            val rowOff = y * rw
+            for (x in 0 until rw) {
+                val p = pixels[rowOff + x]
+                val r = (p shr 16) and 0xFF
+                val g = (p shr 8) and 0xFF
+                val b = p and 0xFF
+                val minC = minOf(r, g, b)
+                val maxC = maxOf(r, g, b)
+                if (minC >= 195 && (maxC - minC) <= 38) {
+                    var hasOutline = false
+                    val y0 = (y - 2).coerceAtLeast(0)
+                    val y1 = (y + 2).coerceAtMost(rh - 1)
+                    val x0 = (x - 2).coerceAtLeast(0)
+                    val x1 = (x + 2).coerceAtMost(rw - 1)
+                    loop@ for (ny in y0..y1) {
+                        val nOff = ny * rw
+                        for (nx in x0..x1) {
+                            if (isDark[nOff + nx]) {
+                                hasOutline = true
+                                break@loop
+                            }
+                        }
+                    }
+                    if (hasOutline) outlineMask[rowOff + x] = Color.BLACK
+                }
+            }
+        }
+        val raw1 = runSmoothMask(outlineMask)
         if (raw1.isNotEmpty()) {
             cleanText = raw1
             parsed = parseWorldCoordMlKit(raw1)
         }
 
-        // Passada 2: Máscara Branco Suave (minC >= 180, sat <= 35) — cobre leve suavização da fonte
-        if (parsed == null) {
-            val raw2 = runMaskPass(180, 35)
-            if (raw2.isNotEmpty()) {
-                cleanText = raw2
-                parsed = parseWorldCoordMlKit(raw2)
-            }
-        }
-
-        // Passada 2b: Máscara Neutro-Fino (minC >= 145, sat <= 26) — recupera traços finos de dígitos
-        // suavizados com a borda preta, mantendo 100% da água azul e grama verde bloqueadas (sat alta)
-        if (parsed == null) {
-            val raw2b = runMaskPass(145, 26)
-            if (raw2b.isNotEmpty()) {
-                cleanText = raw2b
-                parsed = parseWorldCoordMlKit(raw2b)
-            }
-        }
-
-        // Passada 3 (fallback): recorte colorido 3x original
+        // Passada 2: Recorte colorido 4x suave COM margem escura de 24px (evita texto colado na borda)
         if (parsed == null) {
             var crop: Bitmap? = null
             var scaled: Bitmap? = null
+            var padded: Bitmap? = null
             try {
                 crop = Bitmap.createBitmap(frame, rx0, ry0, rw, rh)
-                scaled = Bitmap.createScaledBitmap(crop, rw * 3, rh * 3, true)
-                val raw3 = runMlKitOnBitmap(scaled)
-                if (raw3.isNotEmpty()) {
-                    cleanText = raw3
-                    parsed = parseWorldCoordMlKit(raw3)
+                val sw = rw * 4
+                val sh = rh * 4
+                scaled = Bitmap.createScaledBitmap(crop, sw, sh, true)
+                val pad = 24
+                padded = Bitmap.createBitmap(sw + pad * 2, sh + pad * 2, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(padded)
+                canvas.drawColor(Color.rgb(24, 24, 24))
+                canvas.drawBitmap(scaled, pad.toFloat(), pad.toFloat(), null)
+                val raw2 = runMlKitOnBitmap(padded)
+                if (raw2.isNotEmpty()) {
+                    cleanText = raw2
+                    parsed = parseWorldCoordMlKit(raw2)
                 }
             } finally {
+                padded?.recycle()
                 scaled?.recycle()
                 crop?.recycle()
+            }
+        }
+
+        // Passada 3 (fallback): Máscara branco puro suave (minC >= 205, sat <= 32)
+        if (parsed == null) {
+            val whiteMask = IntArray(rw * rh)
+            for (i in 0 until rw * rh) {
+                val p = pixels[i]
+                val r = (p shr 16) and 0xFF
+                val g = (p shr 8) and 0xFF
+                val b = p and 0xFF
+                val minC = minOf(r, g, b)
+                val maxC = maxOf(r, g, b)
+                whiteMask[i] = if (minC >= 205 && (maxC - minC) <= 32) Color.BLACK else Color.WHITE
+            }
+            val raw3 = runSmoothMask(whiteMask)
+            if (raw3.isNotEmpty()) {
+                cleanText = raw3
+                parsed = parseWorldCoordMlKit(raw3)
             }
         }
 
@@ -2151,6 +2193,7 @@ class BestiaryEngine(
         sameCoordHits = 0
         lastDpadCoordX = Int.MIN_VALUE
         lastDpadCoordY = Int.MIN_VALUE
+        ocrMissStreak = 0
     }
 
     private fun advanceWaypoint(now: Long) {
@@ -2309,10 +2352,35 @@ class BestiaryEngine(
 
         val resolved = resolveMapaAndCoords(frame, applyTemporalFilter = true)
         if (resolved == null) {
+            ocrMissStreak++
+            val prev = lastValidCoord
+            // Se já estava andando e o OCR falhou 2x seguidas num piso difícil, dá 1 passo curto (80ms)
+            // na direção do waypoint para deslocar o fundo do Mapa e destravar a leitura na hora!
+            if (wpInitialized && ocrMissStreak >= 2 && prev != null &&
+                now - lastValidCoordTime < 8000L && !lastOcrRawDebug.startsWith("chk:")
+            ) {
+                val idx = currentWpIndex % n
+                val wp = activeWaypoints[idx]
+                val dx = wp.wx - prev.x.toFloat()
+                val dy = wp.wy - prev.y.toFloat()
+                val dir = if (abs(dx) >= abs(dy)) {
+                    if (dx >= 0f) "R" else "L"
+                } else {
+                    if (dy >= 0f) "D" else "U"
+                }
+                val pt = getTouchpadTarget(dir, frame.width, frame.height)
+                onTap(pt.x, pt.y, 80L)
+                lastTapTime = now
+                ocrMissStreak = 0
+                nextWpReadyTime = now + 380L
+                onStatusChanged("WP ${idx + 1}/$n destravando OCR ($dir)")
+                return
+            }
             onStatusChanged("Encaixe o Mapa na Guia (OCR:${lastOcrRawDebug.take(8)})")
-            nextWpReadyTime = now + 700L
+            nextWpReadyTime = now + 380L
             return
         }
+        ocrMissStreak = 0
         val rect = resolved.first
         val cur = resolved.second
 
