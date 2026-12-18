@@ -1195,7 +1195,7 @@ class BestiaryEngine(
                 if (sat <= 32 && lum >= 165) {
                     gray[idx] = lum / 255f
                 }
-                if (sat <= 30 && lum >= 210) {
+                if (sat <= 34 && lum >= 185) {
                     var hasContrastNeighbor = false
                     val oy0 = (y - 3).coerceAtLeast(0)
                     val oy1 = (y + 3).coerceAtMost(rh - 1)
@@ -1406,7 +1406,7 @@ class BestiaryEngine(
                     bestDigit = d
                 }
             }
-            if (bestDigit in 0..9 && bestNcc > 0.36f) {
+            if (bestDigit in 0..9 && bestNcc > 0.25f) {
                 sb.append(bestDigit)
             } else {
                 sb.append('?')
