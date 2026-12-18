@@ -1237,12 +1237,22 @@ class BestiaryEngine(
             parsed = parseWorldCoordMlKit(raw1)
         }
 
-        // Passada 2: Máscara Branco Suave (minC >= 190, sat <= 42) — cobre leve suavização da fonte
+        // Passada 2: Máscara Branco Suave (minC >= 180, sat <= 35) — cobre leve suavização da fonte
         if (parsed == null) {
-            val raw2 = runMaskPass(190, 42)
+            val raw2 = runMaskPass(180, 35)
             if (raw2.isNotEmpty()) {
                 cleanText = raw2
                 parsed = parseWorldCoordMlKit(raw2)
+            }
+        }
+
+        // Passada 2b: Máscara Neutro-Fino (minC >= 145, sat <= 26) — recupera traços finos de dígitos
+        // suavizados com a borda preta, mantendo 100% da água azul e grama verde bloqueadas (sat alta)
+        if (parsed == null) {
+            val raw2b = runMaskPass(145, 26)
+            if (raw2b.isNotEmpty()) {
+                cleanText = raw2b
+                parsed = parseWorldCoordMlKit(raw2b)
             }
         }
 
@@ -2392,15 +2402,16 @@ class BestiaryEngine(
         }
 
         val pt = getTouchpadTarget(dir, frame.width, frame.height)
-        // Se estiver desviando de quina/obstáculo (eixo secundário), dá sempre apenas 1 passo curto (80ms)
-        // para contornar sem nunca jogar o boneco para fora da estrada.
+        // Usa a distância APENAS do eixo escolhido (axisDist) em vez da diagonal total (dist),
+        // evitando segurar tempo longo para andar só 1-2 tiles de lado e cair na grama!
+        val axisDist = if (goHorizontal) abs(dx) else abs(dy)
         val holdMs = if (useSecondaryAxis) {
             80L
         } else {
             when {
-                dist > 6.0f -> 520L
-                dist > 3.5f -> 340L
-                dist > 1.5f -> 170L
+                axisDist > 6.0f -> 520L
+                axisDist > 3.5f -> 340L
+                axisDist > 1.5f -> 170L
                 else -> 80L
             }
         }
@@ -2408,9 +2419,9 @@ class BestiaryEngine(
             240L
         } else {
             when {
-                dist > 6.0f -> 540L
-                dist > 3.5f -> 360L
-                dist > 1.5f -> 220L
+                axisDist > 6.0f -> 540L
+                axisDist > 3.5f -> 360L
+                axisDist > 1.5f -> 220L
                 else -> 220L
             }
         }
