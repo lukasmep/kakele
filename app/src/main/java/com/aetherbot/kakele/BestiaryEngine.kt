@@ -1195,7 +1195,7 @@ class BestiaryEngine(
                 if (sat <= 32 && lum >= 165) {
                     gray[idx] = lum / 255f
                 }
-                if (sat <= 34 && lum >= 185) {
+                if (sat <= 32 && lum >= 195) {
                     var hasContrastNeighbor = false
                     val oy0 = (y - 3).coerceAtLeast(0)
                     val oy1 = (y + 3).coerceAtMost(rh - 1)
@@ -1343,15 +1343,27 @@ class BestiaryEngine(
             return null
         }
 
+        // Filtro da DIREITA para a ESQUERDA (v67): o texto (X,Y,Z) fica sempre colado no canto direito.
+        // Qualquer pixel branco solto do mapa à esquerda (separado por um vão > 0.9*refH) é descartado!
+        val maxCharGap = maxOf(4, (refH * 0.90f).toInt())
+        var startIdx = blobBounds.size - 1
+        while (startIdx > 0) {
+            val prevRight = blobBounds[startIdx - 1][1]
+            val curLeft = blobBounds[startIdx][0]
+            if (curLeft - prevRight > maxCharGap) break
+            startIdx--
+        }
+        val cleanBlobs = blobBounds.subList(startIdx, blobBounds.size)
+
         val tpls = digitTemplates
         val sb = StringBuilder()
-        for (bb in blobBounds) {
+        for (bb in cleanBlobs) {
             val a = bb[0]; val b = bb[1]; val yMin = bb[2]; val yMax = bb[3]
             val bh = yMax - yMin + 1
             val bw = b - a + 1
 
-            // Vírgula: estreita, baixa (<= 48% da altura real do dígito) e encostada na linha de base
-            if (bh <= maxOf(2, (refH * 0.48f).toInt()) && bw <= maxOf(3, (refH * 0.45f).toInt()) && yMax >= refBot - 2) {
+            // Vírgula: estreita, baixa (<= 56% da altura do dígito) e na metade inferior da linha
+            if (bh <= maxOf(2, (refH * 0.56f).toInt()) && bw <= maxOf(3, (refH * 0.52f).toInt()) && yMin >= refBot - (refH * 0.60f).toInt()) {
                 sb.append(',')
                 continue
             }
