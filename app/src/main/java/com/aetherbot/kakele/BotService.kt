@@ -571,7 +571,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v83"
+            text = "⠿ v84"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1783,8 +1783,8 @@ class BotService : AccessibilityService() {
                                                     }
                                                 }
 
-                                                // Salva o 1º ponto, a cada >= 2 passos, em curvas ou ao mudar de andar!
-                                                if (isFirst || floorChanged || dist >= 2.0f || (turnedCorner && dist >= 1.5f)) {
+                                                // Salva o 1º ponto, a cada 1 SQM, em curvas ou ao mudar de andar!
+                                                if (isFirst || floorChanged || dist >= 1.0f) {
                                                     if (!isFirst && dist >= 1.5f) {
                                                         prevRecDirX = dx / dist
                                                         prevRecDirY = dy / dist
@@ -1986,7 +1986,7 @@ class BotService : AccessibilityService() {
                 }
             }
 
-            // Subdivide cada trecho reto ortogonal a cada 2 passos mantendo todas as esquinas exatas
+            // Subdivide cada trecho reto ortogonal a cada 1 SQM mantendo todas as esquinas exatas
             val dense = mutableListOf<FloatArray>()
             for (i in out.indices) {
                 val curP = out[i]
@@ -2002,13 +2002,13 @@ class BotService : AccessibilityService() {
                 val segDx = (curP[0] - prevP[0]).toInt()
                 val segDy = (curP[1] - prevP[1]).toInt()
                 val totalSteps = kotlin.math.max(kotlin.math.abs(segDx), kotlin.math.abs(segDy))
-                if (totalSteps > 2 && (segDx == 0 || segDy == 0)) {
+                if (totalSteps > 1 && (segDx == 0 || segDy == 0)) {
                     val stepX = if (segDx == 0) 0 else if (segDx > 0) 1 else -1
                     val stepY = if (segDy == 0) 0 else if (segDy > 0) 1 else -1
-                    var s = 2
+                    var s = 1
                     while (s < totalSteps) {
                         dense.add(floatArrayOf(prevP[0] + stepX * s, prevP[1] + stepY * s, curP[2]))
-                        s += 2
+                        s += 1
                     }
                 }
                 dense.add(curP)

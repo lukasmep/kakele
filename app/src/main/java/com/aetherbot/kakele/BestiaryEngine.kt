@@ -2468,11 +2468,12 @@ class BestiaryEngine(
         val dy = wp.wy - cur.y.toFloat()
         val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
 
-        // 2a) Modo Rápido (rota validada): se uma passada longa em linha reta já passou por um
-        // waypoint intermediário colinear (ex.: gravado a cada 2 passos), avança automaticamente sem voltar atrás!
-        if (routeValidated && n > 1 && (wp.wz == 0 || wp.wz == cur.z)) {
+        // 2a) Anti-vai-e-volta (v84 — funciona na 1ª volta e no Modo Rápido):
+        // Se um passo (ex.: Hur + Montaria) já passou por cima de 1 ou mais SQMs intermediários na direção certa,
+        // avança direto sem ficar voltando atrás ("sambando").
+        if (n > 1 && (wp.wz == 0 || wp.wz == cur.z)) {
             var skipped = 0
-            while (skipped < 3) {
+            while (skipped < 6) {
                 val cIdx = currentWpIndex % n
                 val cWp = activeWaypoints[cIdx]
                 val nextStep = stepIndex(cIdx, wpDirection)
@@ -2488,22 +2489,48 @@ class BestiaryEngine(
                 val passedV = sameV && ((segDy > 0f && cur.y >= cWp.wy && cur.y <= nWp.wy) || (segDy < 0f && cur.y <= cWp.wy && cur.y >= nWp.wy))
                 if (passedH || passedV) {
                     gotoWaypoint(nIdx, nextStep.second, now, fromIdx = cIdx)
+                    if (!routeValidated) routeVisitedCount++
                     skipped++
                 } else {
                     break
                 }
             }
             if (skipped > 0) {
+                if (!routeValidated && routeVisitedCount >= n) {
+                    if (routeCleanLap) {
+                        routeValidated = true
+                        onStatusChanged("Rota validada ✓ Modo Rápido ⚡ (${cur.x},${cur.y})")
+                        nextWpReadyTime = now + 60L
+                        return
+                    } else {
+                        routeVisitedCount = 0
+                        routeCleanLap = true
+                    }
+                }
                 nextWpReadyTime = now + 40L
-                onStatusChanged("⚡ WP ${currentWpIndex + 1}/$n (${dirTag()}) (${cur.x},${cur.y})")
+                val tag = if (routeValidated) "⚡" else "1ª"
+                onStatusChanged("$tag WP ${currentWpIndex + 1}/$n (${dirTag()}) (${cur.x},${cur.y})")
                 return
             }
         }
 
         // 2b) Chegou no waypoint!
-        // As coordenadas globais são inteiras; só considera chegada quando está no tile
-        // gravado (tolerância sub-tile), evitando avançar quando ainda falta metade do trecho.
-        if (dist <= 0.5f && (wp.wz == 0 || wp.wz == cur.z)) {
+        // Nas pontas exige cravar no SQM exato (dist <= 0.5). Nos pontos intermediários, aceita tolerância
+        // de 1 SQM se o boneco já estiver avançando na direção do próximo ponto (evita cortar esquina e evita sambar).
+        val isEndpoint = (idx == 0 || idx == n - 1)
+        var reachedIntermediate = false
+        if (!isEndpoint && dist <= 1.05f && n > 2) {
+            val nextStep = stepIndex(idx, wpDirection)
+            val nWp = activeWaypoints[nextStep.first]
+            if (nWp.wz == wp.wz) {
+                val distToNext = hypot((nWp.wx - cur.x).toDouble(), (nWp.wy - cur.y).toDouble()).toFloat()
+                val segLen = hypot((nWp.wx - wp.wx).toDouble(), (nWp.wy - wp.wy).toDouble()).toFloat()
+                if (distToNext <= segLen + 0.05f) {
+                    reachedIntermediate = true
+                }
+            }
+        }
+        if ((dist <= 0.5f || reachedIntermediate) && (wp.wz == 0 || wp.wz == cur.z)) {
             advanceWaypoint(now)
             if (!routeValidated) {
                 routeVisitedCount++
@@ -2519,7 +2546,7 @@ class BestiaryEngine(
                     }
                 }
             }
-            nextWpReadyTime = now + 80L
+            nextWpReadyTime = now + 70L
             val speedTag = if (routeValidated) "⚡" else "✓"
             onStatusChanged("WP ${idx + 1}/$n $speedTag (${cur.x},${cur.y}) → WP ${currentWpIndex + 1} (${dirTag()})")
             return
@@ -2579,7 +2606,7 @@ class BestiaryEngine(
             var lastWp = wp
             val moveSign = if (goHorizontal) (if (dx > 0f) 1f else -1f) else (if (dy > 0f) 1f else -1f)
             var stepsAhead = 0
-            while (stepsAhead < 6) {
+            while (stepsAhead < 12) {
                 val nxt = stepIndex(scanIdx, scanDir)
                 if (nxt.first == scanIdx || nxt.second != scanDir) break
                 val nWp = activeWaypoints[nxt.first]
@@ -2604,21 +2631,21 @@ class BestiaryEngine(
         }
 
         val holdMs = if (useSecondaryAxis) {
-            80L
+            55L
         } else if (!routeValidated) {
-            // 1ª volta (Validação): ritmo seguro para confirmar cada curva e ponto sem errar
+            // 1ª volta (Validação): ritmo seguro; toque curto de 50ms para 1 SQM evita passar direto com Hur + Montaria
             when {
-                axisDist > 3.5f -> 260L
-                axisDist > 1.5f -> 150L
-                else -> 80L
+                axisDist > 3.5f -> 240L
+                axisDist > 1.5f -> 140L
+                else -> 50L
             }
         } else {
-            // 2ª volta em diante (Modo Rápido): passadas longas nas retas, passo curto nas esquinas
+            // 2ª volta em diante (Modo Rápido): passadas longas nas retas, toque curto de 50ms nas esquinas
             when {
                 effectiveDist > 6.0f -> 520L
                 effectiveDist > 3.5f -> 340L
-                effectiveDist > 1.5f -> 170L
-                else -> 80L
+                effectiveDist > 1.5f -> 160L
+                else -> 50L
             }
         }
         val waitMs = if (useSecondaryAxis) {
