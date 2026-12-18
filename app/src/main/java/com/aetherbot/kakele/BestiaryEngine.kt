@@ -180,6 +180,7 @@ class BestiaryEngine(
     private val mmOdomMaxShift = 14
     private val mmOdomPxPerTile = 1.8f
     private var prevOdomGrid: IntArray? = null
+    private var prevOdomFull12: IntArray? = null
     private var livePosX = 0f
     private var livePosY = 0f
     private var hasLivePos = false
@@ -537,6 +538,7 @@ class BestiaryEngine(
             wpTotalStartedAt = now
             wpBestDistTiles = Float.MAX_VALUE
             prevOdomGrid = null
+        prevOdomFull12 = null
             lockLostSince = 0L
             onStatusChanged("Retomando...")
         }
@@ -599,6 +601,7 @@ class BestiaryEngine(
         wpStuckFrames = 0
         wpInitialized = false
         prevOdomGrid = null
+        prevOdomFull12 = null
         hasLivePos = false
         wpDirection = 1
         wpBestDistTiles = Float.MAX_VALUE
@@ -615,6 +618,7 @@ class BestiaryEngine(
         wpInitialized = false
         prevWpIndex = -1
         prevOdomGrid = null
+        prevOdomFull12 = null
         hasLivePos = false
         wpDirection = 1
         wpBestDistTiles = Float.MAX_VALUE
@@ -737,8 +741,8 @@ class BestiaryEngine(
     // =========================================================================
     private val scrOdomGW = 64
     private val scrOdomGH = 48
-    private val scrOdomMaxShiftX = 24
-    private val scrOdomMaxShiftY = 20
+    private val scrOdomMaxShiftX = 16
+    private val scrOdomMaxShiftY = 14
     private val scrOdomCap = 40
     private val scrOdomX0 = 0.16f
     private val scrOdomX1 = 0.84f
@@ -843,12 +847,12 @@ class BestiaryEngine(
             }
             val minCells = if (stride == 2) 120 else 450
             if (cnt < minCells) return 999f
-            return sum.toFloat() / (cnt * 3f) + 0.015f * (abs(dx) + abs(dy))
+            return sum.toFloat() / (cnt * 3f) + 0.045f * (abs(dx) + abs(dy))
         }
 
-        // Limiar sensível (0.75) para detectar passos mesmo em corredores verticais cercados de parede uniforme
+        // Limiar anti-ruído (1.5) evita saltos fantasmas quando o boneco está parado no corredor
         val m0 = evalShift(0, 0, 1)
-        if (m0 < 0.75f) return PointF(0f, 0f)
+        if (m0 < 1.5f) return PointF(0f, 0f)
 
         var bestSc = 999f
         var bestDx = 0
@@ -883,8 +887,8 @@ class BestiaryEngine(
             }
         }
 
-        // Aceita quando melhora >= 14% sobre "parado" (antes exigia 25% e travava em corredores uniformes)
-        if (refSc > m0 * 0.86f || (refX == 0 && refY == 0)) return PointF(0f, 0f)
+        // Exige melhoria real tanto relativa (>= 22%) quanto absoluta (>= 1.1) para não pular em piso repetido
+        if (refSc > m0 * 0.78f || (m0 - refSc) < 1.1f || (refX == 0 && refY == 0)) return PointF(0f, 0f)
 
         val tileSize = screenH * 0.105f
         val pxX = -refX.toFloat() * regionW / gw
@@ -965,19 +969,24 @@ class BestiaryEngine(
         val cameraMoved = prevFrameSig?.let { hasCameraMoved(it, currSig) } ?: true
         prevFrameSig = currSig
 
-        // Atualiza Odometria RGB continuamente enquanto Waypoints estiver ligado (inclusive durante combate!)
+        // Atualiza Odometria RGB continuamente com porta de movimento pelo minimapa (zero saltos parado!)
         if (isWaypointsEnabled && activeWaypoints.isNotEmpty()) {
             val curOdom = captureOdometryGrid(frame)
+            val curMm12 = extractFullMinimap12(frame)
+            val prevMm12 = prevOdomFull12
+            val mmMoved = if (curMm12 != null && prevMm12 != null) {
+                compareFullMinimap12(curMm12, prevMm12).first >= 1.8f
+            } else true
+            if (curMm12 != null) prevOdomFull12 = curMm12
+
             if (curOdom != null) {
                 val prev = prevOdomGrid
-                if (prev != null && hasLivePos) {
+                if (prev != null && hasLivePos && mmMoved) {
                     val disp = estimateTileDisplacement(prev, curOdom, frame.width, frame.height)
-                    if ((disp.x != 0f || disp.y != 0f) && abs(disp.x) <= 6f && abs(disp.y) <= 6f) {
+                    if ((disp.x != 0f || disp.y != 0f) && abs(disp.x) <= 5.5f && abs(disp.y) <= 5.5f) {
                         livePosX += disp.x
                         livePosY += disp.y
                     } else if (cameraMoved && now - lastWpCmdTime in 180L..1200L && (lastWpCmdDirX != 0f || lastWpCmdDirY != 0f)) {
-                        // Backup anti-congelamento: se a câmera realmente mexeu logo após um passo nosso
-                        // mas o corredor era liso demais para a odometria, avança 0,9 tile na direção comandada
                         livePosX += lastWpCmdDirX * 0.90f
                         livePosY += lastWpCmdDirY * 0.90f
                         lastWpCmdTime = 0L
@@ -1977,9 +1986,12 @@ class BestiaryEngine(
                     livePosY = activeWaypoints[rIdx].wy
                     val recDir = if (waypointPingPong && n > 1 && rIdx == n - 1) -1 else if (waypointPingPong && n > 1 && rIdx == 0) 1 else wpDirection
                     val s = stepIndex(rIdx, recDir)
-                    gotoWaypoint(s.first, s.second, now, fromIdx = rIdx)
-                    onStatusChanged("Re-sincronizado no WP ${rIdx + 1} → WP ${currentWpIndex + 1} (${dirTag()})")
-                    return
+                    // Trava anti-loop: nunca volta para o MESMO WP que acabou de dar timeout na parede!
+                    if (s.first != idx) {
+                        gotoWaypoint(s.first, s.second, now, fromIdx = rIdx)
+                        onStatusChanged("Re-sincronizado no WP ${rIdx + 1} → WP ${currentWpIndex + 1} (${dirTag()})")
+                        return
+                    }
                 }
             }
             // Se não achou pelo minimapa e pulou o WP (ex.: encostado na parede do WP 1),

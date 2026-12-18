@@ -82,6 +82,7 @@ class BotService : AccessibilityService() {
     private var lastSavedRecX = 0f
     private var lastSavedRecY = 0f
     private var lastSavedFull12: IntArray? = null
+    private var lastRecFull12: IntArray? = null
     private var recordLoopIntervalMs = 380L
     private var isLoopActive = false
     private var nextAvailableTapTime = 0L
@@ -430,6 +431,7 @@ class BotService : AccessibilityService() {
         isRecordingRoute = false
         lastRecOdomGrid = null
         lastSavedFull12 = null
+        lastRecFull12 = null
         mainHandler.removeCallbacks(recordLoop)
         isLoopActive = false
         nextAvailableTapTime = 0L
@@ -556,7 +558,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v49"
+            text = "⠿ v50"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1563,6 +1565,7 @@ class BotService : AccessibilityService() {
         lastSavedRecX = 0f
         lastSavedRecY = 0f
         lastSavedFull12 = null
+        lastRecFull12 = null
         engine.setKnownStartPosition(0f, 0f, false)
         recordLoopIntervalMs = 380L
         isRecordingRoute = true
@@ -1627,14 +1630,23 @@ class BotService : AccessibilityService() {
                                 var savedObj: JSONObject? = null
                                 try {
                                     if (isRecordingRoute) {
+                                        val full12 = engine.extractFullMinimap12(swBitmap)
+                                        val prevTick12 = lastRecFull12
+                                        val mmTickMoved = if (full12 != null && prevTick12 != null) {
+                                            engine.compareFullMinimap12(full12, prevTick12).first >= 1.8f
+                                        } else true
+                                        if (full12 != null) lastRecFull12 = full12
+
                                         val curGrid = engine.captureOdometryGrid(swBitmap)
                                         val prevGrid = lastRecOdomGrid
-                                        if (curGrid != null && prevGrid != null) {
+                                        if (curGrid != null && prevGrid != null && mmTickMoved) {
                                             val disp = engine.estimateTileDisplacement(
                                                 prevGrid, curGrid, swBitmap.width, swBitmap.height
                                             )
-                                            recPosX += disp.x
-                                            recPosY += disp.y
+                                            if (kotlin.math.abs(disp.x) <= 5.5f && kotlin.math.abs(disp.y) <= 5.5f) {
+                                                recPosX += disp.x
+                                                recPosY += disp.y
+                                            }
                                         }
                                         if (curGrid != null) lastRecOdomGrid = curGrid
 
@@ -1643,8 +1655,6 @@ class BotService : AccessibilityService() {
                                             (recPosX - lastSavedRecX).toDouble(),
                                             (recPosY - lastSavedRecY).toDouble()
                                         ).toFloat()
-
-                                        val full12 = engine.extractFullMinimap12(swBitmap)
                                         val prev12 = lastSavedFull12
                                         val mmChanged = if (full12 != null && prev12 != null) {
                                             val (mMad, mNcc) = engine.compareFullMinimap12(full12, prev12)
@@ -1725,30 +1735,41 @@ class BotService : AccessibilityService() {
                                 workerExecutor.execute {
                                     var finalObj: JSONObject? = null
                                     try {
+                                        val full12 = engine.extractFullMinimap12(swBitmap)
+                                        val prevSaved12 = lastSavedFull12
+                                        val movedSinceLastSaved = if (full12 != null && prevSaved12 != null) {
+                                            engine.compareFullMinimap12(full12, prevSaved12).first >= 3.0f
+                                        } else true
+
+                                        val prevTick12 = lastRecFull12
+                                        val mmTickMoved = if (full12 != null && prevTick12 != null) {
+                                            engine.compareFullMinimap12(full12, prevTick12).first >= 1.8f
+                                        } else false
+
                                         val curGrid = engine.captureOdometryGrid(swBitmap)
                                         val prevGrid = lastRecOdomGrid
-                                        if (curGrid != null && prevGrid != null) {
+                                        if (curGrid != null && prevGrid != null && mmTickMoved) {
                                             val disp = engine.estimateTileDisplacement(
                                                 prevGrid, curGrid, swBitmap.width, swBitmap.height
                                             )
-                                            recPosX += disp.x
-                                            recPosY += disp.y
+                                            if (kotlin.math.abs(disp.x) <= 5.5f && kotlin.math.abs(disp.y) <= 5.5f) {
+                                                recPosX += disp.x
+                                                recPosY += disp.y
+                                            }
                                         }
                                         val distFromLast = hypot(
                                             (recPosX - lastSavedRecX).toDouble(),
                                             (recPosY - lastSavedRecY).toDouble()
                                         ).toFloat()
-                                        if (draftWaypoints.isEmpty() || distFromLast >= 1.0f) {
-                                            val full12 = engine.extractFullMinimap12(swBitmap)
-                                            if (full12 != null) {
-                                                lastSavedRecX = recPosX
-                                                lastSavedRecY = recPosY
-                                                finalObj = JSONObject().apply {
-                                                    put("tpl", full12.joinToString(","))
-                                                    put("wx", recPosX.toDouble())
-                                                    put("wy", recPosY.toDouble())
-                                                    put("hasCoords", true)
-                                                }
+                                        if (full12 != null && (draftWaypoints.isEmpty() || (movedSinceLastSaved && distFromLast >= 1.0f))) {
+                                            lastSavedRecX = recPosX
+                                            lastSavedRecY = recPosY
+                                            lastSavedFull12 = full12
+                                            finalObj = JSONObject().apply {
+                                                put("tpl", full12.joinToString(","))
+                                                put("wx", recPosX.toDouble())
+                                                put("wy", recPosY.toDouble())
+                                                put("hasCoords", true)
                                             }
                                         }
                                     } finally {
@@ -1785,6 +1806,7 @@ class BotService : AccessibilityService() {
     private fun finishAutoSaveRecordedRoute() {
         lastRecOdomGrid = null
         lastSavedFull12 = null
+        lastRecFull12 = null
         setMinimizedState(false)
         switchTab("cave")
         renderWpPreview()
