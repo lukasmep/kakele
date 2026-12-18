@@ -215,10 +215,7 @@ class BestiaryEngine(
     private var wpInitialized = false
     private val mmFullGrid = 12
 
-    // Odometria de Minimapa 36x36 (Full-Overlap) — imune a monstros, HUD e corredores uniformes (até 7,8 tiles/s!)
-    private val mmOdomSize = 36
-    private val mmOdomMaxShift = 14
-    private val mmOdomPxPerTile = 1.8f
+
     private var prevOdomGrid: IntArray? = null
     private var prevOdomFull12: IntArray? = null
     private var livePosX = 0f
