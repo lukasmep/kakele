@@ -964,6 +964,45 @@ class BestiaryEngine(
      * Detecta automaticamente a janela "Mapa" aberta do Kakele em qualquer lugar da tela
      * (estacionada à direita, centralizada ou à esquerda). Atualiza a zona de exclusão do Auto Atk.
      */
+    /**
+     * Retorna a área fixa do "Mapa" no canto superior direito (exatamente onde a moldura guia fica).
+     * Proporções medidas direto na tela do Kakele: largura = 0.620h, altura = 0.728h, margem direita = 2.8%.
+     */
+    fun getFixedMapaCanvas(w: Int, h: Int): MapaRect {
+        val ww = (h * 0.620f).toInt().coerceIn(120, (w * 0.45f).toInt())
+        val wh = (h * 0.728f).toInt().coerceIn(140, (h * 0.90f).toInt())
+        val wRight = (w * 0.972f).toInt().coerceAtMost(w - 2)
+        val wLeft = (wRight - ww).coerceAtLeast((w * 0.48f).toInt())
+        val wTop = (h * 0.028f).toInt().coerceAtLeast(2)
+        val wBot = (wTop + wh).coerceAtMost(h - 2)
+
+        val cLeft = (wLeft + (ww * 0.030f).toInt()).coerceIn(0, w - 1)
+        val cRight = (wRight - (ww * 0.020f).toInt()).coerceIn(cLeft + 10, w - 1)
+        val cTop = (wTop + (wh * 0.065f).toInt()).coerceIn(0, h - 1)
+        val cBot = (wBot - (wh * 0.118f).toInt()).coerceIn(cTop + 10, h - 1)
+        return MapaRect(cLeft, cTop, cRight, cBot, wLeft, wTop, wRight, wBot)
+    }
+
+    /**
+     * Tenta ler (X, Y, Z) primeiro na moldura guia fixa do canto superior direito;
+     * se não ler ali (ex.: Mapa arrastado para o centro), cai para a detecção automática da janela.
+     */
+    fun resolveMapaAndCoords(frame: Bitmap, applyTemporalFilter: Boolean = true): Pair<MapaRect, WorldCoord>? {
+        val fixed = getFixedMapaCanvas(frame.width, frame.height)
+        val fixedCoord = readMapaCoords(frame, fixed, applyTemporalFilter)
+        if (fixedCoord != null) {
+            mapaWinLeft = (fixed.winLeft - 6).coerceAtLeast(0).toFloat()
+            mapaWinTop = (fixed.winTop - 6).coerceAtLeast(0).toFloat()
+            mapaWinRight = (fixed.winRight + 6).coerceAtMost(frame.width).toFloat()
+            mapaWinBottom = (fixed.winBottom + 6).coerceAtMost(frame.height).toFloat()
+            lastMapaSeenTime = System.currentTimeMillis()
+            return Pair(fixed, fixedCoord)
+        }
+        val detected = detectMapaCanvas(frame) ?: return null
+        val detCoord = readMapaCoords(frame, detected, applyTemporalFilter) ?: return null
+        return Pair(detected, detCoord)
+    }
+
     fun detectMapaCanvas(frame: Bitmap): MapaRect? {
         val w = frame.width
         val h = frame.height
@@ -1112,9 +1151,10 @@ class BestiaryEngine(
         val ch = rect.height
         if (cw < 80 || ch < 80) return null
 
-        val rx0 = (rect.cRight - (cw * 0.38f).toInt()).coerceIn(0, frame.width - 12)
+        val rx0 = (rect.cRight - (cw * 0.36f).toInt()).coerceIn(0, frame.width - 12)
         val rx1 = (rect.cRight - 1).coerceIn(rx0 + 10, frame.width - 1)
-        val ry0 = (rect.cBot - (ch * 0.14f).toInt()).coerceIn(0, frame.height - 8)
+        // Faixa estrita no rodapé interno do mapa (0.088*ch), sempre ABAIXO dos 4 botões cinzas da direita!
+        val ry0 = (rect.cBot - (ch * 0.088f).toInt()).coerceIn(0, frame.height - 8)
         val ry1 = (rect.cBot).coerceIn(ry0 + 5, frame.height - 1)
         val rw = rx1 - rx0 + 1
         val rh = ry1 - ry0 + 1
@@ -1142,10 +1182,11 @@ class BestiaryEngine(
                 val mn = minOf(r, g, b)
                 val sat = mx - mn
                 val lum = (r + g + b) / 3
-                if (sat <= 45 && lum >= 110) {
+                if (sat <= 36 && lum >= 135) {
                     gray[rowOff + x] = lum / 255f
                 }
-                if (sat <= 42 && lum >= 152) {
+                // Apenas branco puro do texto (X,Y,Z), ignorando bordas cinzas dos botões do mapa
+                if (sat <= 32 && lum >= 185) {
                     mask[rowOff + x] = true
                     cnt++
                 }
@@ -1242,8 +1283,10 @@ class BestiaryEngine(
             }
         }
 
-        val tpls = digitTemplates
-        val sb = StringBuilder()
+        // Pré-calcula a altura real dos dígitos (refH) para não confundir dígitos com vírgulas
+        val blobBounds = mutableListOf<IntArray>()
+        var refH = 0
+        var refBot = bandBot
         for ((a, b) in blobs) {
             var yMin = bandBot + 1
             var yMax = bandTop - 1
@@ -1257,18 +1300,34 @@ class BestiaryEngine(
             }
             if (yMax < yMin) continue
             val bh = yMax - yMin + 1
+            blobBounds.add(intArrayOf(a, b, yMin, yMax))
+            if (bh > refH) {
+                refH = bh
+                refBot = yMax
+            }
+        }
+        if (refH < 4) {
+            lastOcrRawDebug = "h$refH"
+            return null
+        }
+
+        val tpls = digitTemplates
+        val sb = StringBuilder()
+        for (bb in blobBounds) {
+            val a = bb[0]; val b = bb[1]; val yMin = bb[2]; val yMax = bb[3]
+            val bh = yMax - yMin + 1
             val bw = b - a + 1
 
-            // Vírgula: pequena e posicionada na metade inferior da linha de texto
-            if (bh <= maxOf(2, (textH * 0.54f).toInt()) && (yMin - bandTop) >= (textH * 0.40f).toInt()) {
+            // Vírgula: estreita, baixa (<= 48% da altura real do dígito) e encostada na linha de base
+            if (bh <= maxOf(2, (refH * 0.48f).toInt()) && bw <= maxOf(3, (refH * 0.45f).toInt()) && yMax >= refBot - 2) {
                 sb.append(',')
                 continue
             }
             // Ignora ruído minúsculo fora da base
-            if (bh < (textH * 0.55f).toInt()) continue
+            if (bh < (refH * 0.55f).toInt()) continue
 
             // Traço fino e alto = dígito '1'
-            if (bw <= maxOf(2, (textH * 0.34f).toInt()) && bh >= (textH * 0.72f).toInt()) {
+            if (bw <= maxOf(2, (refH * 0.34f).toInt()) && bh >= (refH * 0.72f).toInt()) {
                 sb.append('1')
                 continue
             }
@@ -2270,19 +2329,14 @@ class BestiaryEngine(
         val n = activeWaypoints.size
         if (n == 0) return
 
-        val rect = detectMapaCanvas(frame)
-        if (rect == null) {
-            onStatusChanged("Abra a janela Mapa (toque no minimapa)!")
-            nextWpReadyTime = now + 900L
+        val resolved = resolveMapaAndCoords(frame, applyTemporalFilter = true)
+        if (resolved == null) {
+            onStatusChanged("Encaixe o Mapa na Guia (OCR:${lastOcrRawDebug.take(8)})")
+            nextWpReadyTime = now + 700L
             return
         }
-
-        val cur = readMapaCoords(frame, rect, applyTemporalFilter = true)
-        if (cur == null) {
-            onStatusChanged("Lendo coords (X,Y,Z) do Mapa...")
-            nextWpReadyTime = now + 500L
-            return
-        }
+        val rect = resolved.first
+        val cur = resolved.second
 
         fun dirTag(): String = if (wpDirection >= 0) "▶" else "◀"
 

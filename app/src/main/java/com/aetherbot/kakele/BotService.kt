@@ -66,6 +66,7 @@ class BotService : AccessibilityService() {
     private var hudCard: LinearLayout? = null
     private var hudParams: WindowManager.LayoutParams? = null
     private var calibrationView: View? = null
+    private var mapGuideView: View? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val workerExecutor = Executors.newSingleThreadExecutor()
@@ -143,6 +144,7 @@ class BotService : AccessibilityService() {
     private var wpPreviewTv: TextView? = null
     private var wpToggleBtn: TextView? = null
     private var wpModeBtn: TextView? = null
+    private var mapGuideBtn: TextView? = null
 
     // Aba Task
     private var taskPorcoStarsTv: TextView? = null
@@ -293,6 +295,7 @@ class BotService : AccessibilityService() {
         hideHudSafe()
         calibrationView?.let { runCatching { windowManager.removeView(it) } }
         calibrationView = null
+        removeMapGuideOverlay()
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -507,6 +510,7 @@ class BotService : AccessibilityService() {
             hudCard = null
             hudParams = null
             isMinimized = false
+            removeMapGuideOverlay()
             engine.setHudRect(0f, 0f, 0f, 0f)
         }
     }
@@ -565,7 +569,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v56"
+            text = "⠿ v58"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1081,7 +1085,7 @@ class BotService : AccessibilityService() {
         col.addView(recRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) })
 
         wpPreviewTv = TextView(ctx).apply {
-            text = "Abra a janela Mapa na direita, toque em ⏺ Gravar Rota e ande. Ao terminar toque em ⏹."
+            text = "Ligue 📐 Guia do Mapa, encaixe o Mapa dentro, desligue o Guia e toque em ⏺ Gravar Rota."
             textSize = 10f
             setTextColor(Color.parseColor("#7DD3FC"))
             setPadding(dp(6), dp(5), dp(6), dp(5))
@@ -1107,6 +1111,9 @@ class BotService : AccessibilityService() {
         btnRow.addView(undoBtn, LinearLayout.LayoutParams(dp(34), ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(4) })
         btnRow.addView(clearBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         col.addView(btnRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
+
+        mapGuideBtn = makeActionBtn(ctx, "📐 Guia do Mapa: OFF", "#1E293B") { toggleMapGuideAction() }
+        col.addView(mapGuideBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) })
 
         val initModeLabel = wpModeLabel()
         wpModeBtn = makeActionBtn(ctx, initModeLabel, "#334155") { toggleWaypointModeAction() }
@@ -1365,7 +1372,7 @@ class BotService : AccessibilityService() {
             recMiniBtn?.text = "⏹ ${draftWaypoints.size}"
         }
         if (draftWaypoints.isEmpty()) {
-            wpPreviewTv?.text = "Abra a janela Mapa na direita, toque em ⏺ Gravar Rota e ande. Ao terminar toque em ⏹."
+            wpPreviewTv?.text = "Ligue 📐 Guia do Mapa, encaixe o Mapa dentro, desligue o Guia e toque em ⏺ Gravar Rota."
         } else {
             val labels = draftWaypoints.mapIndexed { idx, obj ->
                 if (obj.optBoolean("isGlobalCoord", false)) {
@@ -1474,6 +1481,93 @@ class BotService : AccessibilityService() {
         engine.waypointPingPong -> "Rota: Vai-e-Volta ⇄"
         wpReverse -> "Rota: Loop inverso ↺"
         else -> "Rota: Loop ↻"
+    }
+
+    private fun removeMapGuideOverlay() {
+        mapGuideView?.let { runCatching { windowManager.removeView(it) } }
+        mapGuideView = null
+        mapGuideBtn?.text = "📐 Guia do Mapa: OFF"
+        mapGuideBtn?.background = makeBg(Color.parseColor("#1E293B"), 6, Color.argb(80, 148, 163, 184), 1)
+    }
+
+    private fun toggleMapGuideAction() {
+        if (mapGuideView != null) {
+            removeMapGuideOverlay()
+            setStatusText("Guia do Mapa oculto")
+            return
+        }
+        val dm = resources.displayMetrics
+        val rect = engine.getFixedMapaCanvas(dm.widthPixels, dm.heightPixels)
+        val ww = (rect.winRight - rect.winLeft).coerceAtLeast(dp(120))
+        val wh = (rect.winBottom - rect.winTop).coerceAtLeast(dp(140))
+
+        val guideBox = FrameLayout(this).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.argb(28, 34, 197, 94))
+                cornerRadius = dp(6).toFloat()
+                setStroke(dp(3), Color.parseColor("#22C55E"), dp(8).toFloat(), dp(5).toFloat())
+            }
+        }
+
+        val topLbl = TextView(this).apply {
+            text = "📐 ENCAIXE O MAPA AQUI"
+            textSize = 10f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#4ADE80"))
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.argb(170, 15, 23, 42))
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+        }
+        guideBox.addView(
+            topLbl,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+                topMargin = dp(4)
+            }
+        )
+
+        // Marcação amarela indicando onde devem ficar os números brancos (X,Y,Z)
+        val coordHintW = ((rect.cRight - rect.cLeft) * 0.38f).toInt().coerceAtLeast(dp(50))
+        val coordHintH = ((rect.cBot - rect.cTop) * 0.095f).toInt().coerceAtLeast(dp(16))
+        val coordBox = TextView(this).apply {
+            text = "X,Y,Z"
+            textSize = 8f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#FACC15"))
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                setColor(Color.argb(40, 250, 204, 21))
+                setStroke(dp(1), Color.parseColor("#FACC15"))
+            }
+        }
+        val coordMarginRight = (rect.winRight - rect.cRight).coerceAtLeast(dp(4))
+        val coordMarginBot = (rect.winBottom - rect.cBot).coerceAtLeast(dp(18))
+        guideBox.addView(
+            coordBox,
+            FrameLayout.LayoutParams(coordHintW, coordHintH, Gravity.BOTTOM or Gravity.END).apply {
+                marginEnd = coordMarginRight
+                bottomMargin = coordMarginBot
+            }
+        )
+
+        val params = WindowManager.LayoutParams(
+            ww,
+            wh,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = rect.winLeft
+            y = rect.winTop
+        }
+
+        mapGuideView = guideBox
+        runCatching { windowManager.addView(guideBox, params) }
+        mapGuideBtn?.text = "📐 Guia do Mapa: ON"
+        mapGuideBtn?.background = makeBg(Color.parseColor("#16A34A"), 6, Color.parseColor("#4ADE80"), 1)
+        setStatusText("Arraste o Mapa para dentro da moldura verde!")
     }
 
     // Alterna: Vai-e-Volta ⇄  →  Loop ↻ (1→N→1)  →  Loop inverso ↺ (N→1→N)  →  ...
@@ -1655,14 +1749,12 @@ class BotService : AccessibilityService() {
                                 var statusHint: String? = null
                                 try {
                                     if (isRecordingRoute) {
-                                        val rect = engine.detectMapaCanvas(swBitmap)
-                                        if (rect == null) {
-                                            statusHint = "(sem mapa)"
+                                        val resolved = engine.resolveMapaAndCoords(swBitmap, applyTemporalFilter = true)
+                                        if (resolved == null) {
+                                            statusHint = "(OCR:${engine.lastOcrRawDebug.take(10)})"
                                         } else {
-                                            val coord = engine.readMapaCoords(swBitmap, rect, applyTemporalFilter = true)
-                                            if (coord == null) {
-                                                statusHint = "(OCR:${engine.lastOcrRawDebug.take(10)})"
-                                            } else {
+                                            val coord = resolved.second
+                                            run {
                                                 val isFirst = draftWaypoints.isEmpty()
                                                 val dx = coord.x - lastSavedRecX
                                                 val dy = coord.y - lastSavedRecY
@@ -1772,8 +1864,7 @@ class BotService : AccessibilityService() {
                                 workerExecutor.execute {
                                     var finalObj: JSONObject? = null
                                     try {
-                                        val rect = engine.detectMapaCanvas(swBitmap)
-                                        val coord = if (rect != null) engine.readMapaCoords(swBitmap, rect, applyTemporalFilter = true) else null
+                                        val coord = engine.resolveMapaAndCoords(swBitmap, applyTemporalFilter = true)?.second
                                         if (coord != null) {
                                             val dist = hypot(
                                                 (coord.x - lastSavedRecX).toDouble(),
@@ -1870,8 +1961,7 @@ class BotService : AccessibilityService() {
                             val swBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
                             hwBitmap.recycle()
                             if (swBitmap != null) {
-                                val rect = engine.detectMapaCanvas(swBitmap)
-                                val coord = if (rect != null) engine.readMapaCoords(swBitmap, rect, applyTemporalFilter = false) else null
+                                val coord = engine.resolveMapaAndCoords(swBitmap, applyTemporalFilter = false)?.second
                                 swBitmap.recycle()
                                 if (coord != null) {
                                     val idx = draftWaypoints.size + 1
