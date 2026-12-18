@@ -1,8 +1,11 @@
 package com.aetherbot.kakele
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PointF
+import android.graphics.Typeface
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.random.Random
@@ -45,10 +48,34 @@ class BestiaryEngine(
 
     data class MinimapWaypoint(
         val label: String,
-        val tpl: IntArray,       // 12x12 = 144 pixels do MINIMAPA INTEIRO (âncora visual anti-drift)
-        val wx: Float = 0f,      // coordenada X relativa da rota em quadrados (tiles)
-        val wy: Float = 0f,      // coordenada Y relativa da rota em quadrados (tiles)
-        val hasCoords: Boolean = false
+        val tpl: IntArray = IntArray(0),
+        val wx: Float = 0f,      // coordenada X exata do jogo (ou relativa legada)
+        val wy: Float = 0f,      // coordenada Y exata do jogo (ou relativa legada)
+        val hasCoords: Boolean = true,
+        val wz: Int = 0,         // andar Z exato lido da janela Mapa
+        val isGlobalCoord: Boolean = true
+    )
+
+    data class MapaRect(
+        val cLeft: Int,
+        val cTop: Int,
+        val cRight: Int,
+        val cBot: Int,
+        val winLeft: Int,
+        val winTop: Int,
+        val winRight: Int,
+        val winBottom: Int
+    ) {
+        val width: Int get() = cRight - cLeft
+        val height: Int get() = cBot - cTop
+        val centerX: Float get() = (cLeft + cRight) * 0.5f
+        val centerY: Float get() = (cTop + cBot) * 0.5f
+    }
+
+    data class WorldCoord(
+        val x: Int,
+        val y: Int,
+        val z: Int
     )
 
     var isRunning = false
@@ -100,6 +127,19 @@ class BestiaryEngine(
         hudRight = right
         hudBottom = bottom
     }
+
+    // Área detectada da janela "Mapa" do Kakele (excluída dos cliques de Auto Atk / Bestiário)
+    @Volatile private var mapaWinLeft = 0f
+    @Volatile private var mapaWinTop = 0f
+    @Volatile private var mapaWinRight = 0f
+    @Volatile private var mapaWinBottom = 0f
+    private var lastMapaSeenTime = 0L
+
+    // Filtro temporal anti-glitch para leitura OCR de (X, Y, Z)
+    private var lastValidCoord: WorldCoord? = null
+    private var lastValidCoordTime = 0L
+    private var pendingGlitchCoord: WorldCoord? = null
+    private val digitTemplates: Array<FloatArray> by lazy { buildDigitTemplates() }
 
     // Reconhecimento por imagem (12x12 pixels do miolo do ícone)
     private val iconTemplates = mutableMapOf<String, IntArray>()
@@ -606,6 +646,8 @@ class BestiaryEngine(
         wpDirection = 1
         wpBestDistTiles = Float.MAX_VALUE
         wpTotalStartedAt = 0L
+        lastValidCoord = null
+        pendingGlitchCoord = null
         lastWpFullScanTime = 0L
     }
 
@@ -866,6 +908,449 @@ class BestiaryEngine(
         return PointF(dxTiles, dyTiles)
     }
 
+    // =========================================================================
+    // JANELA "MAPA" DO KAKELE (v53): Detecção Automática + OCR (X, Y, Z)
+    // =========================================================================
+
+    private fun buildDigitTemplates(): Array<FloatArray> {
+        val tw = 10
+        val th = 14
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 36f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        return Array(10) { d ->
+            val bmp = Bitmap.createBitmap(44, 52, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            canvas.drawColor(Color.BLACK)
+            canvas.drawText(d.toString(), 4f, 40f, paint)
+
+            var minX = 44; var maxX = -1; var minY = 52; var maxY = -1
+            for (y in 0 until 52) {
+                for (x in 0 until 44) {
+                    if (Color.red(bmp.getPixel(x, y)) > 80) {
+                        if (x < minX) minX = x
+                        if (x > maxX) maxX = x
+                        if (y < minY) minY = y
+                        if (y > maxY) maxY = y
+                    }
+                }
+            }
+            val cw = (maxX - minX + 1).coerceAtLeast(1)
+            val ch = (maxY - minY + 1).coerceAtLeast(1)
+            val cropped = Bitmap.createBitmap(bmp, minX.coerceIn(0, 43), minY.coerceIn(0, 51), cw.coerceAtMost(44 - minX.coerceIn(0, 43)), ch.coerceAtMost(52 - minY.coerceIn(0, 51)))
+            bmp.recycle()
+            val norm = Bitmap.createScaledBitmap(cropped, tw, th, true)
+            cropped.recycle()
+            val out = FloatArray(tw * th)
+            for (y in 0 until th) {
+                for (x in 0 until tw) {
+                    out[y * tw + x] = Color.red(norm.getPixel(x, y)) / 255f
+                }
+            }
+            norm.recycle()
+            out
+        }
+    }
+
+    private fun isKakeleFramePixel(p: Int): Boolean {
+        val r = (p shr 16) and 0xFF
+        val g = (p shr 8) and 0xFF
+        val b = p and 0xFF
+        return r in 34..135 && g in 34..135 && b in 40..150 &&
+            abs(r - g) <= 16 && (b - r) in -6..38
+    }
+
+    /**
+     * Detecta automaticamente a janela "Mapa" aberta do Kakele em qualquer lugar da tela
+     * (estacionada à direita, centralizada ou à esquerda). Atualiza a zona de exclusão do Auto Atk.
+     */
+    fun detectMapaCanvas(frame: Bitmap): MapaRect? {
+        val w = frame.width
+        val h = frame.height
+        if (w < 300 || h < 200) return null
+
+        val step = (h / 180).coerceIn(2, 6)
+        val gw = w / step
+        val gh = h / step
+        if (gw < 40 || gh < 40) return null
+
+        val isFrame = BooleanArray(gw * gh)
+        for (gy in 0 until gh) {
+            val py = (gy * step).coerceIn(0, h - 1)
+            val rowOff = gy * gw
+            for (gx in 0 until gw) {
+                val px = (gx * step).coerceIn(0, w - 1)
+                if (isKakeleFramePixel(frame.getPixel(px, py))) {
+                    isFrame[rowOff + gx] = true
+                }
+            }
+        }
+
+        // Dilatação horizontal de 1 célula para não perder bordas finas na subamostragem
+        val isFrameV = BooleanArray(gw * gh)
+        for (gy in 0 until gh) {
+            val rowOff = gy * gw
+            for (gx in 0 until gw) {
+                val left = if (gx > 0) isFrame[rowOff + gx - 1] else false
+                val right = if (gx + 1 < gw) isFrame[rowOff + gx + 1] else false
+                isFrameV[rowOff + gx] = isFrame[rowOff + gx] || left || right
+            }
+        }
+
+        val minH = (gh * 0.56f).toInt()
+        val maxH = (gh * 0.85f).toInt()
+        val maxGap = (gh * 0.035f).toInt().coerceIn(3, 12)
+        val vBarsX = IntArray(gw * 2)
+        val vBarsY0 = IntArray(gw * 2)
+        val vBarsY1 = IntArray(gw * 2)
+        var vCount = 0
+
+        for (gx in 1 until gw - 1) {
+            var inRun = false
+            var s = 0
+            var gap = 0
+            for (gy in 0 until gh) {
+                if (isFrameV[gy * gw + gx]) {
+                    if (!inRun) { inRun = true; s = gy; gap = 0 } else gap = 0
+                } else if (inRun) {
+                    gap++
+                    if (gap > maxGap) {
+                        val e = gy - gap
+                        val len = e - s
+                        if (len in minH..maxH && vCount < vBarsX.size) {
+                            vBarsX[vCount] = gx; vBarsY0[vCount] = s; vBarsY1[vCount] = e; vCount++
+                        }
+                        inRun = false
+                    }
+                }
+            }
+            if (inRun) {
+                val e = gh - 1 - gap
+                val len = e - s
+                if (len in minH..maxH && vCount < vBarsX.size) {
+                    vBarsX[vCount] = gx; vBarsY0[vCount] = s; vBarsY1[vCount] = e; vCount++
+                }
+            }
+        }
+
+        val minW = (gh * 0.54f).toInt()
+        val maxW = (gh * 0.69f).toInt()
+        val yTol = (gh * 0.08f).toInt().coerceAtLeast(4)
+        var bestSc = 0f
+        var bestRect: MapaRect? = null
+
+        for (i in 0 until vCount) {
+            val lx = vBarsX[i]; val ly0 = vBarsY0[i]; val ly1 = vBarsY1[i]
+            for (j in i + 1 until vCount) {
+                val rx = vBarsX[j]; val ry0 = vBarsY0[j]; val ry1 = vBarsY1[j]
+                val dx = rx - lx
+                if (dx < minW) continue
+                if (dx > maxW) break
+                if (abs(ly0 - ry0) > yTol || abs(ly1 - ry1) > yTol) continue
+
+                val y0 = (ly0 + ry0) / 2
+                val y1 = (ly1 + ry1) / 2
+                val dy = y1 - y0
+                if (dy <= 10) continue
+
+                // Confirma barras horizontais superior e inferior da moldura
+                var topHits = 0
+                var botHits = 0
+                val topBandEnd = (y0 + (gh * 0.06f).toInt().coerceAtLeast(3)).coerceAtMost(gh - 1)
+                val botBandStart = (y1 - (gh * 0.04f).toInt().coerceAtLeast(2)).coerceAtLeast(0)
+                val botBandEnd = (y1 + 2).coerceAtMost(gh - 1)
+                for (gx in lx..rx) {
+                    var th = false
+                    for (gy in y0..topBandEnd) {
+                        if (isFrame[gy * gw + gx]) { th = true; break }
+                    }
+                    if (th) topHits++
+                    var bh = false
+                    for (gy in botBandStart..botBandEnd) {
+                        if (isFrame[gy * gw + gx]) { bh = true; break }
+                    }
+                    if (bh) botHits++
+                }
+                val topRatio = topHits.toFloat() / (dx + 1)
+                val botRatio = botHits.toFloat() / (dx + 1)
+                if (topRatio > 0.65f && botRatio > 0.65f) {
+                    val sc = topRatio + botRatio
+                    if (sc > bestSc) {
+                        bestSc = sc
+                        val wLeft = (lx * step).coerceIn(0, w - 1)
+                        val wRight = (rx * step).coerceIn(wLeft + 10, w - 1)
+                        val wTop = (y0 * step).coerceIn(0, h - 1)
+                        val wBot = (y1 * step).coerceIn(wTop + 10, h - 1)
+                        val ww = wRight - wLeft
+                        val wh = wBot - wTop
+                        val cLeft = (wLeft + (ww * 0.030f).toInt()).coerceIn(0, w - 1)
+                        val cRight = (wRight - (ww * 0.020f).toInt()).coerceIn(cLeft + 10, w - 1)
+                        val cTop = (wTop + (wh * 0.065f).toInt()).coerceIn(0, h - 1)
+                        val cBot = (wBot - (wh * 0.115f).toInt()).coerceIn(cTop + 10, h - 1)
+                        bestRect = MapaRect(cLeft, cTop, cRight, cBot, wLeft, wTop, wRight, wBot)
+                    }
+                }
+            }
+        }
+
+        if (bestRect != null) {
+            mapaWinLeft = (bestRect.winLeft - 6).coerceAtLeast(0).toFloat()
+            mapaWinTop = (bestRect.winTop - 6).coerceAtLeast(0).toFloat()
+            mapaWinRight = (bestRect.winRight + 6).coerceAtMost(w).toFloat()
+            mapaWinBottom = (bestRect.winBottom + 6).coerceAtMost(h).toFloat()
+            lastMapaSeenTime = System.currentTimeMillis()
+        }
+        return bestRect
+    }
+
+    /**
+     * Lê a coordenada global exata (X, Y, Z) exibida em branco no canto inferior direito do "Mapa".
+     * Usa templates 10x14 da fonte padrão do Android (Kotlin puro, sem bibliotecas externas).
+     */
+    fun readMapaCoords(frame: Bitmap, rect: MapaRect, applyTemporalFilter: Boolean = true): WorldCoord? {
+        val cw = rect.width
+        val ch = rect.height
+        if (cw < 80 || ch < 80) return null
+
+        val rx0 = (rect.cRight - (cw * 0.44f).toInt()).coerceIn(0, frame.width - 2)
+        val rx1 = (rect.cRight - 1).coerceIn(rx0 + 10, frame.width - 1)
+        val ry0 = (rect.cBot - (ch * 0.12f).toInt()).coerceIn(0, frame.height - 2)
+        val ry1 = (rect.cBot - 1).coerceIn(ry0 + 5, frame.height - 1)
+        val rw = rx1 - rx0 + 1
+        val rh = ry1 - ry0 + 1
+        if (rw < 16 || rh < 5) return null
+
+        val pixels = IntArray(rw * rh)
+        frame.getPixels(pixels, 0, rw, rx0, ry0, rw, rh)
+
+        val mask = BooleanArray(rw * rh)
+        val gray = FloatArray(rw * rh)
+        val rowCounts = IntArray(rh)
+
+        for (y in 0 until rh) {
+            val rowOff = y * rw
+            var cnt = 0
+            for (x in 0 until rw) {
+                val p = pixels[rowOff + x]
+                val r = (p shr 16) and 0xFF
+                val g = (p shr 8) and 0xFF
+                val b = p and 0xFF
+                val mx = maxOf(r, g, b)
+                val mn = minOf(r, g, b)
+                val sat = mx - mn
+                val lum = (r + g + b) / 3
+                if (sat <= 42 && lum >= 115) {
+                    gray[rowOff + x] = lum / 255f
+                }
+                if (sat <= 36 && lum >= 158) {
+                    mask[rowOff + x] = true
+                    cnt++
+                }
+            }
+            rowCounts[y] = cnt
+        }
+
+        // Encontra a faixa vertical mais baixa com texto (>= 4 linhas consecutivas com pixels brancos)
+        val minBandH = (rh * 0.28f).toInt().coerceIn(4, 10)
+        var bandTop = -1
+        var bandBot = -1
+        var y = rh - 1
+        while (y >= 0) {
+            if (rowCounts[y] >= 3) {
+                val e = y
+                while (y >= 0 && rowCounts[y] >= 2) y--
+                val s = y + 1
+                if (e - s + 1 >= minBandH) {
+                    bandTop = s
+                    bandBot = e
+                    break
+                }
+            }
+            y--
+        }
+        if (bandTop < 0 || bandBot <= bandTop) return null
+        val textH = bandBot - bandTop + 1
+
+        // Segmenta blobs horizontais dentro da faixa de texto
+        val colInk = FloatArray(rw)
+        val colOn = BooleanArray(rw)
+        for (x in 0 until rw) {
+            var sum = 0f
+            var on = false
+            for (yy in bandTop..bandBot) {
+                val idx = yy * rw + x
+                sum += gray[idx]
+                if (mask[idx]) on = true
+            }
+            colInk[x] = sum
+            colOn[x] = on
+        }
+
+        val rawBlobs = mutableListOf<Pair<Int, Int>>()
+        var inB = false
+        var bs = 0
+        for (x in 0 until rw) {
+            if (colOn[x]) {
+                if (!inB) { inB = true; bs = x }
+            } else if (inB) {
+                rawBlobs.add(Pair(bs, x - 1))
+                inB = false
+            }
+        }
+        if (inB) rawBlobs.add(Pair(bs, rw - 1))
+        if (rawBlobs.size < 3) return null
+
+        // Divide apenas blobs muito largos (dois dígitos grudados) no vale de menor tinta
+        val blobs = mutableListOf<Pair<Int, Int>>()
+        for (rb in rawBlobs) {
+            val queue = ArrayDeque<Pair<Int, Int>>()
+            queue.add(rb)
+            while (queue.isNotEmpty()) {
+                val (a, b) = queue.removeFirst()
+                val bw = b - a + 1
+                if (bw > textH * 1.18f && bw >= 6) {
+                    val estChars = maxOf(2, kotlin.math.round(bw / (textH * 0.65f)).toInt())
+                    val target = a + bw / estChars
+                    val lo = (target - maxOf(2, textH / 4)).coerceAtLeast(a + 2)
+                    val hi = (target + maxOf(2, textH / 4)).coerceAtMost(b - 2)
+                    if (lo <= hi) {
+                        var splitX = lo
+                        var minInk = Float.MAX_VALUE
+                        for (sx in lo..hi) {
+                            if (colInk[sx] < minInk) {
+                                minInk = colInk[sx]
+                                splitX = sx
+                            }
+                        }
+                        queue.addFirst(Pair(splitX + 1, b))
+                        queue.addFirst(Pair(a, splitX))
+                    } else {
+                        blobs.add(Pair(a, b))
+                    }
+                } else {
+                    blobs.add(Pair(a, b))
+                }
+            }
+        }
+
+        val tpls = digitTemplates
+        val sb = StringBuilder()
+        for ((a, b) in blobs) {
+            var yMin = bandBot + 1
+            var yMax = bandTop - 1
+            for (yy in bandTop..bandBot) {
+                for (xx in a..b) {
+                    if (mask[yy * rw + xx]) {
+                        if (yy < yMin) yMin = yy
+                        if (yy > yMax) yMax = yy
+                    }
+                }
+            }
+            if (yMax < yMin) continue
+            val bh = yMax - yMin + 1
+            val bw = b - a + 1
+
+            // Vírgula: pequena e posicionada na metade inferior da linha de texto
+            if (bh <= maxOf(2, (textH * 0.48f).toInt()) && (yMin - bandTop) >= (textH * 0.42f).toInt()) {
+                sb.append(',')
+                continue
+            }
+            // Ignora ruído minúsculo fora da base
+            if (bh < (textH * 0.55f).toInt()) continue
+
+            // Traço fino e alto = dígito '1'
+            if (bw <= maxOf(2, (textH * 0.34f).toInt()) && bh >= (textH * 0.72f).toInt()) {
+                sb.append('1')
+                continue
+            }
+
+            // Redimensiona blob para 10x14 e compara por NCC com templates 0..9
+            val norm = FloatArray(140)
+            var mean = 0f
+            for (ny in 0 until 14) {
+                val sy = (yMin + (ny + 0.5f) * bh / 14f).toInt().coerceIn(yMin, yMax)
+                for (nx in 0 until 10) {
+                    val sx = (a + (nx + 0.5f) * bw / 10f).toInt().coerceIn(a, b)
+                    val v = gray[sy * rw + sx]
+                    norm[ny * 10 + nx] = v
+                    mean += v
+                }
+            }
+            mean /= 140f
+            var normSq = 0.0
+            for (i in 0 until 140) {
+                val d = norm[i] - mean
+                normSq += (d * d).toDouble()
+            }
+            val nDen = kotlin.math.sqrt(normSq).coerceAtLeast(1e-5)
+
+            var bestDigit = -1
+            var bestNcc = -9f
+            for (d in 0..9) {
+                val t = tpls[d]
+                var tMean = 0f
+                for (i in 0 until 140) tMean += t[i]
+                tMean /= 140f
+                var num = 0.0
+                var tSq = 0.0
+                for (i in 0 until 140) {
+                    val dn = norm[i] - mean
+                    val dt = t[i] - tMean
+                    num += (dn * dt).toDouble()
+                    tSq += (dt * dt).toDouble()
+                }
+                var ncc = (num / (nDen * kotlin.math.sqrt(tSq).coerceAtLeast(1e-5))).toFloat()
+                if (d == 1 && bw > textH * 0.55f) ncc -= 0.25f
+                if (ncc > bestNcc) {
+                    bestNcc = ncc
+                    bestDigit = d
+                }
+            }
+            if (bestDigit in 0..9 && bestNcc > 0.28f) {
+                sb.append(bestDigit)
+            }
+        }
+
+        val parsed = parseWorldCoord(sb.toString()) ?: return null
+        if (!applyTemporalFilter) return parsed
+
+        // Filtro anti-glitch: rejeita salto impossível (> 30 tiles em < 4s no mesmo andar) a menos que se repita
+        val now = System.currentTimeMillis()
+        val prev = lastValidCoord
+        if (prev != null && now - lastValidCoordTime < 4500L && prev.z == parsed.z) {
+            val jump = hypot((parsed.x - prev.x).toDouble(), (parsed.y - prev.y).toDouble())
+            if (jump > 30.0) {
+                val pend = pendingGlitchCoord
+                if (pend != null && hypot((parsed.x - pend.x).toDouble(), (parsed.y - pend.y).toDouble()) <= 6.0) {
+                    lastValidCoord = parsed
+                    lastValidCoordTime = now
+                    pendingGlitchCoord = null
+                    return parsed
+                }
+                pendingGlitchCoord = parsed
+                return null
+            }
+        }
+
+        lastValidCoord = parsed
+        lastValidCoordTime = now
+        pendingGlitchCoord = null
+        return parsed
+    }
+
+    private fun parseWorldCoord(raw: String): WorldCoord? {
+        val cleaned = raw.trim().trim(',')
+        val parts = cleaned.split(",").filter { it.isNotEmpty() }
+        if (parts.size != 3) return null
+        val x = parts[0].toIntOrNull() ?: return null
+        val y = parts[1].toIntOrNull() ?: return null
+        val z = parts[2].toIntOrNull() ?: return null
+        if (x !in 0..9999 || y !in 0..9999 || z !in 0..30) return null
+        return WorldCoord(x, y, z)
+    }
+
     fun getTouchpadTarget(dir: String, screenW: Int, screenH: Int): PointF {
         val cx = if (touchpadCenter.x > 0f) touchpadCenter.x else screenW * 0.125f
         val cy = if (touchpadCenter.y > 0f) touchpadCenter.y else screenH * 0.770f
@@ -940,7 +1425,7 @@ class BestiaryEngine(
         prevFrameSig = currSig
 
         // Atualiza Odometria RGB continuamente com porta de movimento pelo minimapa (zero saltos parado!)
-        if (isWaypointsEnabled && activeWaypoints.isNotEmpty()) {
+        if (isWaypointsEnabled && activeWaypoints.isNotEmpty() && activeWaypoints.none { it.isGlobalCoord }) {
             val curOdom = captureOdometryGrid(frame)
             val curMm12 = extractFullMinimap12(frame)
             val prevMm12 = prevOdomFull12
@@ -1766,6 +2251,129 @@ class BestiaryEngine(
      * - Nunca confunde corredores parecidos (usa o minimapa inteiro 12x12 como âncora).
      * - Nunca trava com "Fora da rota" quando o ponto está a vários quadrados de distância.
      */
+    /**
+     * Navegação v53 por Coordenadas Globais (X, Y, Z) + Clique Direto na janela "Mapa":
+     * - Lê a coordenada real (X, Y, Z) no canto inferior direito do Mapa (zero drift!)
+     * - Calcula dx = wpX - curX, dy = wpY - curY e clica direto no destino dentro do Mapa
+     * - O pathfinding nativo do Kakele faz curvas em "L", "T", paredes, cercas e árvores em qualquer bioma!
+     */
+    private fun handleBigMapWaypointStep(frame: Bitmap, now: Long) {
+        val n = activeWaypoints.size
+        if (n == 0) return
+
+        val rect = detectMapaCanvas(frame)
+        if (rect == null) {
+            onStatusChanged("Abra a janela Mapa (toque no minimapa)!")
+            nextWpReadyTime = now + 900L
+            return
+        }
+
+        val cur = readMapaCoords(frame, rect, applyTemporalFilter = true)
+        if (cur == null) {
+            onStatusChanged("Lendo coords (X,Y,Z) do Mapa...")
+            nextWpReadyTime = now + 500L
+            return
+        }
+
+        fun dirTag(): String = if (wpDirection >= 0) "▶" else "◀"
+
+        // 1) Inicialização: começa no waypoint mais próximo de (cur.x, cur.y) no mesmo andar
+        if (!wpInitialized) {
+            wpInitialized = true
+            var nearIdx = 0
+            var nearDist = Float.MAX_VALUE
+            for (i in activeWaypoints.indices) {
+                val wp = activeWaypoints[i]
+                val floorPenalty = if (wp.wz != cur.z) 500f else 0f
+                val d = hypot((wp.wx - cur.x).toDouble(), (wp.wy - cur.y).toDouble()).toFloat() + floorPenalty
+                if (d < nearDist) {
+                    nearDist = d
+                    nearIdx = i
+                }
+            }
+            val initDir = if (waypointPingPong && n > 1 && nearIdx == n - 1) -1 else 1
+            if (nearDist <= 2.4f && n > 1) {
+                val s = stepIndex(nearIdx, initDir)
+                gotoWaypoint(s.first, s.second, now, fromIdx = nearIdx)
+            } else {
+                gotoWaypoint(nearIdx, initDir, now, fromIdx = nearIdx)
+            }
+            onStatusChanged("Mapa (${cur.x},${cur.y}) → WP ${currentWpIndex + 1}/$n (${dirTag()})")
+        }
+
+        val idx = currentWpIndex % n
+        if (wpStartedAt == 0L) wpStartedAt = now
+        if (wpTotalStartedAt == 0L) wpTotalStartedAt = now
+
+        val wp = activeWaypoints[idx]
+        val dx = wp.wx - cur.x.toFloat()
+        val dy = wp.wy - cur.y.toFloat()
+        val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+
+        // 2) Chegou no waypoint!
+        if (dist <= 2.2f && (wp.wz == 0 || wp.wz == cur.z)) {
+            advanceWaypoint(now)
+            nextWpReadyTime = now + 220L
+            onStatusChanged("WP ${idx + 1}/$n ✓ (${cur.x},${cur.y}) → WP ${currentWpIndex + 1} (${dirTag()})")
+            return
+        }
+
+        // Progresso real pela coordenada exata
+        if (dist < wpBestDistTiles - 0.8f) {
+            wpBestDistTiles = dist
+            wpStartedAt = now
+            wpStuckFrames = 0
+        } else {
+            wpStuckFrames++
+        }
+
+        // Timeout se ficou preso > 11s no mesmo WP (ex.: andar diferente ou caminho bloqueado)
+        if (now - wpStartedAt > 9500L || now - wpTotalStartedAt > 18000L) {
+            advanceWaypoint(now)
+            onStatusChanged("WP ${idx + 1} pulado → WP ${currentWpIndex + 1}/$n (${dirTag()})")
+            return
+        }
+
+        // 3) Calcula clique direto dentro do canvas da janela "Mapa" (escala real: 44,5 tiles na largura)
+        val pxPerTile = rect.width.toFloat() / 44.5f
+        val maxClickTiles = 16.0f
+        // Se travou por 3+ ciclos, tenta clicar mais perto (60% do trajeto) para ajudar o pathfinding
+        val scaleFactor = if (wpStuckFrames >= 3) 0.60f else 1.0f
+
+        var stepDx = (dx * scaleFactor).coerceIn(-maxClickTiles, maxClickTiles)
+        var stepDy = (dy * scaleFactor).coerceIn(-maxClickTiles, maxClickTiles)
+        var clickX = rect.centerX + stepDx * pxPerTile
+        var clickY = rect.centerY + stepDy * pxPerTile
+
+        // Protege margem interna do Mapa e evita clicar em cima do texto de coordenadas no canto inferior direito
+        val pad = (rect.width * 0.05f).coerceAtLeast(6f)
+        val coordZoneX = rect.cRight - rect.width * 0.44f
+        val coordZoneY = rect.cBot - rect.height * 0.14f
+        if (clickX >= coordZoneX && clickY >= coordZoneY) {
+            stepDx *= 0.72f
+            stepDy *= 0.72f
+            clickX = rect.centerX + stepDx * pxPerTile
+            clickY = rect.centerY + stepDy * pxPerTile
+        }
+
+        // Evita clicar em cima do nosso HUD flutuante se estiver sobreposto ao Mapa
+        if (hudRight > hudLeft && hudBottom > hudTop && clickX in hudLeft..hudRight && clickY in hudTop..hudBottom) {
+            stepDx *= 0.55f
+            stepDy *= 0.55f
+            clickX = rect.centerX + stepDx * pxPerTile
+            clickY = rect.centerY + stepDy * pxPerTile
+        }
+
+        clickX = clickX.coerceIn(rect.cLeft + pad, rect.cRight - pad)
+        clickY = clickY.coerceIn(rect.cTop + pad, rect.cBot - pad)
+
+        tapMap(now, clickX, clickY, jitter = 1.5f)
+        // Aguarda o personagem caminhar pelo pathfinding nativo (re-clica mais rápido se estiver perto)
+        nextWpReadyTime = now + if (dist > 8f) 1350L else 900L
+        val distStr = (Math.round(dist * 10f) / 10f).toString()
+        onStatusChanged("WP ${idx + 1}/$n (${dirTag()}) (${cur.x},${cur.y})→(${wp.wx.toInt()},${wp.wy.toInt()}) d$distStr")
+    }
+
     private fun handleWaypointStep(frame: Bitmap, now: Long, cameraMoved: Boolean) {
         if (activeWaypoints.isEmpty()) return
         if (now < nextWpReadyTime) return
@@ -1779,6 +2387,12 @@ class BestiaryEngine(
         val n = activeWaypoints.size
 
         // Valida se a Hunt possui coordenadas v42 (se for Hunt antiga sem coords, avisa para regravar)
+        // MODO v53: Coordenadas Globais (X, Y, Z) + Clique Direto no "Mapa" (Pathfinding Nativo do Kakele!)
+        if (activeWaypoints.any { it.isGlobalCoord }) {
+            handleBigMapWaypointStep(frame, now)
+            return
+        }
+
         val hasAnyCoords = activeWaypoints.any { it.hasCoords }
         if (!hasAnyCoords) {
             onStatusChanged("Hunt antiga! Regrave com ⏺ Gravar Rota")
@@ -2742,6 +3356,9 @@ class BestiaryEngine(
     private fun isInsideUiExclusion(x: Float, y: Float, w: Int, h: Int): Boolean {
         if (hudRight > hudLeft && hudBottom > hudTop) {
             if (x in hudLeft..hudRight && y in hudTop..hudBottom) return true
+        }
+        if (mapaWinRight > mapaWinLeft && mapaWinBottom > mapaWinTop && System.currentTimeMillis() - lastMapaSeenTime < 4000L) {
+            if (x in mapaWinLeft..mapaWinRight && y in mapaWinTop..mapaWinBottom) return true
         }
         if (x < w * 0.28f && y < h * 0.20f) return true
         if (x < w * 0.11f && y < h * 0.44f) return true

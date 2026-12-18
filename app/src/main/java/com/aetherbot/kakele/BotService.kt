@@ -81,6 +81,7 @@ class BotService : AccessibilityService() {
     private var recPosY = 0f
     private var lastSavedRecX = 0f
     private var lastSavedRecY = 0f
+    private var lastSavedRecZ = -1
     private var lastSavedFull12: IntArray? = null
     private var lastRecFull12: IntArray? = null
     private var prevRecDirX = 0f
@@ -564,7 +565,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v52"
+            text = "⠿ v53"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1029,7 +1030,7 @@ class BotService : AccessibilityService() {
         val col = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
 
         val title = TextView(ctx).apply {
-            text = "WAYPOINTS (POSIÇÃO EXATA)"
+            text = "WAYPOINTS POR MAPA (X, Y, Z)"
             textSize = 10f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#94A3B8"))
@@ -1080,7 +1081,7 @@ class BotService : AccessibilityService() {
         col.addView(recRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) })
 
         wpPreviewTv = TextView(ctx).apply {
-            text = "Toque em ⏺ Gravar Rota e ande pelo trajeto. Ao terminar toque em ⏹."
+            text = "Abra a janela Mapa na direita, toque em ⏺ Gravar Rota e ande. Ao terminar toque em ⏹."
             textSize = 10f
             setTextColor(Color.parseColor("#7DD3FC"))
             setPadding(dp(6), dp(5), dp(6), dp(5))
@@ -1364,10 +1365,16 @@ class BotService : AccessibilityService() {
             recMiniBtn?.text = "⏹ ${draftWaypoints.size}"
         }
         if (draftWaypoints.isEmpty()) {
-            wpPreviewTv?.text = "Toque em ⏺ Gravar Rota e ande pelo trajeto. Ao terminar toque em ⏹."
+            wpPreviewTv?.text = "Abra a janela Mapa na direita, toque em ⏺ Gravar Rota e ande. Ao terminar toque em ⏹."
         } else {
-            val labels = draftWaypoints.indices.joinToString(" → ") { "WP${it + 1}" }
-            wpPreviewTv?.text = "${draftWaypoints.size} pontos: $labels"
+            val labels = draftWaypoints.mapIndexed { idx, obj ->
+                if (obj.optBoolean("isGlobalCoord", false)) {
+                    "(${obj.optInt("wx")},${obj.optInt("wy")})"
+                } else {
+                    "WP${idx + 1}"
+                }
+            }.joinToString(" → ")
+            wpPreviewTv?.text = "${draftWaypoints.size} pts: $labels"
         }
     }
 
@@ -1387,7 +1394,7 @@ class BotService : AccessibilityService() {
             var count = 0
             if (arr != null) {
                 for (i in 0 until arr.length()) {
-                    if (arr.optJSONObject(i)?.optString("tpl", "")?.isNotEmpty() == true) count++
+                    val o = arr.optJSONObject(i); if (o != null && (o.optBoolean("isGlobalCoord", false) || o.optString("tpl", "").isNotEmpty())) count++
                 }
             }
             display.add("$name ($count pts)")
@@ -1412,7 +1419,7 @@ class BotService : AccessibilityService() {
             if (arr != null) {
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i)
-                    if (obj != null && obj.optString("tpl", "").isNotEmpty()) {
+                    if (obj != null && (obj.optBoolean("isGlobalCoord", false) || obj.optString("tpl", "").isNotEmpty())) {
                         draftWaypoints.add(obj)
                     }
                 }
@@ -1510,13 +1517,20 @@ class BotService : AccessibilityService() {
             for (i in draftWaypoints.indices) {
                 val obj = draftWaypoints[i]
                 val label = obj.optString("label", "WP #${i + 1}")
-                val parts = obj.optString("tpl", "").split(",")
-                if (parts.size == 144) {
-                    val arr = IntArray(144) { idx -> parts[idx].toInt() }
-                    val hasCoords = obj.optBoolean("hasCoords", false)
+                if (obj.optBoolean("isGlobalCoord", false)) {
                     val wx = obj.optDouble("wx", 0.0).toFloat()
                     val wy = obj.optDouble("wy", 0.0).toFloat()
-                    list.add(BestiaryEngine.MinimapWaypoint(label, arr, wx, wy, hasCoords))
+                    val wz = obj.optInt("wz", 0)
+                    list.add(BestiaryEngine.MinimapWaypoint(label, IntArray(0), wx, wy, true, wz, true))
+                } else {
+                    val parts = obj.optString("tpl", "").split(",")
+                    if (parts.size == 144) {
+                        val arr = IntArray(144) { idx -> parts[idx].toInt() }
+                        val hasCoords = obj.optBoolean("hasCoords", false)
+                        val wx = obj.optDouble("wx", 0.0).toFloat()
+                        val wy = obj.optDouble("wy", 0.0).toFloat()
+                        list.add(BestiaryEngine.MinimapWaypoint(label, arr, wx, wy, hasCoords, 0, false))
+                    }
                 }
             }
             if (list.isEmpty()) {
@@ -1570,6 +1584,7 @@ class BotService : AccessibilityService() {
         recPosY = 0f
         lastSavedRecX = 0f
         lastSavedRecY = 0f
+        lastSavedRecZ = -1
         lastSavedFull12 = null
         lastRecFull12 = null
         hasPrevRecDir = false
@@ -1637,62 +1652,55 @@ class BotService : AccessibilityService() {
                         if (swBitmap != null) {
                             workerExecutor.execute {
                                 var savedObj: JSONObject? = null
+                                var statusHint: String? = null
                                 try {
                                     if (isRecordingRoute) {
-                                        val full12 = engine.extractFullMinimap12(swBitmap)
-                                        val prevTick12 = lastRecFull12
-                                        val mmTickMoved = if (full12 != null && prevTick12 != null) {
-                                            engine.compareFullMinimap12(full12, prevTick12).first >= 1.8f
-                                        } else true
-                                        if (full12 != null) lastRecFull12 = full12
+                                        val rect = engine.detectMapaCanvas(swBitmap)
+                                        if (rect == null) {
+                                            statusHint = "Abra o Mapa (toque no minimapa)!"
+                                        } else {
+                                            val coord = engine.readMapaCoords(swBitmap, rect, applyTemporalFilter = true)
+                                            if (coord == null) {
+                                                statusHint = "Lendo (X,Y,Z) do Mapa..."
+                                            } else {
+                                                val isFirst = draftWaypoints.isEmpty()
+                                                val dx = coord.x - lastSavedRecX
+                                                val dy = coord.y - lastSavedRecY
+                                                val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                                                val floorChanged = !isFirst && lastSavedRecZ >= 0 && coord.z != lastSavedRecZ
 
-                                        val curGrid = engine.captureOdometryGrid(swBitmap)
-                                        val prevGrid = lastRecOdomGrid
-                                        var turnedCorner = false
-                                        if (curGrid != null && prevGrid != null && mmTickMoved) {
-                                            val disp = engine.estimateTileDisplacement(
-                                                prevGrid, curGrid, swBitmap.width, swBitmap.height
-                                            )
-                                            if (kotlin.math.abs(disp.x) <= 9.5f && kotlin.math.abs(disp.y) <= 9.5f) {
-                                                recPosX += disp.x
-                                                recPosY += disp.y
-                                                val stepLen = hypot(disp.x.toDouble(), disp.y.toDouble()).toFloat()
-                                                if (stepLen >= 1.0f) {
-                                                    val ux = disp.x / stepLen
-                                                    val uy = disp.y / stepLen
+                                                var turnedCorner = false
+                                                if (!isFirst && dist >= 2.0f) {
+                                                    val ux = dx / dist
+                                                    val uy = dy / dist
                                                     if (hasPrevRecDir) {
                                                         val dot = ux * prevRecDirX + uy * prevRecDirY
-                                                        if (dot < 0.55f) turnedCorner = true
+                                                        if (dot < 0.50f) turnedCorner = true
                                                     }
-                                                    prevRecDirX = ux
-                                                    prevRecDirY = uy
-                                                    hasPrevRecDir = true
                                                 }
-                                            }
-                                        }
-                                        if (curGrid != null) lastRecOdomGrid = curGrid
 
-                                        val isFirst = draftWaypoints.isEmpty()
-                                        val distFromLast = hypot(
-                                            (recPosX - lastSavedRecX).toDouble(),
-                                            (recPosY - lastSavedRecY).toDouble()
-                                        ).toFloat()
-                                        val prev12 = lastSavedFull12
-                                        val mmChanged = if (full12 != null && prev12 != null) {
-                                            val (mMad, mNcc) = engine.compareFullMinimap12(full12, prev12)
-                                            mMad >= 15.5f || mNcc < 0.62f
-                                        } else false
-
-                                        // Grava a cada ~3,2 tiles OU imediatamente ao fazer uma curva (>= 56°) para nunca pular esquinas!
-                                        if (full12 != null && (isFirst || distFromLast >= 3.2f || (turnedCorner && distFromLast >= 1.6f) || (mmChanged && distFromLast >= 2.4f))) {
-                                            lastSavedRecX = recPosX
-                                            lastSavedRecY = recPosY
-                                            lastSavedFull12 = full12
-                                            savedObj = JSONObject().apply {
-                                                put("tpl", full12.joinToString(","))
-                                                put("wx", recPosX.toDouble())
-                                                put("wy", recPosY.toDouble())
-                                                put("hasCoords", true)
+                                                // Salva o 1º ponto, a cada >= 6 tiles, em curvas (>= 60°) ou ao mudar de andar!
+                                                if (isFirst || floorChanged || dist >= 6.0f || (turnedCorner && dist >= 3.0f)) {
+                                                    if (!isFirst && dist >= 1.5f) {
+                                                        prevRecDirX = dx / dist
+                                                        prevRecDirY = dy / dist
+                                                        hasPrevRecDir = true
+                                                    }
+                                                    recPosX = coord.x.toFloat()
+                                                    recPosY = coord.y.toFloat()
+                                                    lastSavedRecX = coord.x.toFloat()
+                                                    lastSavedRecY = coord.y.toFloat()
+                                                    lastSavedRecZ = coord.z
+                                                    savedObj = JSONObject().apply {
+                                                        put("wx", coord.x)
+                                                        put("wy", coord.y)
+                                                        put("wz", coord.z)
+                                                        put("hasCoords", true)
+                                                        put("isGlobalCoord", true)
+                                                    }
+                                                } else {
+                                                    statusHint = "⏺ (${coord.x},${coord.y},${coord.z}) · ${draftWaypoints.size} pts"
+                                                }
                                             }
                                         }
                                     }
@@ -1700,13 +1708,16 @@ class BotService : AccessibilityService() {
                                     swBitmap.recycle()
                                     isProcessingFrame.set(false)
                                     val newPoint = savedObj
+                                    val hint = statusHint
                                     mainHandler.post {
                                         if (newPoint != null && isRecordingRoute) {
                                             val idx = draftWaypoints.size + 1
                                             newPoint.put("label", "WP #$idx")
                                             draftWaypoints.add(newPoint)
                                             renderWpPreview()
-                                            setStatusText("⏺ Gravando: $idx pontos")
+                                            setStatusText("⏺ Salvo WP #$idx (${newPoint.optInt("wx")},${newPoint.optInt("wy")})")
+                                        } else if (hint != null && isRecordingRoute) {
+                                            setStatusText(hint)
                                         }
                                         if (isRecordingRoute && !isCalibrating) {
                                             mainHandler.postDelayed(recordLoop, recordLoopIntervalMs)
@@ -1756,41 +1767,26 @@ class BotService : AccessibilityService() {
                                 workerExecutor.execute {
                                     var finalObj: JSONObject? = null
                                     try {
-                                        val full12 = engine.extractFullMinimap12(swBitmap)
-                                        val prevSaved12 = lastSavedFull12
-                                        val movedSinceLastSaved = if (full12 != null && prevSaved12 != null) {
-                                            engine.compareFullMinimap12(full12, prevSaved12).first >= 3.0f
-                                        } else true
-
-                                        val prevTick12 = lastRecFull12
-                                        val mmTickMoved = if (full12 != null && prevTick12 != null) {
-                                            engine.compareFullMinimap12(full12, prevTick12).first >= 1.8f
-                                        } else false
-
-                                        val curGrid = engine.captureOdometryGrid(swBitmap)
-                                        val prevGrid = lastRecOdomGrid
-                                        if (curGrid != null && prevGrid != null && mmTickMoved) {
-                                            val disp = engine.estimateTileDisplacement(
-                                                prevGrid, curGrid, swBitmap.width, swBitmap.height
-                                            )
-                                            if (kotlin.math.abs(disp.x) <= 9.5f && kotlin.math.abs(disp.y) <= 9.5f) {
-                                                recPosX += disp.x
-                                                recPosY += disp.y
-                                            }
-                                        }
-                                        val distFromLast = hypot(
-                                            (recPosX - lastSavedRecX).toDouble(),
-                                            (recPosY - lastSavedRecY).toDouble()
-                                        ).toFloat()
-                                        if (full12 != null && (draftWaypoints.isEmpty() || (movedSinceLastSaved && distFromLast >= 1.0f))) {
-                                            lastSavedRecX = recPosX
-                                            lastSavedRecY = recPosY
-                                            lastSavedFull12 = full12
-                                            finalObj = JSONObject().apply {
-                                                put("tpl", full12.joinToString(","))
-                                                put("wx", recPosX.toDouble())
-                                                put("wy", recPosY.toDouble())
-                                                put("hasCoords", true)
+                                        val rect = engine.detectMapaCanvas(swBitmap)
+                                        val coord = if (rect != null) engine.readMapaCoords(swBitmap, rect, applyTemporalFilter = true) else null
+                                        if (coord != null) {
+                                            val dist = hypot(
+                                                (coord.x - lastSavedRecX).toDouble(),
+                                                (coord.y - lastSavedRecY).toDouble()
+                                            ).toFloat()
+                                            if (draftWaypoints.isEmpty() || dist >= 2.0f || coord.z != lastSavedRecZ) {
+                                                recPosX = coord.x.toFloat()
+                                                recPosY = coord.y.toFloat()
+                                                lastSavedRecX = coord.x.toFloat()
+                                                lastSavedRecY = coord.y.toFloat()
+                                                lastSavedRecZ = coord.z
+                                                finalObj = JSONObject().apply {
+                                                    put("wx", coord.x)
+                                                    put("wy", coord.y)
+                                                    put("wz", coord.z)
+                                                    put("hasCoords", true)
+                                                    put("isGlobalCoord", true)
+                                                }
                                             }
                                         }
                                     } finally {
@@ -1827,7 +1823,6 @@ class BotService : AccessibilityService() {
     private fun finishAutoSaveRecordedRoute() {
         lastRecOdomGrid = null
         lastSavedFull12 = null
-        lastRecFull12 = null
         hasPrevRecDir = false
         prevRecDirX = 0f
         prevRecDirY = 0f
@@ -1840,7 +1835,7 @@ class BotService : AccessibilityService() {
             setStatusText("Rota salva (${draftWaypoints.size} pts)! Pode ligar.")
         } else {
             engine.setKnownStartPosition(0f, 0f, false)
-            setStatusText("Nenhum ponto gravado — tente de novo")
+            setStatusText("Abra a janela Mapa antes de gravar!")
         }
     }
 
@@ -1849,7 +1844,7 @@ class BotService : AccessibilityService() {
         isLoopActive = false
         mainHandler.removeCallbacks(frameLoop)
         mainHandler.removeCallbacksAndMessages(tapToken)
-        setStatusText("Salvando posição atual...")
+        setStatusText("Lendo coordenada do Mapa...")
         captureMinimapWaypointWithRetry(1)
     }
 
@@ -1870,49 +1865,36 @@ class BotService : AccessibilityService() {
                             val swBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
                             hwBitmap.recycle()
                             if (swBitmap != null) {
-                                val curGrid = engine.captureOdometryGrid(swBitmap)
-                                val prevGrid = lastRecOdomGrid
-                                if (draftWaypoints.isEmpty()) {
-                                    recPosX = 0f
-                                    recPosY = 0f
-                                } else if (curGrid != null && prevGrid != null) {
-                                    val disp = engine.estimateTileDisplacement(
-                                        prevGrid, curGrid, swBitmap.width, swBitmap.height
-                                    )
-                                    recPosX += disp.x
-                                    recPosY += disp.y
-                                }
-                                if (curGrid != null) lastRecOdomGrid = curGrid
-
-                                val full12 = engine.extractFullMinimap12(swBitmap)
+                                val rect = engine.detectMapaCanvas(swBitmap)
+                                val coord = if (rect != null) engine.readMapaCoords(swBitmap, rect, applyTemporalFilter = false) else null
                                 swBitmap.recycle()
-                                if (full12 != null) {
+                                if (coord != null) {
                                     val idx = draftWaypoints.size + 1
                                     val obj = JSONObject()
                                     obj.put("label", "WP #$idx")
-                                    obj.put("tpl", full12.joinToString(","))
-                                    obj.put("wx", recPosX.toDouble())
-                                    obj.put("wy", recPosY.toDouble())
+                                    obj.put("wx", coord.x)
+                                    obj.put("wy", coord.y)
+                                    obj.put("wz", coord.z)
                                     obj.put("hasCoords", true)
+                                    obj.put("isGlobalCoord", true)
                                     draftWaypoints.add(obj)
-                                    engine.setKnownStartPosition(recPosX, recPosY, true)
                                     renderWpPreview()
-                                    setStatusText("Posição WP #$idx salva ✓")
+                                    setStatusText("WP #$idx (${coord.x},${coord.y},${coord.z}) salvo ✓")
                                     finishCalibrationAndResume()
                                     return
                                 }
                             }
                         }
-                        setStatusText("Erro ao ler minimapa!")
+                        setStatusText("Abra a janela Mapa para salvar WP!")
                         finishCalibrationAndResume()
                     }
 
                     override fun onFailure(errorCode: Int) {
                         if (attempt < 4) {
-                            setStatusText("Salvando posição ($attempt/4)...")
+                            setStatusText("Lendo Mapa ($attempt/4)...")
                             captureMinimapWaypointWithRetry(attempt + 1)
                         } else {
-                            setStatusText("Erro ao capturar posição ($errorCode)")
+                            setStatusText("Erro ao capturar Mapa ($errorCode)")
                             finishCalibrationAndResume()
                         }
                     }
