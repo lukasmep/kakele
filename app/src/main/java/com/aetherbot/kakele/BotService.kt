@@ -83,6 +83,9 @@ class BotService : AccessibilityService() {
     private var lastSavedRecY = 0f
     private var lastSavedFull12: IntArray? = null
     private var lastRecFull12: IntArray? = null
+    private var prevRecDirX = 0f
+    private var prevRecDirY = 0f
+    private var hasPrevRecDir = false
     private var recordLoopIntervalMs = 380L
     private var isLoopActive = false
     private var nextAvailableTapTime = 0L
@@ -432,6 +435,9 @@ class BotService : AccessibilityService() {
         lastRecOdomGrid = null
         lastSavedFull12 = null
         lastRecFull12 = null
+        hasPrevRecDir = false
+        prevRecDirX = 0f
+        prevRecDirY = 0f
         mainHandler.removeCallbacks(recordLoop)
         isLoopActive = false
         nextAvailableTapTime = 0L
@@ -558,7 +564,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v51"
+            text = "⠿ v52"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1566,6 +1572,9 @@ class BotService : AccessibilityService() {
         lastSavedRecY = 0f
         lastSavedFull12 = null
         lastRecFull12 = null
+        hasPrevRecDir = false
+        prevRecDirX = 0f
+        prevRecDirY = 0f
         engine.setKnownStartPosition(0f, 0f, false)
         recordLoopIntervalMs = 380L
         isRecordingRoute = true
@@ -1639,13 +1648,26 @@ class BotService : AccessibilityService() {
 
                                         val curGrid = engine.captureOdometryGrid(swBitmap)
                                         val prevGrid = lastRecOdomGrid
+                                        var turnedCorner = false
                                         if (curGrid != null && prevGrid != null && mmTickMoved) {
                                             val disp = engine.estimateTileDisplacement(
                                                 prevGrid, curGrid, swBitmap.width, swBitmap.height
                                             )
-                                            if (kotlin.math.abs(disp.x) <= 5.5f && kotlin.math.abs(disp.y) <= 5.5f) {
+                                            if (kotlin.math.abs(disp.x) <= 9.5f && kotlin.math.abs(disp.y) <= 9.5f) {
                                                 recPosX += disp.x
                                                 recPosY += disp.y
+                                                val stepLen = hypot(disp.x.toDouble(), disp.y.toDouble()).toFloat()
+                                                if (stepLen >= 1.0f) {
+                                                    val ux = disp.x / stepLen
+                                                    val uy = disp.y / stepLen
+                                                    if (hasPrevRecDir) {
+                                                        val dot = ux * prevRecDirX + uy * prevRecDirY
+                                                        if (dot < 0.55f) turnedCorner = true
+                                                    }
+                                                    prevRecDirX = ux
+                                                    prevRecDirY = uy
+                                                    hasPrevRecDir = true
+                                                }
                                             }
                                         }
                                         if (curGrid != null) lastRecOdomGrid = curGrid
@@ -1661,9 +1683,8 @@ class BotService : AccessibilityService() {
                                             mMad >= 15.5f || mNcc < 0.62f
                                         } else false
 
-                                        // Só grava novo ponto quando a odometria do minimapa confirmar deslocamento real (>= 2,5 tiles)!
-                                        // Nunca grava pontos duplicados na mesma coordenada (evita quebrar a direção de volta).
-                                        if (full12 != null && (isFirst || distFromLast >= 3.2f || (mmChanged && distFromLast >= 2.4f))) {
+                                        // Grava a cada ~3,2 tiles OU imediatamente ao fazer uma curva (>= 56°) para nunca pular esquinas!
+                                        if (full12 != null && (isFirst || distFromLast >= 3.2f || (turnedCorner && distFromLast >= 1.6f) || (mmChanged && distFromLast >= 2.4f))) {
                                             lastSavedRecX = recPosX
                                             lastSavedRecY = recPosY
                                             lastSavedFull12 = full12
@@ -1752,7 +1773,7 @@ class BotService : AccessibilityService() {
                                             val disp = engine.estimateTileDisplacement(
                                                 prevGrid, curGrid, swBitmap.width, swBitmap.height
                                             )
-                                            if (kotlin.math.abs(disp.x) <= 5.5f && kotlin.math.abs(disp.y) <= 5.5f) {
+                                            if (kotlin.math.abs(disp.x) <= 9.5f && kotlin.math.abs(disp.y) <= 9.5f) {
                                                 recPosX += disp.x
                                                 recPosY += disp.y
                                             }
@@ -1807,6 +1828,9 @@ class BotService : AccessibilityService() {
         lastRecOdomGrid = null
         lastSavedFull12 = null
         lastRecFull12 = null
+        hasPrevRecDir = false
+        prevRecDirX = 0f
+        prevRecDirY = 0f
         setMinimizedState(false)
         switchTab("cave")
         renderWpPreview()

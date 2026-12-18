@@ -734,50 +734,39 @@ class BestiaryEngine(
     }
 
     // =========================================================================
-    // ODOMETRIA RGB PELA CÂMERA DO JOGO (v49)
-    // - Usa RGB completo (3x mais contraste que tons de cinza em cavernas escuras)
-    // - Limiares sensíveis (m0 >= 0.75 e melhoria <= 0.86) para nunca congelar em corredores verticais
-    //   rodeados de parede marrom uniforme, mesmo com o HUD aberto de lado!
+    // ODOMETRIA PELO MINIMAPA INTEIRO 36x36 (v52, Full-Overlap)
+    // - Acompanha até ±8,9 tiles/s em X e Y (nunca corta velocidade com Hur!)
+    // - 100% imune ao HUD aberto, monstros, textos de dano e paredes uniformes
+    // - Funciona em qualquer bioma (caverna, neve, deserto, pedra, grama)
     // =========================================================================
-    private val scrOdomGW = 64
-    private val scrOdomGH = 48
-    private val scrOdomMaxShiftX = 16
-    private val scrOdomMaxShiftY = 14
-    private val scrOdomCap = 40
-    private val scrOdomX0 = 0.16f
-    private val scrOdomX1 = 0.84f
-    private val scrOdomY0 = 0.18f
-    private val scrOdomY1 = 0.76f
+    private val mmOdomSz = 36
+    private val mmOdomMax = 16
+    private val mmOdomPxPerTile = 1.8f
 
-    /**
-     * Grade 64x48 RGB suavizada da região central do jogo.
-     * Formato: [0]=largura real da região (px), [1]=altura real (px), depois 64*48 pixels ARGB.
-     */
     fun captureOdometryGrid(frame: Bitmap): IntArray? {
         val w = frame.width
         val h = frame.height
-        val x0 = (w * scrOdomX0).toInt()
-        val x1 = (w * scrOdomX1).toInt()
-        val y0 = (h * scrOdomY0).toInt()
-        val y1 = (h * scrOdomY1).toInt()
-        val cw = x1 - x0
-        val ch = y1 - y0
-        if (cw < scrOdomGW || ch < scrOdomGH) return null
+        val center = getMinimapCenter(w, h)
+        val halfW = (w * 0.036f).toInt().coerceIn(22, 110)
+        val halfH = (h * 0.075f).toInt().coerceIn(22, 110)
+        val x0 = (center.x.toInt() - halfW).coerceAtLeast(0)
+        val y0 = (center.y.toInt() - halfH).coerceAtLeast(0)
+        val cropW = (halfW * 2).coerceAtMost(w - x0)
+        val cropH = (halfH * 2).coerceAtMost(h - y0)
+        if (cropW < 16 || cropH < 16) return null
 
-        val crop = Bitmap.createBitmap(frame, x0, y0, cw, ch)
-        val scaled = Bitmap.createScaledBitmap(crop, scrOdomGW, scrOdomGH, true)
+        val crop = Bitmap.createBitmap(frame, x0, y0, cropW, cropH)
+        val scaled = Bitmap.createScaledBitmap(crop, mmOdomSz, mmOdomSz, true)
         crop.recycle()
-        val out = IntArray(scrOdomGW * scrOdomGH + 2)
-        out[0] = cw
-        out[1] = ch
-        scaled.getPixels(out, 2, scrOdomGW, 0, 0, scrOdomGW, scrOdomGH)
+        val out = IntArray(mmOdomSz * mmOdomSz)
+        scaled.getPixels(out, 0, mmOdomSz, 0, 0, mmOdomSz, mmOdomSz)
         scaled.recycle()
         return out
     }
 
     /**
-     * Quantos quadrados (tileSize = altura da tela * 0.105) o personagem andou entre prevGrid e curGrid.
-     * +X = direita, +Y = baixo. Ignora apenas o sprite justo do personagem e a janela do HUD flutuante.
+     * Mede quantos quadrados (dxTiles, dyTiles) o personagem andou entre prevGrid e curGrid
+     * deslizando o minimapa inteiro 36x36 (Full-Overlap), ignorando apenas o pontinho 4x4 do jogador.
      */
     fun estimateTileDisplacement(
         prevGrid: IntArray,
@@ -785,117 +774,61 @@ class BestiaryEngine(
         screenW: Int,
         screenH: Int
     ): PointF {
-        val gw = scrOdomGW
-        val gh = scrOdomGH
-        val total = gw * gh + 2
-        if (prevGrid.size != total || curGrid.size != total) return PointF(0f, 0f)
-        val regionW = prevGrid[0]
-        val regionH = prevGrid[1]
-        if (regionW <= 0 || regionH <= 0 || screenH <= 0) return PointF(0f, 0f)
+        val sz = mmOdomSz
+        if (prevGrid.size != sz * sz || curGrid.size != sz * sz) return PointF(0f, 0f)
 
-        // Caixa justa do personagem (deixa as bordas do corredor visíveis para a odometria!)
-        val cxc = ((0.5f - scrOdomX0) / (scrOdomX1 - scrOdomX0) * gw).toInt()
-        val cyc = ((0.5f - scrOdomY0) / (scrOdomY1 - scrOdomY0) * gh).toInt()
-        val cxMin = cxc - 3
-        val cxMax = cxc + 3
-        val cyMin = cyc - 5
-        val cyMax = cyc + 4
+        val cMin = sz / 2 - 2
+        val cMax = sz / 2 + 1
 
-        val hudActive = hudRight > hudLeft && hudBottom > hudTop
-        val ox0Px = screenW * scrOdomX0
-        val oy0Px = screenH * scrOdomY0
-        val hxMin = if (hudActive) (((hudLeft - ox0Px) / regionW) * gw).toInt() else -999
-        val hxMax = if (hudActive) (((hudRight - ox0Px) / regionW) * gw).toInt() else -999
-        val hyMin = if (hudActive) (((hudTop - oy0Px) / regionH) * gh).toInt() else -999
-        val hyMax = if (hudActive) (((hudBottom - oy0Px) / regionH) * gh).toInt() else -999
-        val cap = scrOdomCap
-        val maxX = scrOdomMaxShiftX
-        val maxY = scrOdomMaxShiftY
-
-        // Máscara de textura (bordas, pedras, quinas, tijolos): ignora paredes lisas que diluíam o movimento vertical!
-        val texMask = BooleanArray(gw * gh)
-        var texCount = 0
-        for (ty in 0 until gh - 1) {
-            val rowOff = 2 + ty * gw
-            val nextRowOff = 2 + (ty + 1) * gw
-            for (tx in 0 until gw - 1) {
-                val inMask = (tx in cxMin..cxMax && ty in cyMin..cyMax) ||
-                    (hudActive && tx in hxMin..hxMax && ty in hyMin..hyMax)
-                if (inMask) continue
-                val p = prevGrid[rowOff + tx]
-                val pr = prevGrid[rowOff + tx + 1]
-                val pd = prevGrid[nextRowOff + tx]
-                val grad = abs(((p shr 16) and 0xFF) - ((pr shr 16) and 0xFF)) +
-                    abs(((p shr 8) and 0xFF) - ((pr shr 8) and 0xFF)) +
-                    abs((p and 0xFF) - (pr and 0xFF)) +
-                    abs(((p shr 16) and 0xFF) - ((pd shr 16) and 0xFF)) +
-                    abs(((p shr 8) and 0xFF) - ((pd shr 8) and 0xFF)) +
-                    abs((p and 0xFF) - (pd and 0xFF))
-                if (grad >= 22) {
-                    texMask[ty * gw + tx] = true
-                    texCount++
-                }
-            }
-        }
-        val useTex = texCount >= 160
-
-        fun evalShift(dx: Int, dy: Int, stride: Int): Float {
+        fun evalShiftScore(dx: Int, dy: Int, stride: Int): Float {
             val px0 = if (dx < 0) -dx else 0
-            val px1 = if (dx > 0) gw - dx else gw
+            val px1 = if (dx > 0) sz - dx else sz
             val py0 = if (dy < 0) -dy else 0
-            val py1 = if (dy > 0) gh - dy else gh
-            if (px1 - px0 < gw / 2 || py1 - py0 < gh / 2) return 999f
-            var sum = 0L
+            val py1 = if (dy > 0) sz - dy else sz
+            if (px1 - px0 < 12 || py1 - py0 < 12) return 999f
+
+            var diff = 0L
             var cnt = 0
             var py = py0
             while (py < py1) {
                 val cy = py + dy
-                val pRow = 2 + py * gw
-                val cRow = 2 + cy * gw
-                val tRow = py * gw
+                val pRow = py * sz
+                val cRow = cy * sz
+                val pInY = py in cMin..cMax
+                val cInY = cy in cMin..cMax
                 var px = px0
                 while (px < px1) {
-                    if (!useTex || texMask[tRow + px]) {
-                        val cx = px + dx
-                        val inMaskPrev = (px in cxMin..cxMax && py in cyMin..cyMax) ||
-                            (hudActive && px in hxMin..hxMax && py in hyMin..hyMax)
-                        val inMaskCur = (cx in cxMin..cxMax && cy in cyMin..cyMax) ||
-                            (hudActive && cx in hxMin..hxMax && cy in hyMin..hyMax)
-                        if (!inMaskPrev && !inMaskCur) {
-                            val p = prevGrid[pRow + px]
-                            val c = curGrid[cRow + cx]
-                            val dr = abs(((p shr 16) and 0xFF) - ((c shr 16) and 0xFF)).coerceAtMost(cap)
-                            val dg = abs(((p shr 8) and 0xFF) - ((c shr 8) and 0xFF)).coerceAtMost(cap)
-                            val db = abs((p and 0xFF) - (c and 0xFF)).coerceAtMost(cap)
-                            sum += (dr + dg + db)
-                            cnt++
-                        }
+                    val cx = px + dx
+                    if (!((pInY && px in cMin..cMax) || (cInY && cx in cMin..cMax))) {
+                        val p = prevGrid[pRow + px]
+                        val c = curGrid[cRow + cx]
+                        diff += abs(((p shr 16) and 0xFF) - ((c shr 16) and 0xFF)) +
+                            abs(((p shr 8) and 0xFF) - ((c shr 8) and 0xFF)) +
+                            abs((p and 0xFF) - (c and 0xFF))
+                        cnt++
                     }
                     px += stride
                 }
                 py += stride
             }
-            val minCells = if (useTex) {
-                if (stride == 2) 35 else 110
-            } else {
-                if (stride == 2) 120 else 450
-            }
+            val minCells = if (stride == 2) 40 else 140
             if (cnt < minCells) return 999f
-            return sum.toFloat() / (cnt * 3f) + 0.05f * (abs(dx) + abs(dy))
+            val mad = diff.toFloat() / (cnt * 3f)
+            return mad + 0.12f * hypot(dx.toDouble(), dy.toDouble()).toFloat()
         }
 
-        // Limiar anti-ruído (1.8) sobre pixels com textura real
-        val m0 = evalShift(0, 0, 1)
-        if (m0 < 1.8f) return PointF(0f, 0f)
+        val m0 = evalShiftScore(0, 0, 1)
+        if (m0 < 2.2f) return PointF(0f, 0f)
 
         var bestSc = 999f
         var bestDx = 0
         var bestDy = 0
-        var dy = -maxY
-        while (dy <= maxY) {
-            var dx = -maxX
-            while (dx <= maxX) {
-                val sc = evalShift(dx, dy, 2)
+
+        var dy = -mmOdomMax
+        while (dy <= mmOdomMax) {
+            var dx = -mmOdomMax
+            while (dx <= mmOdomMax) {
+                val sc = evalShiftScore(dx, dy, 2)
                 if (sc < bestSc) {
                     bestSc = sc
                     bestDx = dx
@@ -908,26 +841,29 @@ class BestiaryEngine(
 
         var refX = bestDx
         var refY = bestDy
-        var refSc = 999f
-        for (ry in (bestDy - 2)..(bestDy + 2)) {
-            for (rx in (bestDx - 2)..(bestDx + 2)) {
-                if (abs(rx) > maxX || abs(ry) > maxY) continue
-                val sc = evalShift(rx, ry, 1)
-                if (sc < refSc) {
-                    refSc = sc
+        bestSc = 999f
+        val yMin = (bestDy - 2).coerceAtLeast(-mmOdomMax)
+        val yMax = (bestDy + 2).coerceAtMost(mmOdomMax)
+        val xMin = (bestDx - 2).coerceAtLeast(-mmOdomMax)
+        val xMax = (bestDx + 2).coerceAtMost(mmOdomMax)
+        for (ry in yMin..yMax) {
+            for (rx in xMin..xMax) {
+                val sc = evalShiftScore(rx, ry, 1)
+                if (sc < bestSc) {
+                    bestSc = sc
                     refX = rx
                     refY = ry
                 }
             }
         }
 
-        // Exige melhoria real tanto relativa (>= 22%) quanto absoluta (>= 1.1) para não pular em piso repetido
-        if (refSc > m0 * 0.78f || (m0 - refSc) < 1.1f || (refX == 0 && refY == 0)) return PointF(0f, 0f)
+        val rawMad = bestSc - 0.12f * hypot(refX.toDouble(), refY.toDouble()).toFloat()
+        if (m0 <= bestSc + 0.8f || rawMad > 24.0f || (refX == 0 && refY == 0)) return PointF(0f, 0f)
 
-        val tileSize = screenH * 0.105f
-        val pxX = -refX.toFloat() * regionW / gw
-        val pxY = -refY.toFloat() * regionH / gh
-        return PointF(pxX / tileSize, pxY / tileSize)
+        // Minimapa deslocou para a ESQUERDA (refX < 0) => personagem andou para a DIREITA (+dxTiles)
+        val dxTiles = -refX.toFloat() / mmOdomPxPerTile
+        val dyTiles = -refY.toFloat() / mmOdomPxPerTile
+        return PointF(dxTiles, dyTiles)
     }
 
     fun getTouchpadTarget(dir: String, screenW: Int, screenH: Int): PointF {
@@ -1017,7 +953,7 @@ class BestiaryEngine(
                 val prev = prevOdomGrid
                 if (prev != null && hasLivePos && mmMoved) {
                     val disp = estimateTileDisplacement(prev, curOdom, frame.width, frame.height)
-                    if ((disp.x != 0f || disp.y != 0f) && abs(disp.x) <= 5.5f && abs(disp.y) <= 5.5f) {
+                    if ((disp.x != 0f || disp.y != 0f) && abs(disp.x) <= 9.5f && abs(disp.y) <= 9.5f) {
                         livePosX += disp.x
                         livePosY += disp.y
                     } else if (cameraMoved && now - lastWpCmdTime in 180L..1200L && (lastWpCmdDirX != 0f || lastWpCmdDirY != 0f)) {
@@ -1953,31 +1889,6 @@ class BestiaryEngine(
                 return
             }
 
-            // Se a odometria acumulou drift e já estamos em cima do WP anterior (ex.: chegamos na ponta WP 1),
-            // corrige a coordenada silenciosamente para apontar na direção certa!
-            if (preDist > 2.5f && n > 1) {
-                val uniqueAny = matchFullMinimapUnique(live12, maxMad = 11.5f, minNcc = 0.78f)
-                if (uniqueAny != null && uniqueAny.first != idx && uniqueAny.first != prevWpIndex) {
-                    val uIdx = uniqueAny.first
-                    val uWp = activeWaypoints[uIdx]
-                    val driftFromLive = hypot((uWp.wx - livePosX).toDouble(), (uWp.wy - livePosY).toDouble()).toFloat()
-                    if (driftFromLive > 3.2f) {
-                        livePosX = uWp.wx
-                        livePosY = uWp.wy
-                        // Se era uma ponta (WP 1 ou WP N), garante o sentido correto de volta
-                        val newDir = when {
-                            waypointPingPong && uIdx == 0 -> 1
-                            waypointPingPong && uIdx == n - 1 -> -1
-                            else -> wpDirection
-                        }
-                        val s = stepIndex(uIdx, newDir)
-                        gotoWaypoint(s.first, s.second, now, fromIdx = uIdx)
-                        nextWpReadyTime = now + 180L
-                        onStatusChanged("Âncora WP ${uIdx + 1}/$n ✓ → WP ${currentWpIndex + 1} (${dirTag()})")
-                        return
-                    }
-                }
-            }
         }
 
         val wp = activeWaypoints[idx]
@@ -1985,27 +1896,16 @@ class BestiaryEngine(
         val dy = wp.wy - livePosY
         val distTiles = hypot(dx.toDouble(), dy.toDouble()).toFloat()
 
-        // 3) CHEGOU OU ULTRAPASSOU O PONTO (anti-ping-pong: nunca volta para trás se já passou do WP!)
-        var passedTarget = distTiles <= 2.2f
-        if (!passedTarget && prevWpIndex in 0 until n && prevWpIndex != idx) {
+        // 3) CHEGOU OU ULTRAPASSOU O PONTO (nunca pula WP de esquina parado nem em cascata!)
+        var passedTarget = distTiles <= 1.85f
+        if (!passedTarget && cameraMoved && prevWpIndex in 0 until n && prevWpIndex != idx) {
             val prevWp = activeWaypoints[prevWpIndex]
             val segX = wp.wx - prevWp.wx
             val segY = wp.wy - prevWp.wy
             val segLen = hypot(segX.toDouble(), segY.toDouble()).toFloat()
-            if (segLen >= 0.8f) {
-                // Projeção ao longo do segmento prevWp -> wp: >= 0 significa que já cruzou o plano do alvo
+            if (segLen >= 1.2f) {
                 val overDot = ((livePosX - wp.wx) * segX + (livePosY - wp.wy) * segY) / segLen
-                if (overDot >= -0.25f && distTiles <= 4.2f) {
-                    passedTarget = true
-                }
-            }
-        }
-        if (!passedTarget && n > 1) {
-            val nextStep = stepIndex(idx, wpDirection)
-            if (nextStep.first != idx && nextStep.first != prevWpIndex) {
-                val nextWp = activeWaypoints[nextStep.first]
-                val distToNext = hypot((nextWp.wx - livePosX).toDouble(), (nextWp.wy - livePosY).toDouble()).toFloat()
-                if (distToNext + 0.4f < distTiles && distToNext <= 4.2f) {
+                if (overDot >= 0.10f && distTiles <= 3.0f) {
                     passedTarget = true
                 }
             }
