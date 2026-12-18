@@ -999,8 +999,15 @@ class BestiaryEngine(
             lastMapaSeenTime = System.currentTimeMillis()
             return Pair(fixed, fixedCoord)
         }
+        val fixedDbg = lastOcrRawDebug
         val detected = detectMapaCanvas(frame) ?: return null
-        val detCoord = readMapaCoords(frame, detected, applyTemporalFilter) ?: return null
+        val detCoord = readMapaCoords(frame, detected, applyTemporalFilter)
+        if (detCoord == null) {
+            if (fixedDbg.isNotEmpty() && fixedDbg != "noband" && lastOcrRawDebug == "noband") {
+                lastOcrRawDebug = fixedDbg
+            }
+            return null
+        }
         return Pair(detected, detCoord)
     }
 
@@ -1148,6 +1155,24 @@ class BestiaryEngine(
      * Usa templates 10x14 da fonte padrão do Android (Kotlin puro, sem bibliotecas externas).
      */
     fun readMapaCoords(frame: Bitmap, rect: MapaRect, applyTemporalFilter: Boolean = true): WorldCoord? {
+        val c1 = readMapaCoordsWithLum(frame, rect, applyTemporalFilter, lumThr = 195, satThr = 32)
+        if (c1 != null || lastOcrRawDebug.startsWith("chk:")) return c1
+        val dbg1 = lastOcrRawDebug
+        val c2 = readMapaCoordsWithLum(frame, rect, applyTemporalFilter, lumThr = 168, satThr = 38)
+        if (c2 != null || lastOcrRawDebug.startsWith("chk:")) return c2
+        if (dbg1.isNotEmpty() && dbg1 != "noband" && lastOcrRawDebug == "noband") {
+            lastOcrRawDebug = dbg1
+        }
+        return null
+    }
+
+    private fun readMapaCoordsWithLum(
+        frame: Bitmap,
+        rect: MapaRect,
+        applyTemporalFilter: Boolean,
+        lumThr: Int,
+        satThr: Int
+    ): WorldCoord? {
         val cw = rect.width
         val ch = rect.height
         if (cw < 80 || ch < 80) return null
@@ -1155,7 +1180,7 @@ class BestiaryEngine(
         val rx0 = (rect.cRight - (cw * 0.43f).toInt()).coerceIn(0, frame.width - 12)
         val rx1 = (rect.cRight - 1).coerceIn(rx0 + 10, frame.width - 1)
         // Faixa estrita no rodapé interno do mapa (0.088*ch), sempre ABAIXO dos 4 botões cinzas da direita!
-        val ry0 = (rect.cBot - (ch * 0.088f).toInt()).coerceIn(0, frame.height - 8)
+        val ry0 = (rect.cBot - (ch * 0.105f).toInt()).coerceIn(0, frame.height - 8)
         val ry1 = (rect.cBot).coerceIn(ry0 + 5, frame.height - 1)
         val rw = rx1 - rx0 + 1
         val rh = ry1 - ry0 + 1
@@ -1195,7 +1220,7 @@ class BestiaryEngine(
                 if (sat <= 32 && lum >= 165) {
                     gray[idx] = lum / 255f
                 }
-                if (sat <= 32 && lum >= 195) {
+                if (sat <= satThr && lum >= lumThr) {
                     var hasContrastNeighbor = false
                     val oy0 = (y - 3).coerceAtLeast(0)
                     val oy1 = (y + 3).coerceAtMost(rh - 1)
