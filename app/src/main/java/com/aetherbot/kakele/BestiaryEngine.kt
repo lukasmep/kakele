@@ -139,6 +139,7 @@ class BestiaryEngine(
     private var lastValidCoord: WorldCoord? = null
     private var lastValidCoordTime = 0L
     private var pendingGlitchCoord: WorldCoord? = null
+    @Volatile var lastOcrRawDebug: String = ""
     private val digitTemplates: Array<FloatArray> by lazy { buildDigitTemplates() }
 
     // Reconhecimento por imagem (12x12 pixels do miolo do ícone)
@@ -996,15 +997,15 @@ class BestiaryEngine(
             }
         }
 
-        val minH = (gh * 0.56f).toInt()
-        val maxH = (gh * 0.85f).toInt()
-        val maxGap = (gh * 0.035f).toInt().coerceIn(3, 12)
+        val minH = (gh * 0.46f).toInt()
+        val maxH = (gh * 0.88f).toInt()
+        val maxGap = (gh * 0.040f).toInt().coerceIn(3, 14)
         val vBarsX = IntArray(gw * 2)
         val vBarsY0 = IntArray(gw * 2)
         val vBarsY1 = IntArray(gw * 2)
         var vCount = 0
 
-        for (gx in 1 until gw - 1) {
+        for (gx in 0 until gw) {
             var inRun = false
             var s = 0
             var gap = 0
@@ -1032,8 +1033,8 @@ class BestiaryEngine(
             }
         }
 
-        val minW = (gh * 0.54f).toInt()
-        val maxW = (gh * 0.69f).toInt()
+        val minW = (gh * 0.46f).toInt()
+        val maxW = (gh * 0.78f).toInt()
         val yTol = (gh * 0.08f).toInt().coerceAtLeast(4)
         var bestSc = 0f
         var bestRect: MapaRect? = null
@@ -1085,7 +1086,7 @@ class BestiaryEngine(
                         val cLeft = (wLeft + (ww * 0.030f).toInt()).coerceIn(0, w - 1)
                         val cRight = (wRight - (ww * 0.020f).toInt()).coerceIn(cLeft + 10, w - 1)
                         val cTop = (wTop + (wh * 0.065f).toInt()).coerceIn(0, h - 1)
-                        val cBot = (wBot - (wh * 0.115f).toInt()).coerceIn(cTop + 10, h - 1)
+                        val cBot = (wBot - (wh * 0.088f).toInt()).coerceIn(cTop + 10, h - 1)
                         bestRect = MapaRect(cLeft, cTop, cRight, cBot, wLeft, wTop, wRight, wBot)
                     }
                 }
@@ -1111,10 +1112,10 @@ class BestiaryEngine(
         val ch = rect.height
         if (cw < 80 || ch < 80) return null
 
-        val rx0 = (rect.cRight - (cw * 0.44f).toInt()).coerceIn(0, frame.width - 2)
-        val rx1 = (rect.cRight - 1).coerceIn(rx0 + 10, frame.width - 1)
-        val ry0 = (rect.cBot - (ch * 0.12f).toInt()).coerceIn(0, frame.height - 2)
-        val ry1 = (rect.cBot - 1).coerceIn(ry0 + 5, frame.height - 1)
+        val rx0 = (rect.cRight - (cw * 0.46f).toInt()).coerceIn(0, frame.width - 2)
+        val rx1 = (rect.winRight - 2).coerceIn(rx0 + 10, frame.width - 1)
+        val ry0 = (rect.cBot - (ch * 0.15f).toInt()).coerceIn(0, frame.height - 2)
+        val ry1 = (rect.cBot + (ch * 0.03f).toInt()).coerceIn(ry0 + 5, frame.height - 1)
         val rw = rx1 - rx0 + 1
         val rh = ry1 - ry0 + 1
         if (rw < 16 || rh < 5) return null
@@ -1141,7 +1142,7 @@ class BestiaryEngine(
                 if (sat <= 42 && lum >= 115) {
                     gray[rowOff + x] = lum / 255f
                 }
-                if (sat <= 36 && lum >= 158) {
+                if (sat <= 38 && lum >= 175) {
                     mask[rowOff + x] = true
                     cnt++
                 }
@@ -1310,7 +1311,9 @@ class BestiaryEngine(
             }
         }
 
-        val parsed = parseWorldCoord(sb.toString()) ?: return null
+        val rawStr = sb.toString()
+        lastOcrRawDebug = rawStr
+        val parsed = parseWorldCoord(rawStr) ?: return null
         if (!applyTemporalFilter) return parsed
 
         // Filtro anti-glitch: rejeita salto impossível (> 30 tiles em < 4s no mesmo andar) a menos que se repita

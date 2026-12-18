@@ -565,7 +565,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v53"
+            text = "⠿ v54"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1657,11 +1657,11 @@ class BotService : AccessibilityService() {
                                     if (isRecordingRoute) {
                                         val rect = engine.detectMapaCanvas(swBitmap)
                                         if (rect == null) {
-                                            statusHint = "Abra o Mapa (toque no minimapa)!"
+                                            statusHint = "(sem mapa)"
                                         } else {
                                             val coord = engine.readMapaCoords(swBitmap, rect, applyTemporalFilter = true)
                                             if (coord == null) {
-                                                statusHint = "Lendo (X,Y,Z) do Mapa..."
+                                                statusHint = "(OCR:${engine.lastOcrRawDebug.take(10)})"
                                             } else {
                                                 val isFirst = draftWaypoints.isEmpty()
                                                 val dx = coord.x - lastSavedRecX
@@ -1718,6 +1718,7 @@ class BotService : AccessibilityService() {
                                             setStatusText("⏺ Salvo WP #$idx (${newPoint.optInt("wx")},${newPoint.optInt("wy")})")
                                         } else if (hint != null && isRecordingRoute) {
                                             setStatusText(hint)
+                                            recMiniBtn?.text = "⏹ ${draftWaypoints.size} $hint"
                                         }
                                         if (isRecordingRoute && !isCalibrating) {
                                             mainHandler.postDelayed(recordLoop, recordLoopIntervalMs)
