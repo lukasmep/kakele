@@ -1216,18 +1216,21 @@ class BestiaryEngine(
                 val g = (p shr 8) and 0xFF
                 val b = p and 0xFF
                 val lum = (r + g + b) / 3
-                val sat = maxOf(r, g, b) - minOf(r, g, b)
-                maskPixels[i] = if (lum >= 182 && sat <= 42) Color.BLACK else Color.WHITE
+                val minC = minOf(r, g, b)
+                val sat = maxOf(r, g, b) - minC
+                // Aceita pixels brancos mesmo com leve contaminação azul/verde (ex.: texto sobre água azul ou grama)
+                val isTextPixel = (lum >= 170 && sat <= 72) || (minC >= 158)
+                maskPixels[i] = if (isTextPixel) Color.BLACK else Color.WHITE
             }
             var maskBmp: Bitmap? = null
             var maskScaled: Bitmap? = null
             var paddedBmp: Bitmap? = null
             try {
                 maskBmp = Bitmap.createBitmap(maskPixels, rw, rh, Bitmap.Config.ARGB_8888)
-                val sw = rw * 3
-                val sh = rh * 3
+                val sw = rw * 4
+                val sh = rh * 4
                 maskScaled = Bitmap.createScaledBitmap(maskBmp, sw, sh, true)
-                val pad = 14
+                val pad = 16
                 paddedBmp = Bitmap.createBitmap(sw + pad * 2, sh + pad * 2, Bitmap.Config.ARGB_8888)
                 val canvas = Canvas(paddedBmp)
                 canvas.drawColor(Color.WHITE)
@@ -1246,12 +1249,35 @@ class BestiaryEngine(
 
         lastOcrRawDebug = if (cleanText.isEmpty()) "vazio" else cleanText.take(14)
         if (parsed == null) return null
-        if (!applyTemporalFilter) return parsed
 
-        // Filtro anti-glitch rigoroso para D-Pad (v75):
-        // Andando no D-Pad o boneco nunca salta > 4,5 tiles em < 2,5s (bloqueia erros de 1 dígito como 212 -> 203!)
         val now = System.currentTimeMillis()
         val prev = lastValidCoord
+
+        // Trava contra saltos absurdos mesmo durante a gravação (ex.: pular de 205,176 para 1,201)
+        if (!applyTemporalFilter) {
+            if (prev != null && now - lastValidCoordTime < 12000L && prev.z == parsed.z) {
+                val jump = hypot((parsed.x - prev.x).toDouble(), (parsed.y - prev.y).toDouble())
+                if (jump > 30.0) {
+                    val pend = pendingGlitchCoord
+                    if (pend != null && hypot((parsed.x - pend.x).toDouble(), (parsed.y - pend.y).toDouble()) <= 4.0) {
+                        lastValidCoord = parsed
+                        lastValidCoordTime = now
+                        pendingGlitchCoord = null
+                        return parsed
+                    }
+                    pendingGlitchCoord = parsed
+                    lastOcrRawDebug = "abs:${parsed.x},${parsed.y}"
+                    return null
+                }
+            }
+            lastValidCoord = parsed
+            lastValidCoordTime = now
+            pendingGlitchCoord = null
+            return parsed
+        }
+
+        // Filtro anti-glitch rigoroso para D-Pad (v75+):
+        // Andando no D-Pad o boneco nunca salta > 6,5 tiles em < 2,5s (bloqueia erros de 1 dígito como 212 -> 203!)
         if (prev != null && now - lastValidCoordTime < 2500L && prev.z == parsed.z) {
             val jump = hypot((parsed.x - prev.x).toDouble(), (parsed.y - prev.y).toDouble())
             if (jump > 6.5) {
@@ -2095,6 +2121,9 @@ class BestiaryEngine(
         wpStuckFrames = 0
         wpStuckTotal = 0
         wpBestDistTiles = Float.MAX_VALUE
+        sameCoordHits = 0
+        lastDpadCoordX = Int.MIN_VALUE
+        lastDpadCoordY = Int.MIN_VALUE
     }
 
     private fun advanceWaypoint(now: Long) {
@@ -2346,19 +2375,30 @@ class BestiaryEngine(
         }
 
         val pt = getTouchpadTarget(dir, frame.width, frame.height)
-        val holdMs = when {
-            dist > 6.0f -> 520L
-            dist > 3.5f -> 340L
-            dist > 1.5f -> 170L
-            else -> 80L
+        // Se estiver desviando de quina/obstáculo (eixo secundário), dá sempre apenas 1 passo curto (80ms)
+        // para contornar sem nunca jogar o boneco para fora da estrada.
+        val holdMs = if (useSecondaryAxis) {
+            80L
+        } else {
+            when {
+                dist > 6.0f -> 520L
+                dist > 3.5f -> 340L
+                dist > 1.5f -> 170L
+                else -> 80L
+            }
         }
-        // Espera mínima após soltar o D-Pad (o tempo de captura + ML Kit já cobre o intervalo),
-        // eliminando as pausas longas entre um passo e outro.
-        val waitMs = when {
-            dist > 6.0f -> 540L
-            dist > 3.5f -> 360L
-            dist > 1.5f -> 220L
-            else -> 220L
+        val waitMs = if (useSecondaryAxis) {
+            240L
+        } else {
+            when {
+                dist > 6.0f -> 540L
+                dist > 3.5f -> 360L
+                dist > 1.5f -> 220L
+                else -> 220L
+            }
+        }
+        if (useSecondaryAxis) {
+            sameCoordHits = 0
         }
 
         onTap(pt.x, pt.y, holdMs)
