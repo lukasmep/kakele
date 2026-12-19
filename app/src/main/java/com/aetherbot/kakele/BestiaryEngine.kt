@@ -2551,13 +2551,33 @@ class BestiaryEngine(
         val dy = wp.wy - cur.y.toFloat()
         val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
 
-        // 2a) Anti-vai-e-volta (v86 — corrigido para passadas longas em rotas de 1 SQM!):
-        // Se uma passada rápida (ex.: 520ms com Hur + Montaria) pular 3-5 SQMs de uma vez na mesma reta,
-        // avança todos os waypoints já ultrapassados até alinhar com a posição atual (elimina loop 200 <-> 204).
+        // Helper (v90): verifica se um waypoint é um ponto reto intermediário (mesmo eixo e mesmo sentido
+        // entre o anterior e o próximo). Esquinas (90°), retornos/cantos (180°) e pontas retornam FALSE
+        // e NUNCA podem ser pulados!
+        fun isStraightThrough(wIdx: Int): Boolean {
+            if (n < 3 || wIdx <= 0 || wIdx >= n - 1) return false
+            val pStep = stepIndex(wIdx, -wpDirection)
+            val nStep = stepIndex(wIdx, wpDirection)
+            if (pStep.first == wIdx || nStep.first == wIdx || nStep.second != wpDirection) return false
+            val pW = activeWaypoints[pStep.first]
+            val cW = activeWaypoints[wIdx]
+            val nW = activeWaypoints[nStep.first]
+            if (pW.wz != cW.wz || nW.wz != cW.wz) return false
+            val inDx = cW.wx - pW.wx
+            val inDy = cW.wy - pW.wy
+            val outDx = nW.wx - cW.wx
+            val outDy = nW.wy - cW.wy
+            val straightH = abs(inDy) <= 0.5f && abs(outDy) <= 0.5f && (inDx * outDx) > 0.5f
+            val straightV = abs(inDx) <= 0.5f && abs(outDx) <= 0.5f && (inDy * outDy) > 0.5f
+            return straightH || straightV
+        }
+
+        // 2a) Anti-vai-e-volta (v90): só pula waypoints retos intermediários (NUNCA pula cantos/retornos 180° ou esquinas 90°!)
         if (n > 1 && (wp.wz == 0 || wp.wz == cur.z)) {
             var skipped = 0
             while (skipped < 45) {
                 val cIdx = currentWpIndex % n
+                if (!isStraightThrough(cIdx)) break
                 val cWp = activeWaypoints[cIdx]
                 val nextStep = stepIndex(cIdx, wpDirection)
                 val nIdx = nextStep.first
@@ -2602,11 +2622,10 @@ class BestiaryEngine(
         }
 
         // 2b) Chegou no waypoint!
-        // Nas pontas exige cravar no SQM exato (dist <= 0.5). Nos pontos intermediários, aceita tolerância
-        // de 1 SQM se o boneco já estiver avançando na direção do próximo ponto (evita cortar esquina e evita sambar).
-        val isEndpoint = (idx == 0 || idx == n - 1)
+        // Pontas, esquinas (90°) e cantos de retorno (180°) exigem pisar no SQM exato (dist <= 0.5).
+        // Apenas pontos retos intermediários aceitam tolerância de 1 SQM.
         var reachedIntermediate = false
-        if (!isEndpoint && dist <= 1.05f && n > 2) {
+        if (isStraightThrough(idx) && dist <= 1.05f) {
             val nextStep = stepIndex(idx, wpDirection)
             val nWp = activeWaypoints[nextStep.first]
             if (nWp.wz == wp.wz) {
