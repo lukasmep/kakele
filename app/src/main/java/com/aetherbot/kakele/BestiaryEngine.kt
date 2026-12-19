@@ -2735,7 +2735,7 @@ class BestiaryEngine(
             routeCleanLap = false
         }
 
-        val maxSprintMs = if (isAutoAtkEnabled) 950L else 1750L
+        val maxSprintMs = if (isAutoAtkEnabled) 850L else 1250L
         val holdMs = if (useSecondaryAxis) {
             55L
         } else if (!routeValidated) {
@@ -2746,14 +2746,14 @@ class BestiaryEngine(
                 else -> 50L
             }
         } else {
-            // 2ª volta em diante (Modo Turbo Contínuo v89): corre liso até ~1.2 SQM antes da curva
-            // usando a velocidade real (emaMsPerSqm) medida do personagem; freia para 50ms na esquina!
+            // 2ª volta em diante (Modo Turbo Contínuo v91): corre liso e freia ~2.2 SQMs antes da curva/canto
+            // para não ultrapassar o canto (ex.: 207 -> 208) e ter que dar ré!
             when {
-                effectiveDist > 2.5f -> {
-                    val targetSqms = (effectiveDist - 1.2f).coerceAtLeast(1.5f)
-                    (targetSqms * emaMsPerSqm).toLong().coerceIn(160L, maxSprintMs)
+                effectiveDist > 3.2f -> {
+                    val targetSqms = (effectiveDist - 2.2f).coerceAtLeast(1.5f)
+                    (targetSqms * emaMsPerSqm).toLong().coerceIn(150L, maxSprintMs)
                 }
-                effectiveDist > 1.5f -> (emaMsPerSqm * 1.15f).toLong().coerceIn(110L, 220L)
+                effectiveDist > 1.5f -> (emaMsPerSqm * 0.95f).toLong().coerceIn(95L, 180L)
                 else -> 50L
             }
         }

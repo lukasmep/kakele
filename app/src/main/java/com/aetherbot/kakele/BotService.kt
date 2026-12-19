@@ -88,7 +88,7 @@ class BotService : AccessibilityService() {
     private var prevRecDirX = 0f
     private var prevRecDirY = 0f
     private var hasPrevRecDir = false
-    private var recordLoopIntervalMs = 380L
+    private var recordLoopIntervalMs = 220L
     // Migalhas de pão: toda posição nova lida durante a gravação (x, y, z). A rota final é reconstruída a partir delas.
     private val recCrumbs: MutableList<FloatArray> = java.util.Collections.synchronizedList(mutableListOf<FloatArray>())
     private var isLoopActive = false
@@ -571,7 +571,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v90"
+            text = "⠿ v91"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1690,7 +1690,7 @@ class BotService : AccessibilityService() {
         prevRecDirX = 0f
         prevRecDirY = 0f
         engine.setKnownStartPosition(0f, 0f, false)
-        recordLoopIntervalMs = 380L
+        recordLoopIntervalMs = 220L
         removeMapGuideOverlay()
         isRecordingRoute = true
 
