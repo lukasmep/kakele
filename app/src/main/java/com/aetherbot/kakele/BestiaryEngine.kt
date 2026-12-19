@@ -1233,22 +1233,20 @@ class BestiaryEngine(
 
         // Passada 0 (v86): Núcleo Branco Puro (minC >= 232, sat <= 20) — separa a fonte branca (255,255,255)
         // de pisos de pedra cinza-claro (~190-220) que faziam o ML Kit ler só "OCR:4" em (202,164,0).
-        run {
-            val pureWhiteMask = IntArray(rw * rh)
-            for (i in 0 until rw * rh) {
-                val p = pixels[i]
-                val r = (p shr 16) and 0xFF
-                val g = (p shr 8) and 0xFF
-                val b = p and 0xFF
-                val minC = minOf(r, g, b)
-                val maxC = maxOf(r, g, b)
-                pureWhiteMask[i] = if (minC >= 232 && (maxC - minC) <= 20) Color.BLACK else Color.WHITE
-            }
-            val raw0 = runSmoothMask(pureWhiteMask)
-            if (raw0.isNotEmpty()) {
-                cleanText = raw0
-                parsed = parseWorldCoordMlKit(raw0)
-            }
+        val pureWhiteMask = IntArray(rw * rh)
+        for (i in 0 until rw * rh) {
+            val p = pixels[i]
+            val r = (p shr 16) and 0xFF
+            val g = (p shr 8) and 0xFF
+            val b = p and 0xFF
+            val minC = minOf(r, g, b)
+            val maxC = maxOf(r, g, b)
+            pureWhiteMask[i] = if (minC >= 232 && (maxC - minC) <= 20) Color.BLACK else Color.WHITE
+        }
+        val raw0 = runSmoothMask(pureWhiteMask)
+        if (raw0.isNotEmpty()) {
+            cleanText = raw0
+            parsed = parseWorldCoordMlKit(raw0)
         }
 
         // Passada 1 (v81): Texto branco COM contorno escuro do Kakele ao redor (raio 2px).
