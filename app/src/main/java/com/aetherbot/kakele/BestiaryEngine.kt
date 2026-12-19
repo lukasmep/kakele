@@ -226,6 +226,12 @@ class BestiaryEngine(
     private var routeValidated = false
     private var routeVisitedCount = 0
     private var routeCleanLap = true
+    private var emaMsPerSqm = 135f
+    private var lastStrideHoldMs = 0L
+    private var lastStrideCoordX = Int.MIN_VALUE
+    private var lastStrideCoordY = Int.MIN_VALUE
+    private var lastStrideHorizontal = false
+    private var lastStrideTime = 0L
     private var wpStuckTotal = 0   // tentativas seguidas de andar sem a câmera mexer (parede = chegou)
     private var wpInitialized = false
     private val mmFullGrid = 12
@@ -680,6 +686,11 @@ class BestiaryEngine(
         routeValidated = false
         routeVisitedCount = 0
         routeCleanLap = true
+        emaMsPerSqm = 135f
+        lastStrideHoldMs = 0L
+        lastStrideCoordX = Int.MIN_VALUE
+        lastStrideCoordY = Int.MIN_VALUE
+        lastStrideTime = 0L
         if (enabled) {
             if (activeWaypoints.isEmpty()) {
                 waypointsEnabledFlag = false
@@ -1435,7 +1446,12 @@ class BestiaryEngine(
         if (prev != null && prev.z == parsed.z) {
             val dt = now - lastValidCoordTime
             val jump = hypot((parsed.x - prev.x).toDouble(), (parsed.y - prev.y).toDouble())
-            val isGlitch = (dt < 2500L && jump > 6.5) || (dt < 30000L && jump > 25.0)
+            val sprintBudget = if (lastStrideHoldMs > 300L && (now - lastStrideTime) < 3000L) {
+                ((lastStrideHoldMs / 65.0) + 4.0).coerceIn(6.5, 22.0)
+            } else {
+                6.5
+            }
+            val isGlitch = (dt < 2500L && jump > sprintBudget) || (dt < 30000L && jump > 25.0)
             if (isGlitch) {
                 val pend = pendingGlitchCoord
                 if (pend != null && hypot((parsed.x - pend.x).toDouble(), (parsed.y - pend.y).toDouble()) <= 2.5) {
@@ -2489,6 +2505,17 @@ class BestiaryEngine(
         val rect = resolved.first
         val cur = resolved.second
 
+        // Auto-calibragem de velocidade (v89): mede ms por SQM real do personagem (com ou sem Hur/Montaria)
+        if (lastStrideHoldMs >= 140L && (now - lastStrideTime) < 3500L && lastStrideCoordX != Int.MIN_VALUE) {
+            val moved = if (lastStrideHorizontal) abs(cur.x - lastStrideCoordX) else abs(cur.y - lastStrideCoordY)
+            val drift = if (lastStrideHorizontal) abs(cur.y - lastStrideCoordY) else abs(cur.x - lastStrideCoordX)
+            if (moved >= 2 && drift == 0) {
+                val sample = (lastStrideHoldMs.toFloat() / moved.toFloat()).coerceIn(75f, 340f)
+                emaMsPerSqm = emaMsPerSqm * 0.65f + sample * 0.35f
+            }
+            lastStrideHoldMs = 0L
+        }
+
         fun dirTag(): String = if (wpDirection >= 0) "▶" else "◀"
 
         // 1) Inicialização: começa no waypoint mais próximo de (cur.x, cur.y) no mesmo andar
@@ -2529,7 +2556,7 @@ class BestiaryEngine(
         // avança todos os waypoints já ultrapassados até alinhar com a posição atual (elimina loop 200 <-> 204).
         if (n > 1 && (wp.wz == 0 || wp.wz == cur.z)) {
             var skipped = 0
-            while (skipped < 14) {
+            while (skipped < 45) {
                 val cIdx = currentWpIndex % n
                 val cWp = activeWaypoints[cIdx]
                 val nextStep = stepIndex(cIdx, wpDirection)
@@ -2656,9 +2683,8 @@ class BestiaryEngine(
         // Usa a distância APENAS do eixo escolhido (axisDist) em vez da diagonal total (dist).
         val axisDist = if (goHorizontal) abs(dx) else abs(dy)
 
-        // Olhar à frente (v83): após a 1ª volta validada, soma os próximos waypoints que continuam
-        // na MESMA linha reta (sem curvar) para correr rápido mesmo em rotas gravadas a cada 2 passos,
-        // reduzindo automaticamente para passo curto ao chegar perto de uma esquina!
+        // Olhar à frente até a próxima curva (v89): lê até 45 SQMs retos em qualquer Hunt
+        // para calcular a distância exata até a esquina/ponta e correr liso sem parar!
         var effectiveDist = axisDist
         if (routeValidated && !useSecondaryAxis && n > 1) {
             var scanIdx = idx
@@ -2666,7 +2692,7 @@ class BestiaryEngine(
             var lastWp = wp
             val moveSign = if (goHorizontal) (if (dx > 0f) 1f else -1f) else (if (dy > 0f) 1f else -1f)
             var stepsAhead = 0
-            while (stepsAhead < 12) {
+            while (stepsAhead < 45) {
                 val nxt = stepIndex(scanIdx, scanDir)
                 if (nxt.first == scanIdx || nxt.second != scanDir) break
                 val nWp = activeWaypoints[nxt.first]
@@ -2690,21 +2716,25 @@ class BestiaryEngine(
             routeCleanLap = false
         }
 
+        val maxSprintMs = if (isAutoAtkEnabled) 950L else 1750L
         val holdMs = if (useSecondaryAxis) {
             55L
         } else if (!routeValidated) {
-            // 1ª volta (Validação): ritmo seguro; toque curto de 50ms para 1 SQM evita passar direto com Hur + Montaria
+            // 1ª volta (Validação + auto-calibragem de velocidade): ritmo seguro para confirmar cada curva
             when {
                 axisDist > 3.5f -> 240L
                 axisDist > 1.5f -> 140L
                 else -> 50L
             }
         } else {
-            // 2ª volta em diante (Modo Rápido): passadas longas nas retas, toque curto de 50ms nas esquinas
+            // 2ª volta em diante (Modo Turbo Contínuo v89): corre liso até ~1.2 SQM antes da curva
+            // usando a velocidade real (emaMsPerSqm) medida do personagem; freia para 50ms na esquina!
             when {
-                effectiveDist > 6.0f -> 520L
-                effectiveDist > 3.5f -> 340L
-                effectiveDist > 1.5f -> 160L
+                effectiveDist > 2.5f -> {
+                    val targetSqms = (effectiveDist - 1.2f).coerceAtLeast(1.5f)
+                    (targetSqms * emaMsPerSqm).toLong().coerceIn(160L, maxSprintMs)
+                }
+                effectiveDist > 1.5f -> (emaMsPerSqm * 1.15f).toLong().coerceIn(110L, 220L)
                 else -> 50L
             }
         }
@@ -2718,11 +2748,21 @@ class BestiaryEngine(
             }
         } else {
             when {
-                effectiveDist > 6.0f -> 540L
-                effectiveDist > 3.5f -> 360L
-                effectiveDist > 1.5f -> 220L
-                else -> 220L
+                effectiveDist > 2.5f -> holdMs + 30L
+                effectiveDist > 1.5f -> holdMs + 70L
+                else -> 190L
             }
+        }
+
+        // Registra o passo atual para auto-calibragem de velocidade (ms/SQM)
+        if (!useSecondaryAxis && holdMs >= 140L) {
+            lastStrideHoldMs = holdMs
+            lastStrideCoordX = cur.x
+            lastStrideCoordY = cur.y
+            lastStrideHorizontal = goHorizontal
+            lastStrideTime = now
+        } else {
+            lastStrideHoldMs = 0L
         }
         if (useSecondaryAxis) {
             sameCoordHits = 0

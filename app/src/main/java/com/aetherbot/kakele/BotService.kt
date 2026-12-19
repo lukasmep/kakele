@@ -93,7 +93,7 @@ class BotService : AccessibilityService() {
     private val recCrumbs: MutableList<FloatArray> = java.util.Collections.synchronizedList(mutableListOf<FloatArray>())
     private var isLoopActive = false
     private var nextAvailableTapTime = 0L
-    private var captureIntervalMs = 350L
+    private var captureIntervalMs = 260L
 
     private var isMinimized = false
     private var isTranslucent = false
@@ -469,7 +469,7 @@ class BotService : AccessibilityService() {
     private fun ensureLoopRunning(forceRestart: Boolean = false) {
         if (engine.isPaused || isCalibrating || isRecordingRoute) return
         if (!isLoopActive || forceRestart) {
-            captureIntervalMs = 350L
+            captureIntervalMs = 260L
             isLoopActive = true
             mainHandler.removeCallbacks(frameLoop)
             mainHandler.post(frameLoop)
@@ -571,7 +571,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v88"
+            text = "⠿ v89"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -2318,7 +2318,7 @@ class BotService : AccessibilityService() {
         if (engine.isPaused || isCalibrating) return
         val now = System.currentTimeMillis()
         val delay = (nextAvailableTapTime - now).coerceAtLeast(0L)
-        nextAvailableTapTime = maxOf(now, nextAvailableTapTime) + durationMs + 120L
+        nextAvailableTapTime = maxOf(now, nextAvailableTapTime) + durationMs + 45L
 
         mainHandler.postAtTime({
             if (engine.isPaused || isCalibrating) return@postAtTime
