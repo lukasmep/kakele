@@ -1231,49 +1231,70 @@ class BestiaryEngine(
             }
         }
 
-        // Passada 1 (v81): Texto branco COM contorno escuro do Kakele ao redor (raio 2px).
-        // Apaga 100% do piso cinza de pedra, telhados claros, grama e água azul, preservando só (X,Y,Z)!
-        val isDark = BooleanArray(rw * rh)
-        for (i in 0 until rw * rh) {
-            val p = pixels[i]
-            val r = (p shr 16) and 0xFF
-            val g = (p shr 8) and 0xFF
-            val b = p and 0xFF
-            if (maxOf(r, g, b) <= 95) isDark[i] = true
-        }
-        val outlineMask = IntArray(rw * rh) { Color.WHITE }
-        for (y in 0 until rh) {
-            val rowOff = y * rw
-            for (x in 0 until rw) {
-                val p = pixels[rowOff + x]
+        // Passada 0 (v86): Núcleo Branco Puro (minC >= 232, sat <= 20) — separa a fonte branca (255,255,255)
+        // de pisos de pedra cinza-claro (~190-220) que faziam o ML Kit ler só "OCR:4" em (202,164,0).
+        run {
+            val pureWhiteMask = IntArray(rw * rh)
+            for (i in 0 until rw * rh) {
+                val p = pixels[i]
                 val r = (p shr 16) and 0xFF
                 val g = (p shr 8) and 0xFF
                 val b = p and 0xFF
                 val minC = minOf(r, g, b)
                 val maxC = maxOf(r, g, b)
-                if (minC >= 195 && (maxC - minC) <= 38) {
-                    var hasOutline = false
-                    val y0 = (y - 2).coerceAtLeast(0)
-                    val y1 = (y + 2).coerceAtMost(rh - 1)
-                    val x0 = (x - 2).coerceAtLeast(0)
-                    val x1 = (x + 2).coerceAtMost(rw - 1)
-                    loop@ for (ny in y0..y1) {
-                        val nOff = ny * rw
-                        for (nx in x0..x1) {
-                            if (isDark[nOff + nx]) {
-                                hasOutline = true
-                                break@loop
-                            }
-                        }
-                    }
-                    if (hasOutline) outlineMask[rowOff + x] = Color.BLACK
-                }
+                pureWhiteMask[i] = if (minC >= 232 && (maxC - minC) <= 20) Color.BLACK else Color.WHITE
+            }
+            val raw0 = runSmoothMask(pureWhiteMask)
+            if (raw0.isNotEmpty()) {
+                cleanText = raw0
+                parsed = parseWorldCoordMlKit(raw0)
             }
         }
-        val raw1 = runSmoothMask(outlineMask)
-        if (raw1.isNotEmpty()) {
-            cleanText = raw1
-            parsed = parseWorldCoordMlKit(raw1)
+
+        // Passada 1 (v81): Texto branco COM contorno escuro do Kakele ao redor (raio 2px).
+        if (parsed == null) {
+            val isDark = BooleanArray(rw * rh)
+            for (i in 0 until rw * rh) {
+                val p = pixels[i]
+                val r = (p shr 16) and 0xFF
+                val g = (p shr 8) and 0xFF
+                val b = p and 0xFF
+                if (maxOf(r, g, b) <= 95) isDark[i] = true
+            }
+            val outlineMask = IntArray(rw * rh) { Color.WHITE }
+            for (y in 0 until rh) {
+                val rowOff = y * rw
+                for (x in 0 until rw) {
+                    val p = pixels[rowOff + x]
+                    val r = (p shr 16) and 0xFF
+                    val g = (p shr 8) and 0xFF
+                    val b = p and 0xFF
+                    val minC = minOf(r, g, b)
+                    val maxC = maxOf(r, g, b)
+                    if (minC >= 195 && (maxC - minC) <= 38) {
+                        var hasOutline = false
+                        val y0 = (y - 2).coerceAtLeast(0)
+                        val y1 = (y + 2).coerceAtMost(rh - 1)
+                        val x0 = (x - 2).coerceAtLeast(0)
+                        val x1 = (x + 2).coerceAtMost(rw - 1)
+                        loop@ for (ny in y0..y1) {
+                            val nOff = ny * rw
+                            for (nx in x0..x1) {
+                                if (isDark[nOff + nx]) {
+                                    hasOutline = true
+                                    break@loop
+                                }
+                            }
+                        }
+                        if (hasOutline) outlineMask[rowOff + x] = Color.BLACK
+                    }
+                }
+            }
+            val raw1 = runSmoothMask(outlineMask)
+            if (raw1.isNotEmpty()) {
+                cleanText = raw1
+                parsed = parseWorldCoordMlKit(raw1)
+            }
         }
 
         // Passada 2: Recorte colorido 4x suave COM margem escura de 24px (evita texto colado na borda)
@@ -2484,25 +2505,29 @@ class BestiaryEngine(
         val dy = wp.wy - cur.y.toFloat()
         val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
 
-        // 2a) Anti-vai-e-volta (v84 — funciona na 1ª volta e no Modo Rápido):
-        // Se um passo (ex.: Hur + Montaria) já passou por cima de 1 ou mais SQMs intermediários na direção certa,
-        // avança direto sem ficar voltando atrás ("sambando").
+        // 2a) Anti-vai-e-volta (v86 — corrigido para passadas longas em rotas de 1 SQM!):
+        // Se uma passada rápida (ex.: 520ms com Hur + Montaria) pular 3-5 SQMs de uma vez na mesma reta,
+        // avança todos os waypoints já ultrapassados até alinhar com a posição atual (elimina loop 200 <-> 204).
         if (n > 1 && (wp.wz == 0 || wp.wz == cur.z)) {
             var skipped = 0
-            while (skipped < 6) {
+            while (skipped < 14) {
                 val cIdx = currentWpIndex % n
                 val cWp = activeWaypoints[cIdx]
                 val nextStep = stepIndex(cIdx, wpDirection)
                 val nIdx = nextStep.first
-                if (nIdx == cIdx) break
+                if (nIdx == cIdx || nextStep.second != wpDirection) break
                 val nWp = activeWaypoints[nIdx]
                 if (nWp.wz != cWp.wz) break
                 val segDx = nWp.wx - cWp.wx
                 val segDy = nWp.wy - cWp.wy
                 val sameH = abs(segDy) <= 0.5f && abs(cur.y - cWp.wy) <= 0.5f && abs(segDx) >= 1f
                 val sameV = abs(segDx) <= 0.5f && abs(cur.x - cWp.wx) <= 0.5f && abs(segDy) >= 1f
-                val passedH = sameH && ((segDx > 0f && cur.x >= cWp.wx && cur.x <= nWp.wx) || (segDx < 0f && cur.x <= cWp.wx && cur.x >= nWp.wx))
-                val passedV = sameV && ((segDy > 0f && cur.y >= cWp.wy && cur.y <= nWp.wy) || (segDy < 0f && cur.y <= cWp.wy && cur.y >= nWp.wy))
+                val passedH = sameH &&
+                    ((segDx > 0f && cur.x >= cWp.wx) || (segDx < 0f && cur.x <= cWp.wx)) &&
+                    (abs(cur.x - nWp.wx) < abs(cur.x - cWp.wx))
+                val passedV = sameV &&
+                    ((segDy > 0f && cur.y >= cWp.wy) || (segDy < 0f && cur.y <= cWp.wy)) &&
+                    (abs(cur.y - nWp.wy) < abs(cur.y - cWp.wy))
                 if (passedH || passedV) {
                     gotoWaypoint(nIdx, nextStep.second, now, fromIdx = cIdx)
                     if (!routeValidated) routeVisitedCount++
