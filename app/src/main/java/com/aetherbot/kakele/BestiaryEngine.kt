@@ -986,17 +986,18 @@ class BestiaryEngine(
      * Proporções medidas direto na tela do Kakele: largura = 0.620h, altura = 0.728h, margem direita = 2.8%.
      */
     fun getFixedMapaCanvas(w: Int, h: Int): MapaRect {
-        val ww = (h * 0.620f).toInt().coerceIn(120, (w * 0.45f).toInt())
-        val wh = (h * 0.728f).toInt().coerceIn(140, (h * 0.90f).toInt())
-        val wRight = (w * 0.972f).toInt().coerceAtMost(w - 2)
-        val wLeft = (wRight - ww).coerceAtLeast((w * 0.48f).toInt())
-        val wTop = (h * 0.028f).toInt().coerceAtLeast(2)
+        // Proporção calibrada para a janela Mapa do Kakele (alinha borda verde e caixa X,Y,Z)
+        val ww = (h * 0.615f).toInt().coerceIn(120, (w * 0.44f).toInt())
+        val wh = (h * 0.735f).toInt().coerceIn(140, (h * 0.90f).toInt())
+        val wRight = (w * 0.855f).toInt().coerceAtMost(w - 2)
+        val wLeft = (wRight - ww).coerceAtLeast((w * 0.42f).toInt())
+        val wTop = (h * 0.025f).toInt().coerceAtLeast(2)
         val wBot = (wTop + wh).coerceAtMost(h - 2)
 
-        val cLeft = (wLeft + (ww * 0.030f).toInt()).coerceIn(0, w - 1)
-        val cRight = (wRight - (ww * 0.020f).toInt()).coerceIn(cLeft + 10, w - 1)
-        val cTop = (wTop + (wh * 0.065f).toInt()).coerceIn(0, h - 1)
-        val cBot = (wBot - (wh * 0.118f).toInt()).coerceIn(cTop + 10, h - 1)
+        val cLeft = (wLeft + (ww * 0.028f).toInt()).coerceIn(0, w - 1)
+        val cRight = (wRight - (ww * 0.022f).toInt()).coerceIn(cLeft + 10, w - 1)
+        val cTop = (wTop + (wh * 0.068f).toInt()).coerceIn(0, h - 1)
+        val cBot = (wBot - (wh * 0.105f).toInt()).coerceIn(cTop + 10, h - 1)
         return MapaRect(cLeft, cTop, cRight, cBot, wLeft, wTop, wRight, wBot)
     }
 
@@ -1412,11 +1413,30 @@ class BestiaryEngine(
             return parsed
         }
 
-        // Filtro anti-glitch rigoroso para D-Pad (v75+):
-        // Andando no D-Pad o boneco nunca salta > 6,5 tiles em < 2,5s (bloqueia erros de 1 dígito como 212 -> 203!)
-        if (prev != null && now - lastValidCoordTime < 2500L && prev.z == parsed.z) {
+        // Trava anti-lixo global (v87): se há uma rota ativa, rejeita leituras absurdas (ex.: (2,7) quando a rota é em ~204,170)
+        // antes que contaminem lastValidCoord e bloqueiem a coordenada real com chk:!
+        if (activeWaypoints.isNotEmpty()) {
+            var minRouteDist = Double.MAX_VALUE
+            for (wp in activeWaypoints) {
+                if (wp.isGlobalCoord) {
+                    val d = hypot((parsed.x - wp.wx).toDouble(), (parsed.y - wp.wy).toDouble())
+                    if (d < minRouteDist) minRouteDist = d
+                }
+            }
+            if (minRouteDist < Double.MAX_VALUE && minRouteDist > 60.0) {
+                lastOcrRawDebug = "out:${parsed.x},${parsed.y}"
+                return null
+            }
+        }
+
+        // Filtro anti-glitch rigoroso para D-Pad (v87):
+        // 1) Em < 2,5s nunca salta > 6,5 tiles (bloqueia erros de 1 dígito como 212 -> 203)
+        // 2) Em < 30s nunca salta > 25 tiles sem confirmação dupla (impede lixo de OCR como (2,7) após pausa!)
+        if (prev != null && prev.z == parsed.z) {
+            val dt = now - lastValidCoordTime
             val jump = hypot((parsed.x - prev.x).toDouble(), (parsed.y - prev.y).toDouble())
-            if (jump > 6.5) {
+            val isGlitch = (dt < 2500L && jump > 6.5) || (dt < 30000L && jump > 25.0)
+            if (isGlitch) {
                 val pend = pendingGlitchCoord
                 if (pend != null && hypot((parsed.x - pend.x).toDouble(), (parsed.y - pend.y).toDouble()) <= 2.5) {
                     lastValidCoord = parsed
@@ -2433,7 +2453,8 @@ class BestiaryEngine(
                 val dy = wp.wy - prev.y.toFloat()
                 val prevDist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
 
-                if (prevDist <= 1.5f && n > 1) {
+                val isEndpoint = (idx == 0 || idx == n - 1)
+                if (!isEndpoint && prevDist <= 1.0f && n > 2) {
                     advanceWaypoint(now)
                     ocrMissStreak = 0
                     nextWpReadyTime = now + 120L
