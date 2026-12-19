@@ -989,8 +989,8 @@ class BestiaryEngine(
         // Proporção calibrada para a janela Mapa do Kakele (alinha borda verde e caixa X,Y,Z)
         val ww = (h * 0.615f).toInt().coerceIn(120, (w * 0.44f).toInt())
         val wh = (h * 0.735f).toInt().coerceIn(140, (h * 0.90f).toInt())
-        val wRight = (w * 0.855f).toInt().coerceAtMost(w - 2)
-        val wLeft = (wRight - ww).coerceAtLeast((w * 0.42f).toInt())
+        val wRight = (w * 0.985f).toInt().coerceAtMost(w - 2)
+        val wLeft = (wRight - ww).coerceAtLeast((w * 0.58f).toInt())
         val wTop = (h * 0.025f).toInt().coerceAtLeast(2)
         val wBot = (wTop + wh).coerceAtMost(h - 2)
 
