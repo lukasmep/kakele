@@ -1369,11 +1369,11 @@ class BestiaryEngine(
         val ch = rect.height
         if (cw < 80 || ch < 80) return null
 
-        // Recorta o canto inferior direito interno do Mapa com folga na direita/base para nunca cortar ",0"
-        val rx0 = (rect.cRight - (cw * 0.52f).toInt()).coerceIn(0, frame.width - 12)
-        val rx1 = (rect.cRight + 6).coerceIn(rx0 + 10, frame.width)
-        val ry0 = (rect.cBot - (ch * 0.16f).toInt()).coerceIn(0, frame.height - 8)
-        val ry1 = (rect.cBot + 6).coerceIn(ry0 + 6, frame.height)
+        // v102: Recorte mais largo no canto inferior direito do Mapa para nunca cortar X,Y,Z (ex.: "315,170,2")
+        val rx0 = (rect.cRight - (cw * 0.72f).toInt()).coerceIn(0, frame.width - 12)
+        val rx1 = (rect.cRight + 10).coerceIn(rx0 + 10, frame.width)
+        val ry0 = (rect.cBot - (ch * 0.22f).toInt()).coerceIn(0, frame.height - 8)
+        val ry1 = (rect.cBot + 10).coerceIn(ry0 + 6, frame.height)
         val rw = rx1 - rx0
         val rh = ry1 - ry0
         if (rw < 16 || rh < 6) {
@@ -1844,12 +1844,13 @@ class BestiaryEngine(
         // Modo Auto Atk (ataca todos os targets próximos) + Magias juntas sem travar
         if (isAutoAtkEnabled && !isRunning) {
             val hadCombat = findAnyLockedTarget(frame, charX, charY, tileSize) != null
-            if (hadCombat) {
-                // Em combate ativo, permite disparar magia roxa/buffs nos intervalos do ataque
+            // v102: se houver magia de mobs ativa (ex.: Magia 4 roxa) ou combate ativo, testa antes do Auto Atk
+            // para evitar que "Auto Atk: travando alvo!" ocupe canTap(now) e bloqueie a Magia 4 com 2+ mobs!
+            if (hadCombat || hasMobSpellEnabled) {
                 if (runCustomSpellsIfReady()) return
             }
             processAutoAtkFrame(frame, now, charX, charY, tileSize, cameraMoved)
-            // Se não estava em combate nem travou alvo, aproveita para renovar buffs/magias
+            // Se ainda não testou magias neste frame, aproveita para renovar buffs/magias
             runCustomSpellsIfReady()
             return
         }
