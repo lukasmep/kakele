@@ -31,6 +31,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.view.accessibility.AccessibilityEvent
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
@@ -110,13 +111,14 @@ class BotService : AccessibilityService() {
     private var currentTab = "atk"
     private var savedHunts = JSONObject()
 
-    // Aba Magia (v93): 5 Magias + 4 M. Def com temporizador individual
+    // Aba Magia (v94): 5 Magias + 4 M. Def com temporizador, cooldown global e gatilho por mobs
     private data class SpellSlot(
         val key: String,
         val label: String,
         val isDef: Boolean,
         var enabled: Boolean = false,
         var intervalSec: Int = 30,
+        var minMobs: Int = 0, // 0 = sempre no tempo | 2+/3+/4+/5+ = só dispara com X+ mobs na tela
         var point: PointF = PointF(0f, 0f),
         var lastCastTime: Long = 0L
     )
@@ -134,46 +136,46 @@ class BotService : AccessibilityService() {
     )
     private var selectedSpellKey = "magia_1"
     private val spellSubTabBtns = linkedMapOf<String, TextView>()
+    private val spellMobBtns = linkedMapOf<Int, TextView>()
     private var spellTitleTv: TextView? = null
     private var spellToggleBtn: TextView? = null
     private var spellCalibBtn: TextView? = null
     private var spellTimerEdit: EditText? = null
-    private var isSpellLoopActive = false
 
-    private val spellLoop: Runnable = object : Runnable {
-        override fun run() {
-            if (!isSpellLoopActive) return
-            if (!engine.isPaused && !isCalibrating && !isRecordingRoute) {
-                val now = System.currentTimeMillis()
-                for (slot in spellSlots) {
-                    if (slot.enabled && slot.point.x > 0f && slot.point.y > 0f) {
-                        val intervalMs = (slot.intervalSec.coerceAtLeast(1) * 1000L)
-                        if (slot.lastCastTime == 0L || (now - slot.lastCastTime) >= intervalMs) {
-                            slot.lastCastTime = now
-                            performTap(slot.point.x, slot.point.y, 55L)
-                            setStatusText("✨ ${slot.label} renovada (${slot.intervalSec}s)")
-                            break
-                        }
-                    }
-                }
-            }
-            if (spellSlots.any { it.enabled }) {
-                mainHandler.postDelayed(this, 500L)
-            } else {
-                isSpellLoopActive = false
+    private fun hasAnyCustomSpellEnabled(): Boolean =
+        spellSlots.any { it.enabled && it.point.x > 0f && it.point.y > 0f }
+
+    private fun processCustomSpells(frame: Bitmap, now: Long, monsterCount: Int): Boolean {
+        if (isCalibrating || isRecordingRoute) return false
+        if (!engine.canCastGlobalSpell(now)) return false
+
+        // Prioriza magias de mobs (ex.: magia roxa) quando o critério de quantidade for atingido
+        val ordered = spellSlots.sortedByDescending { it.minMobs }
+        for (slot in ordered) {
+            if (!slot.enabled || slot.point.x <= 0f || slot.point.y <= 0f) continue
+            val intervalMs = slot.intervalSec.coerceAtLeast(1) * 1000L
+            val timerReady = slot.lastCastTime == 0L || (now - slot.lastCastTime) >= intervalMs
+            val mobReady = slot.minMobs == 0 || (monsterCount >= slot.minMobs)
+            if (timerReady && mobReady) {
+                slot.lastCastTime = now
+                engine.castExternalUiSpell(now, slot.point.x, slot.point.y)
+                val tag = if (slot.minMobs > 0) " ($monsterCount mobs)" else ""
+                setStatusText("✨ ${slot.label}$tag renovada (${slot.intervalSec}s)")
+                return true
             }
         }
+        return false
     }
 
-    private fun ensureSpellLoop() {
-        val anyOn = spellSlots.any { it.enabled }
-        if (anyOn && !isSpellLoopActive) {
-            isSpellLoopActive = true
-            mainHandler.removeCallbacks(spellLoop)
-            mainHandler.postDelayed(spellLoop, 300L)
-        } else if (!anyOn && isSpellLoopActive) {
-            isSpellLoopActive = false
-            mainHandler.removeCallbacks(spellLoop)
+    private fun syncCustomSpellsToEngine() {
+        val active = hasAnyCustomSpellEnabled()
+        engine.hasMobSpellEnabled = spellSlots.any {
+            it.enabled && it.minMobs > 0 && it.point.x > 0f && it.point.y > 0f
+        }
+        engine.onProcessCustomSpells = if (!active) {
+            null
+        } else { frame, now, monsterCount ->
+            processCustomSpells(frame, now, monsterCount)
         }
     }
 
@@ -182,6 +184,7 @@ class BotService : AccessibilityService() {
         prefs.edit()
             .putBoolean("spell_${slot.key}_en", slot.enabled)
             .putInt("spell_${slot.key}_sec", slot.intervalSec)
+            .putInt("spell_${slot.key}_mobs", slot.minMobs)
             .putFloat("spell_${slot.key}_x", slot.point.x)
             .putFloat("spell_${slot.key}_y", slot.point.y)
             .apply()
@@ -334,7 +337,8 @@ class BotService : AccessibilityService() {
                 engine.isAutoAtkSEnabled ||
                 engine.isAutoAtkEnabled ||
                 engine.isWaypointsEnabled ||
-                engine.isHealingActive()
+                engine.isHealingActive() ||
+                hasAnyCustomSpellEnabled()
             )
     }
 
@@ -450,13 +454,14 @@ class BotService : AccessibilityService() {
         for (slot in spellSlots) {
             slot.enabled = prefs.getBoolean("spell_${slot.key}_en", false)
             slot.intervalSec = prefs.getInt("spell_${slot.key}_sec", slot.intervalSec).coerceAtLeast(1)
+            slot.minMobs = prefs.getInt("spell_${slot.key}_mobs", 0).coerceIn(0, 8)
             slot.point = PointF(
                 prefs.getFloat("spell_${slot.key}_x", 0f),
                 prefs.getFloat("spell_${slot.key}_y", 0f)
             )
             slot.lastCastTime = 0L
         }
-        ensureSpellLoop()
+        syncCustomSpellsToEngine()
     }
 
     private fun encodeTemplate(arr: IntArray): String = arr.joinToString(",")
@@ -543,6 +548,8 @@ class BotService : AccessibilityService() {
         nextAvailableTapTime = 0L
         mainHandler.removeCallbacks(frameLoop)
         mainHandler.removeCallbacksAndMessages(tapToken)
+        engine.onProcessCustomSpells = null
+        engine.hasMobSpellEnabled = false
         engine.stop()
         engine.setAutoHur(false)
         engine.setAutoAtkS(false)
@@ -665,7 +672,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v93"
+            text = "⠿ v94"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1132,16 +1139,16 @@ class BotService : AccessibilityService() {
         val col = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
 
         val title = TextView(ctx).apply {
-            text = "MAGIAS & M. DEF (TEMPORIZADOR)"
-            textSize = 10f
+            text = "MAGIAS & M. DEF (TEMPO / MOBS)"
+            textSize = 9.5f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#94A3B8"))
         }
-        col.addView(title, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) })
+        col.addView(title, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(3) })
 
         spellSubTabBtns.clear()
 
-        // Grade de sub-abas: 3 colunas x 3 linhas (Magia 1..5 + M. Def 1..4)
+        // Grade compacta de sub-abas: 3 colunas x 3 linhas (Magia 1..5 + M. Def 1..4)
         for (rowIdx in 0 until 3) {
             val row = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
             for (colIdx in 0 until 3) {
@@ -1150,10 +1157,10 @@ class BotService : AccessibilityService() {
                 val slot = spellSlots[idx]
                 val chip = TextView(ctx).apply {
                     text = slot.label
-                    textSize = 9.5f
+                    textSize = 9f
                     setTypeface(null, Typeface.BOLD)
                     gravity = Gravity.CENTER
-                    setPadding(dp(2), dp(5), dp(2), dp(5))
+                    setPadding(dp(2), dp(3), dp(2), dp(3))
                     setOnClickListener {
                         selectedSpellKey = slot.key
                         refreshMagiaPanelUi()
@@ -1161,27 +1168,28 @@ class BotService : AccessibilityService() {
                 }
                 spellSubTabBtns[slot.key] = chip
                 val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (colIdx < 2) marginEnd = dp(3)
+                    if (colIdx < 2) marginEnd = dp(2)
                 }
                 row.addView(chip, lp)
             }
-            col.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(3) })
+            col.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(2) })
         }
 
-        // Card de configuração da magia selecionada
+        // Card compacto de configuração da magia selecionada
         val card = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(7), dp(7), dp(7), dp(7))
+            setPadding(dp(5), dp(5), dp(5), dp(5))
             background = makeBg(Color.argb(220, 15, 23, 42), 7, Color.argb(90, 56, 189, 248), 1)
         }
 
         spellTitleTv = TextView(ctx).apply {
-            textSize = 11f
+            textSize = 10f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
         }
-        card.addView(spellTitleTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
+        card.addView(spellTitleTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(4) })
 
+        val topBtnsRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
         spellToggleBtn = makeActionBtn(ctx, "Status: OFF", "#1E293B") {
             val slot = spellSlots.firstOrNull { it.key == selectedSpellKey } ?: return@makeActionBtn
             if (!slot.enabled && (slot.point.x <= 0f || slot.point.y <= 0f)) {
@@ -1191,34 +1199,42 @@ class BotService : AccessibilityService() {
             slot.enabled = !slot.enabled
             if (slot.enabled) slot.lastCastTime = 0L
             saveSpellSlot(slot)
-            ensureSpellLoop()
+            syncCustomSpellsToEngine()
+            if (slot.enabled) {
+                autoUnpauseIfNeeded()
+                ensureLoopRunning(forceRestart = true)
+            } else {
+                stopLoopIfIdle()
+            }
             refreshMagiaPanelUi()
-            setStatusText("${slot.label}: ${if (slot.enabled) "ON (${slot.intervalSec}s)" else "OFF"}")
+            val mobDesc = if (slot.minMobs > 0) " ≥${slot.minMobs}mobs" else ""
+            setStatusText("${slot.label}: ${if (slot.enabled) "ON (${slot.intervalSec}s$mobDesc)" else "OFF"}")
         }
-        card.addView(spellToggleBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) })
-
-        spellCalibBtn = makeActionBtn(ctx, "🎯 Calibrar Posição", "#0284C7") {
+        spellCalibBtn = makeActionBtn(ctx, "🎯 Calibrar", "#0284C7") {
             val slot = spellSlots.firstOrNull { it.key == selectedSpellKey } ?: return@makeActionBtn
             openCalibrationOverlay("spell_${slot.key}")
         }
-        card.addView(spellCalibBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
+        topBtnsRow.addView(spellToggleBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(3) })
+        topBtnsRow.addView(spellCalibBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        card.addView(topBtnsRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(4) })
 
         val timerLbl = TextView(ctx).apply {
             text = "Renovar a cada (segundos):"
-            textSize = 10f
+            textSize = 9.5f
             setTextColor(Color.parseColor("#CBD5E1"))
         }
-        card.addView(timerLbl, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(4) })
+        card.addView(timerLbl, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(2) })
 
         val timerRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         val minusBtn = makeActionBtn(ctx, "-10s", "#334155") { adjustSelectedSpellTimer(-10) }
         val edit = EditText(ctx).apply {
             inputType = InputType.TYPE_CLASS_NUMBER
+            imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
             setTextColor(Color.WHITE)
-            textSize = 11f
+            textSize = 10.5f
             gravity = Gravity.CENTER
             isSingleLine = true
-            setPadding(dp(4), dp(4), dp(4), dp(4))
+            setPadding(dp(3), dp(3), dp(3), dp(3))
             background = makeBg(Color.argb(230, 30, 41, 59), 5, Color.argb(80, 148, 163, 184), 1)
             setOnFocusChangeListener { _, hasFocus -> setHudFocusable(hasFocus) }
             setOnClickListener { setHudFocusable(true); requestFocus() }
@@ -1235,17 +1251,17 @@ class BotService : AccessibilityService() {
                 setHudFocusable(false)
                 setStatusText("${slot.label}: tempo salvo (${slot.intervalSec}s)")
             } else {
-                setStatusText("Digite um tempo em segundos (ex: 30, 50, 180)")
+                setStatusText("Digite um tempo em segundos (ex: 5, 30, 180)")
             }
         }
-        timerRow.addView(minusBtn, LinearLayout.LayoutParams(dp(40), ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(3) })
-        timerRow.addView(edit, LinearLayout.LayoutParams(0, dp(32), 1f).apply { marginEnd = dp(3) })
-        timerRow.addView(plusBtn, LinearLayout.LayoutParams(dp(40), ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(3) })
-        timerRow.addView(okBtn, LinearLayout.LayoutParams(dp(36), ViewGroup.LayoutParams.WRAP_CONTENT))
-        card.addView(timerRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) })
+        timerRow.addView(minusBtn, LinearLayout.LayoutParams(dp(38), ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(2) })
+        timerRow.addView(edit, LinearLayout.LayoutParams(0, dp(28), 1f).apply { marginEnd = dp(2) })
+        timerRow.addView(plusBtn, LinearLayout.LayoutParams(dp(38), ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(2) })
+        timerRow.addView(okBtn, LinearLayout.LayoutParams(dp(34), ViewGroup.LayoutParams.WRAP_CONTENT))
+        card.addView(timerRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(3) })
 
         val presetRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
-        val presets = listOf("30s" to 30, "50s" to 50, "1m" to 60, "3m" to 180)
+        val presets = listOf("5s" to 5, "30s" to 30, "50s" to 50, "1m" to 60, "3m" to 180)
         for ((i, p) in presets.withIndex()) {
             val b = makeActionBtn(ctx, p.first, "#1E293B") {
                 val slot = spellSlots.firstOrNull { it.key == selectedSpellKey } ?: return@makeActionBtn
@@ -1255,13 +1271,49 @@ class BotService : AccessibilityService() {
                 setStatusText("${slot.label}: ${p.second}s")
             }
             val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                if (i < presets.lastIndex) marginEnd = dp(3)
+                if (i < presets.lastIndex) marginEnd = dp(2)
             }
             presetRow.addView(b, lp)
         }
-        card.addView(presetRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        card.addView(presetRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(4) })
 
-        col.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) })
+        val mobLbl = TextView(ctx).apply {
+            text = "Ativar somente com mobs na tela:"
+            textSize = 9.5f
+            setTextColor(Color.parseColor("#CBD5E1"))
+        }
+        card.addView(mobLbl, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(2) })
+
+        spellMobBtns.clear()
+        val mobRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+        val mobOptions = listOf("Sempre" to 0, "2+" to 2, "3+" to 3, "4+" to 4, "5+" to 5)
+        for ((i, opt) in mobOptions.withIndex()) {
+            val mb = TextView(ctx).apply {
+                text = opt.first
+                textSize = 9f
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                setTextColor(Color.WHITE)
+                setPadding(dp(2), dp(4), dp(2), dp(4))
+                setOnClickListener {
+                    val slot = spellSlots.firstOrNull { it.key == selectedSpellKey } ?: return@setOnClickListener
+                    slot.minMobs = opt.second
+                    saveSpellSlot(slot)
+                    syncCustomSpellsToEngine()
+                    refreshMagiaPanelUi()
+                    val desc = if (opt.second == 0) "Sempre (no tempo)" else "≥ ${opt.second} mobs"
+                    setStatusText("${slot.label}: $desc")
+                }
+            }
+            spellMobBtns[opt.second] = mb
+            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (i < mobOptions.lastIndex) marginEnd = dp(2)
+            }
+            mobRow.addView(mb, lp)
+        }
+        card.addView(mobRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        col.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(3) })
 
         refreshMagiaPanelUi()
         return col
@@ -1297,15 +1349,25 @@ class BotService : AccessibilityService() {
 
         val cur = spellSlots.firstOrNull { it.key == selectedSpellKey } ?: return
         val calibOk = cur.point.x > 0f && cur.point.y > 0f
-        spellTitleTv?.text = "${cur.label}  •  ${if (calibOk) "Calibrado ✓" else "Sem posição"}"
-        spellToggleBtn?.text = if (cur.enabled) "${cur.label}: ON (${cur.intervalSec}s)" else "${cur.label}: OFF"
+        val mobInfo = if (cur.minMobs > 0) " • ≥${cur.minMobs} mobs" else ""
+        spellTitleTv?.text = "${cur.label}$mobInfo • ${if (calibOk) "Calib. ✓" else "Sem pos."}"
+        spellToggleBtn?.text = if (cur.enabled) "ON (${cur.intervalSec}s)" else "OFF"
         spellToggleBtn?.background = if (cur.enabled) {
             makeBg(Color.parseColor("#15803D"), 6, Color.parseColor("#4ADE80"), 1)
         } else {
             makeBg(Color.parseColor("#1E293B"), 6, Color.argb(80, 148, 163, 184), 1)
         }
-        spellCalibBtn?.text = if (calibOk) "🎯 Recalibrar Posição ✓" else "🎯 Calibrar Posição"
+        spellCalibBtn?.text = if (calibOk) "🎯 Recalibrar ✓" else "🎯 Calibrar"
         spellTimerEdit?.setText(cur.intervalSec.toString())
+        for ((minVal, btn) in spellMobBtns) {
+            val active = cur.minMobs == minVal
+            btn.background = makeBg(
+                if (active) Color.parseColor("#7C3AED") else Color.parseColor("#1E293B"),
+                5,
+                if (active) Color.parseColor("#C084FC") else Color.argb(70, 148, 163, 184),
+                1
+            )
+        }
     }
 
     private fun exportHuntsToPhoneAction() {
@@ -1437,6 +1499,7 @@ class BotService : AccessibilityService() {
             setTextColor(Color.WHITE)
             textSize = 11f
             isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
             setPadding(dp(7), dp(5), dp(7), dp(5))
             background = makeBg(Color.argb(230, 15, 23, 42), 5, Color.argb(80, 148, 163, 184), 1)
             setOnFocusChangeListener { _, hasFocus -> setHudFocusable(hasFocus) }
@@ -1751,14 +1814,16 @@ class BotService : AccessibilityService() {
         if (draftWaypoints.isEmpty()) {
             wpPreviewTv?.text = "Ligue 📐 Guia do Mapa, encaixe o Mapa dentro, desligue o Guia e toque em ⏺ Gravar Rota."
         } else {
-            val labels = draftWaypoints.mapIndexed { idx, obj ->
+            val ordered = if (wpReverse && !engine.waypointPingPong) draftWaypoints.asReversed() else draftWaypoints
+            val modePrefix = if (wpReverse && !engine.waypointPingPong) "↺ " else ""
+            val labels = ordered.mapIndexed { idx, obj ->
                 if (obj.optBoolean("isGlobalCoord", false)) {
                     "(${obj.optInt("wx")},${obj.optInt("wy")})"
                 } else {
                     "WP${idx + 1}"
                 }
             }.joinToString(" → ")
-            wpPreviewTv?.text = "${draftWaypoints.size} pts: $labels"
+            wpPreviewTv?.text = "$modePrefix${draftWaypoints.size} pts: $labels"
         }
     }
 
@@ -1964,6 +2029,7 @@ class BotService : AccessibilityService() {
             .putBoolean("wp_reverse", wpReverse)
             .apply()
         wpModeBtn?.text = wpModeLabel()
+        renderWpPreview()
         setStatusText(
             when {
                 engine.waypointPingPong -> "Modo Vai-e-Volta (1↔N) ativo"
@@ -2547,6 +2613,7 @@ class BotService : AccessibilityService() {
                         if (pointName.startsWith("spell_")) {
                             val sKey = pointName.removePrefix("spell_")
                             val slot = spellSlots.firstOrNull { it.key == sKey }
+                            syncCustomSpellsToEngine()
                             refreshMagiaPanelUi()
                             setStatusText("${slot?.label ?: "Magia"} calibrada ✓")
                             finishCalibrationAndResume()

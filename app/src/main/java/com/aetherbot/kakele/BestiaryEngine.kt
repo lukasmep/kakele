@@ -187,6 +187,22 @@ class BestiaryEngine(
     private var lastAnySpellCastTime = 0L
     private val spellGlobalCooldownMs = 2300L
 
+    // v94: integração das magias da aba Magia (inclui gatilho por quantidade de mobs)
+    var hasMobSpellEnabled: Boolean = false
+    var onProcessCustomSpells: ((frame: Bitmap, now: Long, monsterCount: Int) -> Boolean)? = null
+
+    fun canCastGlobalSpell(now: Long): Boolean =
+        (now - lastAnySpellCastTime) >= spellGlobalCooldownMs && canTap(now)
+
+    fun markGlobalSpellCast(now: Long) {
+        lastAnySpellCastTime = now
+    }
+
+    fun castExternalUiSpell(now: Long, x: Float, y: Float) {
+        tapUiButton(now, x, y)
+        lastAnySpellCastTime = now
+    }
+
     // Retorno automático ao chiqueirinho pelo minimapa após 30s sem atacar porco
     private var lastPigAttackTime = 0L
     private val noPigReturnTimeoutMs = 30000L
@@ -1547,7 +1563,10 @@ class BestiaryEngine(
 
     fun processFrame(frame: Bitmap) {
         if (isPaused) return
-        if (!isRunning && !isAutoHurEnabled && !isAutoAtkSEnabled && !isAutoAtkEnabled && !isWaypointsEnabled && !isHealingActive()) return
+        val customSpellHandler = onProcessCustomSpells
+        if (!isRunning && !isAutoHurEnabled && !isAutoAtkSEnabled && !isAutoAtkEnabled &&
+            !isWaypointsEnabled && !isHealingActive() && !hasMobSpellEnabled && customSpellHandler == null
+        ) return
         val now = System.currentTimeMillis()
 
         // -1) Prioridade máxima: detectar e clicar no Captcha ("Não Estou Trapaceando")
@@ -1569,6 +1588,16 @@ class BestiaryEngine(
         val tileSize = frame.height * 0.0914f
         val charX = frame.width * 0.50f
         val charY = frame.height * 0.50f
+
+        // 0.3) Magias customizadas da aba Magia (respeita cooldown global e prioridade de cura)
+        if (customSpellHandler != null) {
+            val mobCount = if (hasMobSpellEnabled) {
+                countNearbyMonstersByHpBar(frame, charX, charY, tileSize)
+            } else {
+                -1
+            }
+            if (customSpellHandler(frame, now, mobCount)) return
+        }
 
         val currSig = captureFrameSignature(frame)
         val cameraMoved = prevFrameSig?.let { hasCameraMoved(it, currSig) } ?: true
@@ -2248,13 +2277,95 @@ class BestiaryEngine(
         val r = Color.red(pixel)
         val g = Color.green(pixel)
         val b = Color.blue(pixel)
-        // Verde vivo real da barra de vida do Kakele (~RGB 25,200,23 — não confunde com grama)
-        val brightHpGreen = g >= 165 && r <= 60 && b <= 60 && (g - r) >= 115 && (g - b) >= 115
+        // Verde vivo da barra de vida do Kakele (~RGB 25,200,23 — não confunde com grama)
+        val brightHpGreen = g >= 160 && r <= 70 && b <= 70 && (g - r) >= 105 && (g - b) >= 105
         // Vermelho puro de barra de vida baixa
-        val brightHpRed = r >= 195 && g <= 50 && b <= 50 && (r - g) >= 135
-        // Amarelo puro de barra de vida média
-        val brightHpYellow = r >= 200 && g >= 180 && b <= 55
-        return brightHpGreen || brightHpRed || brightHpYellow
+        val brightHpRed = r >= 185 && g <= 60 && b <= 60 && (r - g) >= 120
+        // Amarelo de barra de vida média
+        val brightHpYellow = r >= 195 && g >= 175 && b <= 65 && (r - b) >= 125
+        // Laranja de barra de vida (~30%–55% HP no Kakele; evita confundir com cerca/terra)
+        val brightHpOrange = r >= 185 && g in 75..180 && b <= 60 && (r - b) >= 120 && (r - g) >= 25
+        return brightHpGreen || brightHpRed || brightHpYellow || brightHpOrange
+    }
+
+    private fun isDarkBarFrame(bitmap: Bitmap, x: Int, y: Int, w: Int, h: Int): Boolean {
+        val px = x.coerceIn(0, w - 1)
+        val py = y.coerceIn(0, h - 1)
+        val p = bitmap.getPixel(px, py)
+        return (Color.red(p) + Color.green(p) + Color.blue(p)) / 3 < 58
+    }
+
+    /**
+     * Conta quantos mobs distintos estão visíveis perto do personagem usando barras de vida
+     * com borda escura em cima e embaixo, deduplicando pixels da mesma barra.
+     */
+    fun countNearbyMonstersByHpBar(
+        bitmap: Bitmap,
+        charX: Float,
+        charY: Float,
+        tileSize: Float
+    ): Int {
+        val w = bitmap.width
+        val h = bitmap.height
+        val radiusX = (tileSize * 5.2f).toInt()
+        val radiusY = (tileSize * 4.0f).toInt()
+
+        val startX = (charX.toInt() - radiusX).coerceAtLeast((w * 0.08f).toInt())
+        val endX = (charX.toInt() + radiusX).coerceAtMost((w * 0.90f).toInt())
+        val startY = (charY.toInt() - radiusY).coerceAtLeast((h * 0.10f).toInt())
+        val endY = (charY.toInt() + radiusY).coerceAtMost((h * 0.85f).toInt())
+
+        val stepY = (tileSize * 0.06f).toInt().coerceIn(2, 5)
+        val stepX = (tileSize * 0.08f).toInt().coerceIn(3, 8)
+        val halfBar = (tileSize * 0.22f).toInt().coerceIn(8, 24)
+        val barStep = (halfBar / 4).coerceAtLeast(2)
+        val outlineOff = (tileSize * 0.07f).toInt().coerceIn(2, 6)
+
+        val centers = mutableListOf<PointF>()
+        val minClusterX = tileSize * 0.85f
+        val minClusterY = tileSize * 0.65f
+
+        var y = startY
+        while (y < endY) {
+            var x = startX
+            while (x < endX) {
+                if (!isInsideUiExclusion(x.toFloat(), y.toFloat(), w, h)) {
+                    val p = bitmap.getPixel(x, y)
+                    if (isMonsterHpBarPixel(p)) {
+                        var barHits = 0
+                        var dx = -halfBar
+                        while (dx <= halfBar) {
+                            val px = (x + dx).coerceIn(0, w - 1)
+                            if (isMonsterHpBarPixel(bitmap.getPixel(px, y))) barHits++
+                            dx += barStep
+                        }
+                        if (barHits >= 4) {
+                            val topDark = isDarkBarFrame(bitmap, x, y - outlineOff, w, h) ||
+                                isDarkBarFrame(bitmap, x, y - 3, w, h) ||
+                                isDarkBarFrame(bitmap, x, y - 2, w, h)
+                            val botDark = isDarkBarFrame(bitmap, x, y + outlineOff, w, h) ||
+                                isDarkBarFrame(bitmap, x, y + 3, w, h) ||
+                                isDarkBarFrame(bitmap, x, y + 2, w, h)
+                            if (topDark && botDark) {
+                                val tx = x.toFloat()
+                                val ty = y.toFloat()
+                                val isPlayerBar = abs(tx - charX) < tileSize * 0.75f &&
+                                    y < charY && y > charY - tileSize * 1.45f
+                                val alreadyCounted = centers.any {
+                                    abs(it.x - tx) < minClusterX && abs(it.y - ty) < minClusterY
+                                }
+                                if (!isPlayerBar && !alreadyCounted) {
+                                    centers.add(PointF(tx, ty))
+                                }
+                            }
+                        }
+                    }
+                }
+                x += stepX
+            }
+            y += stepY
+        }
+        return centers.size
     }
 
     private fun isDarkOutline(pixel: Int): Boolean {
@@ -2460,7 +2571,13 @@ class BestiaryEngine(
             // Se já estava andando e o OCR falhou 2x seguidas num piso claro/difícil:
             // se já estava a <= 1.5 SQM do waypoint, avança para o próximo WP (evita loop L <-> R);
             // caso contrário, dá 1 passo curto (60ms) para deslocar o fundo do Mapa sem pular 3 SQMs.
-            if (wpInitialized && ocrMissStreak >= 2 && prev != null &&
+            val mapVisible = (now - lastMapaSeenTime) < 3000L
+            if (!mapVisible) {
+                onStatusChanged("Abra o Mapa na Guia!")
+                nextWpReadyTime = now + 450L
+                return
+            }
+            if (wpInitialized && ocrMissStreak in 2..6 && prev != null &&
                 !lastOcrRawDebug.startsWith("chk:")
             ) {
                 val idx = currentWpIndex % n
@@ -2491,12 +2608,7 @@ class BestiaryEngine(
                 onStatusChanged("WP ${idx + 1}/$n destravando OCR ($dir)")
                 return
             }
-            val mapVisible = (now - lastMapaSeenTime) < 10000L
-            val msg = if (mapVisible) {
-                "Lendo coord... (OCR:${lastOcrRawDebug.take(8)})"
-            } else {
-                "Encaixe o Mapa na Guia (OCR:${lastOcrRawDebug.take(8)})"
-            }
+            val msg = "Lendo coord... (OCR:${lastOcrRawDebug.take(8)})"
             onStatusChanged(msg)
             nextWpReadyTime = now + 340L
             return
@@ -2688,14 +2800,26 @@ class BestiaryEngine(
             sameCoordHits = 0
         }
 
+        // Se travado 6+ vezes seguidas num waypoint intermediário inalcançável, pula para o próximo
+        if (sameCoordHits >= 6 && idx != 0 && idx != n - 1 && n > 2) {
+            routeCleanLap = false
+            advanceWaypoint(now)
+            nextWpReadyTime = now + 150L
+            onStatusChanged("WP ${idx + 1}/$n bloqueado → pulando para WP ${currentWpIndex + 1}")
+            return
+        }
+
         val preferHorizontal = abs(dx) >= abs(dy)
-        val useSecondaryAxis = (sameCoordHits >= 2) && (abs(dx) >= 0.5f && abs(dy) >= 0.5f)
-        val goHorizontal = if (useSecondaryAxis) !preferHorizontal else preferHorizontal
+        val tryUnstuck = sameCoordHits >= 2
+        val goHorizontal = if (tryUnstuck) !preferHorizontal else preferHorizontal
+        val useSecondaryAxis = tryUnstuck
 
         val dir = if (goHorizontal) {
-            if (dx > 0f) "R" else "L"
+            if (abs(dx) >= 0.5f) (if (dx > 0f) "R" else "L")
+            else if (sameCoordHits % 2 == 0) "R" else "L"
         } else {
-            if (dy > 0f) "D" else "U"
+            if (abs(dy) >= 0.5f) (if (dy > 0f) "D" else "U")
+            else if (sameCoordHits % 2 == 0) "D" else "U"
         }
 
         val pt = getTouchpadTarget(dir, frame.width, frame.height)
@@ -2737,7 +2861,7 @@ class BestiaryEngine(
 
         val maxSprintMs = if (isAutoAtkEnabled) 850L else 1250L
         val holdMs = if (useSecondaryAxis) {
-            55L
+            if (abs(dx) < 0.5f || abs(dy) < 0.5f) 160L else 140L
         } else if (!routeValidated) {
             // 1ª volta (Validação + auto-calibragem de velocidade): ritmo seguro para confirmar cada curva
             when {
