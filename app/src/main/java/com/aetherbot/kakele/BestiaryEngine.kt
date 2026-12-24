@@ -272,6 +272,10 @@ class BestiaryEngine(
     fun canCastGlobalSpell(now: Long): Boolean =
         (now - lastAnySpellCastTime) >= spellGlobalCooldownMs && canTap(now)
 
+    // v98: magias com gatilho de mobs (ex.: Magia 4 roxa) usam intervalo curto (900ms)
+    fun canCastMobSpell(now: Long): Boolean =
+        (now - lastAnySpellCastTime) >= 900L && canTap(now)
+
     fun markGlobalSpellCast(now: Long) {
         lastAnySpellCastTime = now
     }
@@ -2373,7 +2377,7 @@ class BestiaryEngine(
         val px = x.coerceIn(0, w - 1)
         val py = y.coerceIn(0, h - 1)
         val p = bitmap.getPixel(px, py)
-        return (Color.red(p) + Color.green(p) + Color.blue(p)) / 3 < 42
+        return (Color.red(p) + Color.green(p) + Color.blue(p)) / 3 < 52
     }
 
     /**
@@ -2388,8 +2392,8 @@ class BestiaryEngine(
     ): Int {
         val w = bitmap.width
         val h = bitmap.height
-        val radiusX = (tileSize * 3.8f).toInt()
-        val radiusY = (tileSize * 3.0f).toInt()
+        val radiusX = (tileSize * 2.2f).toInt()
+        val radiusY = (tileSize * 1.8f).toInt()
 
         val startX = (charX.toInt() - radiusX).coerceAtLeast((w * 0.08f).toInt())
         val endX = (charX.toInt() + radiusX).coerceAtMost((w * 0.90f).toInt())
@@ -2420,19 +2424,14 @@ class BestiaryEngine(
                             if (isMonsterHpBarPixel(bitmap.getPixel(px, y))) barHits++
                             dx += barStep
                         }
-                        if (barHits >= 6) {
+                        if (barHits >= 4) {
                             val topDark = isDarkBarFrame(bitmap, x, y - outlineOff, w, h) ||
                                 isDarkBarFrame(bitmap, x, y - 3, w, h) ||
                                 isDarkBarFrame(bitmap, x, y - 2, w, h)
                             val botDark = isDarkBarFrame(bitmap, x, y + outlineOff, w, h) ||
                                 isDarkBarFrame(bitmap, x, y + 3, w, h) ||
                                 isDarkBarFrame(bitmap, x, y + 2, w, h)
-                            // Confirma também que os lados da barra (esquerda/direita) têm borda escura
-                            val leftDark = isDarkBarFrame(bitmap, x - halfBar / 2, y - outlineOff, w, h) ||
-                                isDarkBarFrame(bitmap, x - halfBar / 2, y + outlineOff, w, h)
-                            val rightDark = isDarkBarFrame(bitmap, x + halfBar / 2, y - outlineOff, w, h) ||
-                                isDarkBarFrame(bitmap, x + halfBar / 2, y + outlineOff, w, h)
-                            if (topDark && botDark && (leftDark || rightDark)) {
+                            if (topDark && botDark) {
                                 val tx = x.toFloat()
                                 val ty = y.toFloat()
                                 val isPlayerBar = abs(tx - charX) < tileSize * 0.75f &&

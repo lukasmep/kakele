@@ -156,9 +156,8 @@ class BotService : AccessibilityService() {
 
     private fun processCustomSpells(frame: Bitmap, now: Long, monsterCount: Int): Boolean {
         if (isCalibrating || isRecordingRoute) return false
-        if (!engine.canCastGlobalSpell(now)) return false
 
-        // Prioriza magias de mobs (ex.: magia roxa) quando o critério de quantidade for atingido
+        // Prioriza magias de mobs (ex.: magia roxa) com cooldown rápido (900ms) para não atrasar atrás do Hur/Combo
         val ordered = spellSlots.sortedByDescending { it.minMobs }
         for (slot in ordered) {
             if (!slot.enabled) continue
@@ -166,7 +165,8 @@ class BotService : AccessibilityService() {
             val intervalMs = slot.intervalSec.coerceAtLeast(1) * 1000L
             val timerReady = slot.lastCastTime == 0L || (now - slot.lastCastTime) >= intervalMs
             val mobReady = slot.minMobs == 0 || (monsterCount >= slot.minMobs)
-            if (timerReady && mobReady) {
+            val cdOk = if (slot.minMobs > 0) engine.canCastMobSpell(now) else engine.canCastGlobalSpell(now)
+            if (timerReady && mobReady && cdOk) {
                 slot.lastCastTime = now
                 engine.castExternalUiSpell(now, pt.x, pt.y)
                 val tag = if (slot.minMobs > 0) " ($monsterCount mobs)" else ""
@@ -699,7 +699,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v97"
+            text = "⠿ v98"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
