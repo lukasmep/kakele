@@ -272,9 +272,44 @@ class BestiaryEngine(
     fun canCastGlobalSpell(now: Long): Boolean =
         (now - lastAnySpellCastTime) >= spellGlobalCooldownMs && canTap(now)
 
-    // v98: magias com gatilho de mobs (ex.: Magia 4 roxa) usam intervalo curto (900ms)
+    // v99: magias com gatilho de mobs (ex.: Magia 4 roxa) usam intervalo curto (900ms)
     fun canCastMobSpell(now: Long): Boolean =
         (now - lastAnySpellCastTime) >= 900L && canTap(now)
+
+    /**
+     * v99: Detecta se o botão da magia roxa está PRONTO (cor viva) ou em recarga/cooldown (escuro/cinza).
+     * Amostra uma grade pequena ao redor do ponto calibrado do botão.
+     */
+    fun isPurpleSpellReady(frame: Bitmap, pt: PointF): Boolean {
+        val w = frame.width
+        val h = frame.height
+        val cx = pt.x.toInt().coerceIn(0, w - 1)
+        val cy = pt.y.toInt().coerceIn(0, h - 1)
+        val rad = (h * 0.022f).toInt().coerceIn(6, 18)
+        var purpleHits = 0
+        var total = 0
+        var y = (cy - rad).coerceAtLeast(0)
+        val yEnd = (cy + rad).coerceAtMost(h - 1)
+        val xStart = (cx - rad).coerceAtLeast(0)
+        val xEnd = (cx + rad).coerceAtMost(w - 1)
+        while (y <= yEnd) {
+            var x = xStart
+            while (x <= xEnd) {
+                val p = frame.getPixel(x, y)
+                val r = Color.red(p)
+                val g = Color.green(p)
+                val b = Color.blue(p)
+                // Quando a magia roxa está pronta, o ícone fica roxo/magenta vivo (R e B altos, G baixo)
+                if (r >= 95 && b >= 95 && g <= 85 && (r - g) >= 40 && (b - g) >= 40) {
+                    purpleHits++
+                }
+                total++
+                x += 3
+            }
+            y += 3
+        }
+        return total > 0 && (purpleHits.toFloat() / total.toFloat()) >= 0.10f
+    }
 
     fun markGlobalSpellCast(now: Long) {
         lastAnySpellCastTime = now
@@ -2377,7 +2412,7 @@ class BestiaryEngine(
         val px = x.coerceIn(0, w - 1)
         val py = y.coerceIn(0, h - 1)
         val p = bitmap.getPixel(px, py)
-        return (Color.red(p) + Color.green(p) + Color.blue(p)) / 3 < 52
+        return (Color.red(p) + Color.green(p) + Color.blue(p)) / 3 < 58
     }
 
     /**
@@ -2392,8 +2427,8 @@ class BestiaryEngine(
     ): Int {
         val w = bitmap.width
         val h = bitmap.height
-        val radiusX = (tileSize * 2.2f).toInt()
-        val radiusY = (tileSize * 1.8f).toInt()
+        val radiusX = (tileSize * 2.8f).toInt()
+        val radiusY = (tileSize * 2.2f).toInt()
 
         val startX = (charX.toInt() - radiusX).coerceAtLeast((w * 0.08f).toInt())
         val endX = (charX.toInt() + radiusX).coerceAtMost((w * 0.90f).toInt())

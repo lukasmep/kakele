@@ -163,14 +163,22 @@ class BotService : AccessibilityService() {
             if (!slot.enabled) continue
             val pt = resolveSpellTapPoint(slot, frame) ?: continue
             val intervalMs = slot.intervalSec.coerceAtLeast(1) * 1000L
-            val timerReady = slot.lastCastTime == 0L || (now - slot.lastCastTime) >= intervalMs
+            val isPurpleSlot = slot.key == "magia_4"
+            val visualReady = if (isPurpleSlot) engine.isPurpleSpellReady(frame, pt) else true
+            val timerReady = if (isPurpleSlot) {
+                // v99: usa a cor do ícone roxo para saber quando está pronta (trava mínima de 1.1s anti-spam)
+                visualReady && (slot.lastCastTime == 0L || (now - slot.lastCastTime) >= 1100L)
+            } else {
+                slot.lastCastTime == 0L || (now - slot.lastCastTime) >= intervalMs
+            }
             val mobReady = slot.minMobs == 0 || (monsterCount >= slot.minMobs)
             val cdOk = if (slot.minMobs > 0) engine.canCastMobSpell(now) else engine.canCastGlobalSpell(now)
             if (timerReady && mobReady && cdOk) {
                 slot.lastCastTime = now
                 engine.castExternalUiSpell(now, pt.x, pt.y)
                 val tag = if (slot.minMobs > 0) " ($monsterCount mobs)" else ""
-                setStatusText("✨ ${slot.label}$tag renovada (${slot.intervalSec}s)")
+                val modeTag = if (isPurpleSlot) "pronta" else "${slot.intervalSec}s"
+                setStatusText("✨ ${slot.label}$tag renovada ($modeTag)")
                 return true
             }
         }
@@ -699,7 +707,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v98"
+            text = "⠿ v99"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
