@@ -2963,22 +2963,16 @@ class BestiaryEngine(
             }
         }
 
-        // 2b) Chegou no waypoint!
-        // Pontas, esquinas (90°) e cantos de retorno (180°) exigem pisar no SQM exato (dist <= 0.5).
-        // Apenas pontos retos intermediários aceitam tolerância de 1 SQM.
-        var reachedIntermediate = false
-        if (isStraightThrough(idx) && dist <= 1.05f) {
-            val nextStep = stepIndex(idx, wpDirection)
-            val nWp = activeWaypoints[nextStep.first]
-            if (nWp.wz == wp.wz) {
-                val distToNext = hypot((nWp.wx - cur.x).toDouble(), (nWp.wy - cur.y).toDouble()).toFloat()
-                val segLen = hypot((nWp.wx - wp.wx).toDouble(), (nWp.wy - wp.wy).toDouble()).toFloat()
-                if (distToNext <= segLen + 0.05f) {
-                    reachedIntermediate = true
-                }
-            }
+        // 2b) v103: Chegou no waypoint!
+        // Aceita até 1.5 SQM em pontos intermediários e 1.1 SQM em pontas/curvas,
+        // eliminando o bug de pular por cima do SQM exato e ficar travado indo e voltando (L <-> R / U <-> D).
+        val isEndpointWp = (idx == 0 || idx == n - 1)
+        val arrivalTol = when {
+            isStraightThrough(idx) -> 1.55f
+            !isEndpointWp -> 1.35f
+            else -> 1.10f
         }
-        if ((dist <= 0.5f || reachedIntermediate) && (wp.wz == 0 || wp.wz == cur.z)) {
+        if (dist <= arrivalTol && (wp.wz == 0 || wp.wz == cur.z)) {
             advanceWaypoint(now)
             if (!routeValidated) {
                 routeVisitedCount++
@@ -3009,14 +3003,14 @@ class BestiaryEngine(
             wpStuckFrames++
         }
 
-        // Nunca pula waypoint por timeout: isso fazia o personagem abandonar o destino
-        // mesmo quando ainda estava caminhando. Se não houver progresso, mantém o mesmo alvo.
-        if (now - wpStartedAt > 9500L || now - wpTotalStartedAt > 18000L) {
-            wpStartedAt = now
-            wpTotalStartedAt = now
-            wpBestDistTiles = dist
-            wpStuckFrames = 0
-            onStatusChanged("WP ${idx + 1}/$n: tentando alcançar (${cur.x},${cur.y})")
+        // v103: Anti-oscilação! Se ficou 5.5s sem reduzir a distância real (ex.: indo e voltando L<->R ou preso em quina),
+        // pula para o próximo waypoint para nunca travar de um lado pro outro.
+        if ((now - wpStartedAt > 5500L || now - wpTotalStartedAt > 12000L) && n > 1) {
+            routeCleanLap = false
+            advanceWaypoint(now)
+            nextWpReadyTime = now + 120L
+            onStatusChanged("WP ${idx + 1}/$n sem progresso → WP ${currentWpIndex + 1} (${dirTag()})")
+            return
         }
 
         // 3) Navegação 100% D-Pad guiada por coordenadas exatas (X,Y,Z) do Google ML Kit:
@@ -3096,9 +3090,9 @@ class BestiaryEngine(
         } else if (!routeValidated) {
             // 1ª volta (Validação + auto-calibragem de velocidade): ritmo seguro para confirmar cada curva
             when {
-                axisDist > 3.5f -> 240L
-                axisDist > 1.5f -> 140L
-                else -> 50L
+                axisDist > 3.5f -> 230L
+                axisDist > 1.5f -> 130L
+                else -> 38L
             }
         } else {
             // 2ª volta em diante (Modo Turbo Contínuo v91): corre liso e freia ~2.2 SQMs antes da curva/canto
@@ -3109,7 +3103,7 @@ class BestiaryEngine(
                     (targetSqms * emaMsPerSqm).toLong().coerceIn(150L, maxSprintMs)
                 }
                 effectiveDist > 1.5f -> (emaMsPerSqm * 0.95f).toLong().coerceIn(95L, 180L)
-                else -> 50L
+                else -> 38L
             }
         }
         val waitMs = if (useSecondaryAxis) {
