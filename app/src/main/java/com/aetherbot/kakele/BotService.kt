@@ -127,7 +127,7 @@ class BotService : AccessibilityService() {
         SpellSlot("magia_1", "Magia 1", false, false, 30),
         SpellSlot("magia_2", "Magia 2", false, false, 50),
         SpellSlot("magia_3", "Magia 3", false, false, 60),
-        SpellSlot("magia_4", "Magia 4", false, false, 120),
+        SpellSlot("magia_4", "Magia 4", false, false, 5, 2),
         SpellSlot("magia_5", "Magia 5", false, false, 180),
         SpellSlot("mdef_1", "M. Def 1", true, false, 30),
         SpellSlot("mdef_2", "M. Def 2", true, false, 60),
@@ -142,8 +142,17 @@ class BotService : AccessibilityService() {
     private var spellCalibBtn: TextView? = null
     private var spellTimerEdit: EditText? = null
 
+    private fun resolveSpellTapPoint(slot: SpellSlot, frame: Bitmap): PointF? {
+        if (slot.point.x > 0f && slot.point.y > 0f) return slot.point
+        // v95: se for a Magia 4 (roxa) e ainda não estiver calibrada, usa a posição fixa detectada no vídeo
+        if (slot.key == "magia_4") {
+            return PointF(frame.width * 0.885f, frame.height * 0.736f)
+        }
+        return null
+    }
+
     private fun hasAnyCustomSpellEnabled(): Boolean =
-        spellSlots.any { it.enabled && it.point.x > 0f && it.point.y > 0f }
+        spellSlots.any { it.enabled && ((it.point.x > 0f && it.point.y > 0f) || it.key == "magia_4") }
 
     private fun processCustomSpells(frame: Bitmap, now: Long, monsterCount: Int): Boolean {
         if (isCalibrating || isRecordingRoute) return false
@@ -152,13 +161,14 @@ class BotService : AccessibilityService() {
         // Prioriza magias de mobs (ex.: magia roxa) quando o critério de quantidade for atingido
         val ordered = spellSlots.sortedByDescending { it.minMobs }
         for (slot in ordered) {
-            if (!slot.enabled || slot.point.x <= 0f || slot.point.y <= 0f) continue
+            if (!slot.enabled) continue
+            val pt = resolveSpellTapPoint(slot, frame) ?: continue
             val intervalMs = slot.intervalSec.coerceAtLeast(1) * 1000L
             val timerReady = slot.lastCastTime == 0L || (now - slot.lastCastTime) >= intervalMs
             val mobReady = slot.minMobs == 0 || (monsterCount >= slot.minMobs)
             if (timerReady && mobReady) {
                 slot.lastCastTime = now
-                engine.castExternalUiSpell(now, slot.point.x, slot.point.y)
+                engine.castExternalUiSpell(now, pt.x, pt.y)
                 val tag = if (slot.minMobs > 0) " ($monsterCount mobs)" else ""
                 setStatusText("✨ ${slot.label}$tag renovada (${slot.intervalSec}s)")
                 return true
@@ -170,7 +180,7 @@ class BotService : AccessibilityService() {
     private fun syncCustomSpellsToEngine() {
         val active = hasAnyCustomSpellEnabled()
         engine.hasMobSpellEnabled = spellSlots.any {
-            it.enabled && it.minMobs > 0 && it.point.x > 0f && it.point.y > 0f
+            it.enabled && it.minMobs > 0 && ((it.point.x > 0f && it.point.y > 0f) || it.key == "magia_4")
         }
         engine.onProcessCustomSpells = if (!active) {
             null
@@ -205,6 +215,8 @@ class BotService : AccessibilityService() {
     private var hurMainBtn: TextView? = null
     private var atksMainBtn: TextView? = null
     private var autoAtkBtn: TextView? = null
+    private var comboAtkBtn: TextView? = null
+    private var lastComboText = "OFF"
     private var pauseMainBtn: TextView? = null
     private var bestiaryCheck: CheckBox? = null
     private var goalValTv: TextView? = null
@@ -253,6 +265,8 @@ class BotService : AccessibilityService() {
         "attackBtn" to "Botão Ataque (Espada)",
         "hurBtn" to "Botão Hur",
         "atkSBtn" to "Botão AtkS",
+        "comboAtkSpeedBtn" to "Combo: Peq. Adrenalina (AS)",
+        "comboDmgBtn" to "Combo: Fúria Leve (Dano)",
         "healSpellBtn" to "Botão Cura (Magia)",
         "hpPotBtn" to "Botão Poção HP",
         "mpPotBtn" to "Botão Poção MP",
@@ -335,6 +349,7 @@ class BotService : AccessibilityService() {
             engine.isRunning ||
                 engine.isAutoHurEnabled ||
                 engine.isAutoAtkSEnabled ||
+                engine.isComboAtkEnabled ||
                 engine.isAutoAtkEnabled ||
                 engine.isWaypointsEnabled ||
                 engine.isHealingActive() ||
@@ -347,6 +362,17 @@ class BotService : AccessibilityService() {
         instance = this
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         loadSavedSettings()
+        engine.onComboStatusChanged = { txt ->
+            mainHandler.post {
+                lastComboText = txt
+                if (engine.isComboAtkEnabled) {
+                    comboAtkBtn?.text = "⚡ Combo Ataque: $txt"
+                }
+            }
+        }
+        engine.setPaused(true)
+        isLoopActive = false
+        mainHandler.removeCallbacks(frameLoop)
         showHudSafe()
     }
 
@@ -423,6 +449,8 @@ class BotService : AccessibilityService() {
         }
         engine.hurButton = readPoint("hurBtn")
         engine.atkSButton = readPoint("atkSBtn")
+        engine.comboAtkSpeedButton = readPoint("comboAtkSpeedBtn")
+        engine.comboDmgButton = readPoint("comboDmgBtn")
         engine.chaseButton = readPoint("chaseBtn")
         engine.attackButton = readPoint("attackBtn")
         engine.healSpellButton = readPoint("healSpellBtn")
@@ -548,9 +576,8 @@ class BotService : AccessibilityService() {
         nextAvailableTapTime = 0L
         mainHandler.removeCallbacks(frameLoop)
         mainHandler.removeCallbacksAndMessages(tapToken)
-        engine.onProcessCustomSpells = null
-        engine.hasMobSpellEnabled = false
         engine.stop()
+        syncCustomSpellsToEngine()
         engine.setAutoHur(false)
         engine.setAutoAtkS(false)
         engine.setAutoAtk(false)
@@ -672,7 +699,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v94"
+            text = "⠿ v96"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -968,7 +995,10 @@ class BotService : AccessibilityService() {
         col.addView(spellRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
 
         autoAtkBtn = makeActionBtn(ctx, "⚔ Auto Atk: OFF") { toggleAutoAtkAction() }
-        col.addView(autoAtkBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
+        col.addView(autoAtkBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) })
+
+        comboAtkBtn = makeActionBtn(ctx, "⚡ Combo Ataque: OFF") { toggleComboAtkAction() }
+        col.addView(comboAtkBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
 
         pauseMainBtn = makeActionBtn(ctx, "⏸ Pausar Bot") { togglePauseAction() }
         col.addView(pauseMainBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
@@ -1192,7 +1222,7 @@ class BotService : AccessibilityService() {
         val topBtnsRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
         spellToggleBtn = makeActionBtn(ctx, "Status: OFF", "#1E293B") {
             val slot = spellSlots.firstOrNull { it.key == selectedSpellKey } ?: return@makeActionBtn
-            if (!slot.enabled && (slot.point.x <= 0f || slot.point.y <= 0f)) {
+            if (!slot.enabled && slot.key != "magia_4" && (slot.point.x <= 0f || slot.point.y <= 0f)) {
                 setStatusText("Calibre a posição de ${slot.label} primeiro!")
                 return@makeActionBtn
             }
@@ -1349,8 +1379,14 @@ class BotService : AccessibilityService() {
 
         val cur = spellSlots.firstOrNull { it.key == selectedSpellKey } ?: return
         val calibOk = cur.point.x > 0f && cur.point.y > 0f
+        val autoPurple = !calibOk && cur.key == "magia_4"
+        val posLabel = when {
+            calibOk -> "Calib. ✓"
+            autoPurple -> "Auto (Roxa) ✓"
+            else -> "Sem pos."
+        }
         val mobInfo = if (cur.minMobs > 0) " • ≥${cur.minMobs} mobs" else ""
-        spellTitleTv?.text = "${cur.label}$mobInfo • ${if (calibOk) "Calib. ✓" else "Sem pos."}"
+        spellTitleTv?.text = "${cur.label}$mobInfo • $posLabel"
         spellToggleBtn?.text = if (cur.enabled) "ON (${cur.intervalSec}s)" else "OFF"
         spellToggleBtn?.background = if (cur.enabled) {
             makeBg(Color.parseColor("#15803D"), 6, Color.parseColor("#4ADE80"), 1)
@@ -1735,6 +1771,24 @@ class BotService : AccessibilityService() {
         atksMainBtn?.background = if (next) makeBg(Color.parseColor("#16A34A"), 6, Color.parseColor("#4ADE80"), 1)
         else makeBg(Color.parseColor("#1E293B"), 6, Color.argb(80, 148, 163, 184), 1)
         atksMainBtn?.text = if (next) "AtkS: ON" else "AtkS: OFF"
+        if (next) ensureLoopRunning(forceRestart = true) else stopLoopIfIdle()
+    }
+
+    private fun toggleComboAtkAction() {
+        val next = !engine.isComboAtkEnabled
+        if (next) {
+            val hasAs = engine.comboAtkSpeedButton.x > 0f && engine.comboAtkSpeedButton.y > 0f
+            val hasDmg = engine.comboDmgButton.x > 0f && engine.comboDmgButton.y > 0f
+            if (!hasAs && !hasDmg) {
+                setStatusText("Calibre Peq. Adrenalina e Fúria Leve na aba Calib!")
+                return
+            }
+            autoUnpauseIfNeeded()
+        }
+        engine.setComboAtk(next)
+        comboAtkBtn?.background = if (next) makeBg(Color.parseColor("#7C3AED"), 6, Color.parseColor("#C084FC"), 1)
+        else makeBg(Color.parseColor("#1E293B"), 6, Color.argb(80, 148, 163, 184), 1)
+        comboAtkBtn?.text = if (next) "⚡ Combo Ataque: ON" else "⚡ Combo Ataque: OFF"
         if (next) ensureLoopRunning(forceRestart = true) else stopLoopIfIdle()
     }
 
@@ -2588,6 +2642,8 @@ class BotService : AccessibilityService() {
                             "chaseBtn" -> engine.chaseButton = pt
                             "hurBtn" -> engine.hurButton = pt
                             "atkSBtn" -> engine.atkSButton = pt
+                            "comboAtkSpeedBtn" -> engine.comboAtkSpeedButton = pt
+                            "comboDmgBtn" -> engine.comboDmgButton = pt
                             "healSpellBtn" -> engine.healSpellButton = pt
                             "hpPotBtn" -> engine.hpPotButton = pt
                             "mpPotBtn" -> engine.mpPotButton = pt

@@ -187,6 +187,84 @@ class BestiaryEngine(
     private var lastAnySpellCastTime = 0L
     private val spellGlobalCooldownMs = 2300L
 
+    // v96: Combo Ataque (Pequena Adrenalina = Attack Speed + Fúria Leve = Dano)
+    // Ambas duram 3 minutos (180s) e renovam quando faltam 3s (177s).
+    var isComboAtkEnabled: Boolean = false
+    var comboAtkSpeedButton = PointF(0f, 0f) // Pequena Adrenalina (reduz atraso de ataque -25%, 40 vida, 3 min)
+    var comboDmgButton = PointF(0f, 0f)      // Fúria Leve (dano +40%, 30 vida, 3 min)
+    private var lastComboAtkSpeedTime = 0L
+    private var lastComboDmgTime = 0L
+    private val comboBuffRenewMs = 177_000L  // 180s - 3s = 177s
+    var onComboStatusChanged: ((String) -> Unit)? = null
+    private var lastComboUiText = ""
+
+    fun setComboAtk(enabled: Boolean) {
+        isComboAtkEnabled = enabled
+        if (enabled) {
+            lastComboAtkSpeedTime = 0L
+            lastComboDmgTime = 0L
+            emitComboStatus("Combo: ON")
+        } else {
+            emitComboStatus("Combo: OFF")
+        }
+    }
+
+    private fun emitComboStatus(text: String) {
+        if (text != lastComboUiText) {
+            lastComboUiText = text
+            onComboStatusChanged?.invoke(text)
+        }
+    }
+
+    private fun checkAndRenewComboAtk(frame: Bitmap, now: Long): Boolean {
+        val hasAs = comboAtkSpeedButton.x > 0f && comboAtkSpeedButton.y > 0f
+        val hasDmg = comboDmgButton.x > 0f && comboDmgButton.y > 0f
+        if (!hasAs && !hasDmg) {
+            emitComboStatus("Calibre")
+            return false
+        }
+
+        val asElapsed = now - lastComboAtkSpeedTime
+        val dmgElapsed = now - lastComboDmgTime
+        val needAs = hasAs && (lastComboAtkSpeedTime == 0L || asElapsed >= comboBuffRenewMs)
+        val needDmg = hasDmg && (lastComboDmgTime == 0L || dmgElapsed >= comboBuffRenewMs)
+
+        if (!needAs && !needDmg) {
+            val remAs = if (hasAs) ((comboBuffRenewMs - asElapsed + 999L) / 1000L).coerceAtLeast(1L) else 0L
+            val remDmg = if (hasDmg) ((comboBuffRenewMs - dmgElapsed + 999L) / 1000L).coerceAtLeast(1L) else 0L
+            val minRem = listOfNotNull(if (hasAs) remAs else null, if (hasDmg) remDmg else null).minOrNull() ?: 0L
+            emitComboStatus("${minRem}s")
+            return false
+        }
+
+        if (now - lastAnySpellCastTime < spellGlobalCooldownMs) {
+            emitComboStatus("CD...")
+            return false
+        }
+
+        if (!canTap(now)) return false
+
+        // Prioriza Attack Speed (Pequena Adrenalina) e depois Dano (Fúria Leve),
+        // respeitando sempre o cooldown global de 2.3s entre uma e outra!
+        if (needAs) {
+            tapUiButton(now, comboAtkSpeedButton.x, comboAtkSpeedButton.y)
+            lastComboAtkSpeedTime = now
+            lastAnySpellCastTime = now
+            emitComboStatus("Adren. 177s")
+            onStatusChanged("⚔ Combo: Pequena Adrenalina renovada (3m)")
+            return true
+        }
+        if (needDmg) {
+            tapUiButton(now, comboDmgButton.x, comboDmgButton.y)
+            lastComboDmgTime = now
+            lastAnySpellCastTime = now
+            emitComboStatus("Fúria 177s")
+            onStatusChanged("⚔ Combo: Fúria Leve renovada (3m)")
+            return true
+        }
+        return false
+    }
+
     // v94: integração das magias da aba Magia (inclui gatilho por quantidade de mobs)
     var hasMobSpellEnabled: Boolean = false
     var onProcessCustomSpells: ((frame: Bitmap, now: Long, monsterCount: Int) -> Boolean)? = null
@@ -1564,7 +1642,7 @@ class BestiaryEngine(
     fun processFrame(frame: Bitmap) {
         if (isPaused) return
         val customSpellHandler = onProcessCustomSpells
-        if (!isRunning && !isAutoHurEnabled && !isAutoAtkSEnabled && !isAutoAtkEnabled &&
+        if (!isRunning && !isAutoHurEnabled && !isAutoAtkSEnabled && !isAutoAtkEnabled && !isComboAtkEnabled &&
             !isWaypointsEnabled && !isHealingActive() && !hasMobSpellEnabled && customSpellHandler == null
         ) return
         val now = System.currentTimeMillis()
@@ -1583,6 +1661,9 @@ class BestiaryEngine(
         }
         if (isAutoAtkSEnabled) {
             if (checkAndRenewAtkS(frame, now)) return
+        }
+        if (isComboAtkEnabled) {
+            if (checkAndRenewComboAtk(frame, now)) return
         }
 
         val tileSize = frame.height * 0.0914f
@@ -2277,14 +2358,14 @@ class BestiaryEngine(
         val r = Color.red(pixel)
         val g = Color.green(pixel)
         val b = Color.blue(pixel)
-        // Verde vivo da barra de vida do Kakele (~RGB 25,200,23 — não confunde com grama)
-        val brightHpGreen = g >= 160 && r <= 70 && b <= 70 && (g - r) >= 105 && (g - b) >= 105
+        // Verde vivo da barra de vida do Kakele (tolerante a leve variação de brilho)
+        val brightHpGreen = g >= 150 && r <= 80 && b <= 80 && (g - r) >= 90 && (g - b) >= 90
         // Vermelho puro de barra de vida baixa
-        val brightHpRed = r >= 185 && g <= 60 && b <= 60 && (r - g) >= 120
+        val brightHpRed = r >= 175 && g <= 70 && b <= 70 && (r - g) >= 105
         // Amarelo de barra de vida média
-        val brightHpYellow = r >= 195 && g >= 175 && b <= 65 && (r - b) >= 125
-        // Laranja de barra de vida (~30%–55% HP no Kakele; evita confundir com cerca/terra)
-        val brightHpOrange = r >= 185 && g in 75..180 && b <= 60 && (r - b) >= 120 && (r - g) >= 25
+        val brightHpYellow = r >= 185 && g >= 165 && b <= 75 && (r - b) >= 110
+        // Laranja de barra de vida (~30%–55% HP no Kakele)
+        val brightHpOrange = r >= 175 && g in 70..185 && b <= 70 && (r - b) >= 105 && (r - g) >= 22
         return brightHpGreen || brightHpRed || brightHpYellow || brightHpOrange
     }
 
@@ -2292,7 +2373,7 @@ class BestiaryEngine(
         val px = x.coerceIn(0, w - 1)
         val py = y.coerceIn(0, h - 1)
         val p = bitmap.getPixel(px, py)
-        return (Color.red(p) + Color.green(p) + Color.blue(p)) / 3 < 58
+        return (Color.red(p) + Color.green(p) + Color.blue(p)) / 3 < 68
     }
 
     /**
