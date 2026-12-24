@@ -2358,14 +2358,14 @@ class BestiaryEngine(
         val r = Color.red(pixel)
         val g = Color.green(pixel)
         val b = Color.blue(pixel)
-        // Verde vivo da barra de vida do Kakele (tolerante a leve variação de brilho)
-        val brightHpGreen = g >= 150 && r <= 80 && b <= 80 && (g - r) >= 90 && (g - b) >= 90
+        // Verde vivo puro da barra de vida do Kakele (~RGB 25,200,23 — rejeita grama e folhas!)
+        val brightHpGreen = g >= 172 && r <= 55 && b <= 55 && (g - r) >= 120 && (g - b) >= 120
         // Vermelho puro de barra de vida baixa
-        val brightHpRed = r >= 175 && g <= 70 && b <= 70 && (r - g) >= 105
-        // Amarelo de barra de vida média
-        val brightHpYellow = r >= 185 && g >= 165 && b <= 75 && (r - b) >= 110
-        // Laranja de barra de vida (~30%–55% HP no Kakele)
-        val brightHpOrange = r >= 175 && g in 70..185 && b <= 70 && (r - b) >= 105 && (r - g) >= 22
+        val brightHpRed = r >= 195 && g <= 48 && b <= 48 && (r - g) >= 140
+        // Amarelo puro de barra de vida média
+        val brightHpYellow = r >= 205 && g >= 182 && b <= 52 && (r - b) >= 145
+        // Laranja puro de barra de vida (~30%–55% HP no Kakele)
+        val brightHpOrange = r >= 195 && g in 80..170 && b <= 48 && (r - b) >= 140 && (r - g) >= 35
         return brightHpGreen || brightHpRed || brightHpYellow || brightHpOrange
     }
 
@@ -2373,7 +2373,7 @@ class BestiaryEngine(
         val px = x.coerceIn(0, w - 1)
         val py = y.coerceIn(0, h - 1)
         val p = bitmap.getPixel(px, py)
-        return (Color.red(p) + Color.green(p) + Color.blue(p)) / 3 < 68
+        return (Color.red(p) + Color.green(p) + Color.blue(p)) / 3 < 42
     }
 
     /**
@@ -2388,8 +2388,8 @@ class BestiaryEngine(
     ): Int {
         val w = bitmap.width
         val h = bitmap.height
-        val radiusX = (tileSize * 5.2f).toInt()
-        val radiusY = (tileSize * 4.0f).toInt()
+        val radiusX = (tileSize * 3.8f).toInt()
+        val radiusY = (tileSize * 3.0f).toInt()
 
         val startX = (charX.toInt() - radiusX).coerceAtLeast((w * 0.08f).toInt())
         val endX = (charX.toInt() + radiusX).coerceAtMost((w * 0.90f).toInt())
@@ -2420,14 +2420,19 @@ class BestiaryEngine(
                             if (isMonsterHpBarPixel(bitmap.getPixel(px, y))) barHits++
                             dx += barStep
                         }
-                        if (barHits >= 4) {
+                        if (barHits >= 6) {
                             val topDark = isDarkBarFrame(bitmap, x, y - outlineOff, w, h) ||
                                 isDarkBarFrame(bitmap, x, y - 3, w, h) ||
                                 isDarkBarFrame(bitmap, x, y - 2, w, h)
                             val botDark = isDarkBarFrame(bitmap, x, y + outlineOff, w, h) ||
                                 isDarkBarFrame(bitmap, x, y + 3, w, h) ||
                                 isDarkBarFrame(bitmap, x, y + 2, w, h)
-                            if (topDark && botDark) {
+                            // Confirma também que os lados da barra (esquerda/direita) têm borda escura
+                            val leftDark = isDarkBarFrame(bitmap, x - halfBar / 2, y - outlineOff, w, h) ||
+                                isDarkBarFrame(bitmap, x - halfBar / 2, y + outlineOff, w, h)
+                            val rightDark = isDarkBarFrame(bitmap, x + halfBar / 2, y - outlineOff, w, h) ||
+                                isDarkBarFrame(bitmap, x + halfBar / 2, y + outlineOff, w, h)
+                            if (topDark && botDark && (leftDark || rightDark)) {
                                 val tx = x.toFloat()
                                 val ty = y.toFloat()
                                 val isPlayerBar = abs(tx - charX) < tileSize * 0.75f &&
