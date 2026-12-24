@@ -1150,6 +1150,43 @@ class BestiaryEngine(
      * não deixa a navegação presa às coordenadas antigas do canto superior direito.
      * A moldura fixa fica apenas como fallback para telas em que a borda não foi detectada.
      */
+    /**
+     * v101: Verifica se a janela Mapa está aberta dentro da moldura fixa (Guia Verde),
+     * independente do bioma (caverna escura, neve, deserto, pedra ou grama), checando
+     * a moldura cinza-azulada da janela no topo/base/laterais da Guia.
+     */
+    private fun isMapaOpenAtFixedGuide(frame: Bitmap, fixed: MapaRect): Boolean {
+        val w = frame.width
+        val h = frame.height
+        val yTop = fixed.winTop.coerceIn(0, h - 1)
+        val yBot = fixed.winBottom.coerceIn(0, h - 1)
+        val xLeft = fixed.winLeft.coerceIn(0, w - 1)
+        val xRight = fixed.winRight.coerceIn(0, w - 1)
+        var hits = 0
+        var samples = 0
+        val stepX = ((xRight - xLeft) / 14).coerceAtLeast(6)
+        var x = xLeft
+        while (x <= xRight) {
+            samples += 2
+            var topHit = false
+            for (dy in -4..6 step 2) {
+                if (isKakeleFramePixel(frame.getPixel(x, (yTop + dy).coerceIn(0, h - 1)))) {
+                    topHit = true; break
+                }
+            }
+            if (topHit) hits++
+            var botHit = false
+            for (dy in -6..4 step 2) {
+                if (isKakeleFramePixel(frame.getPixel(x, (yBot + dy).coerceIn(0, h - 1)))) {
+                    botHit = true; break
+                }
+            }
+            if (botHit) hits++
+            x += stepX
+        }
+        return samples > 0 && (hits.toFloat() / samples.toFloat()) >= 0.35f
+    }
+
     fun resolveMapaAndCoords(frame: Bitmap, applyTemporalFilter: Boolean = true): Pair<MapaRect, WorldCoord>? {
         val detected = detectMapaCanvas(frame)
         if (detected != null) {
@@ -1159,6 +1196,13 @@ class BestiaryEngine(
         }
 
         val fixed = getFixedMapaCanvas(frame.width, frame.height)
+        if (detected == null && isMapaOpenAtFixedGuide(frame, fixed)) {
+            mapaWinLeft = (fixed.winLeft - 6).coerceAtLeast(0).toFloat()
+            mapaWinTop = (fixed.winTop - 6).coerceAtLeast(0).toFloat()
+            mapaWinRight = (fixed.winRight + 6).coerceAtMost(frame.width).toFloat()
+            mapaWinBottom = (fixed.winBottom + 6).coerceAtMost(frame.height).toFloat()
+            lastMapaSeenTime = System.currentTimeMillis()
+        }
         if (detected != null &&
             abs(detected.cRight - fixed.cRight) <= 18 &&
             abs(detected.cBot - fixed.cBot) <= 18
@@ -1525,6 +1569,50 @@ class BestiaryEngine(
             if (raw4.isNotEmpty()) {
                 cleanText = raw4
                 parsed = parseWorldCoordMlKit(raw4)
+            }
+        }
+
+        // Passada 5 (v101 - Bioma Universal): captura texto claro/acinzentado (minC >= 140)
+        // sobre fundo escuro de caverna ou piso claro de neve/deserto usando contraste local suave.
+        if (parsed == null) {
+            val universalMask = IntArray(rw * rh) { Color.WHITE }
+            val luma5 = IntArray(rw * rh)
+            for (i in 0 until rw * rh) {
+                val p = pixels[i]
+                luma5[i] = (((p shr 16) and 0xFF) + ((p shr 8) and 0xFF) + (p and 0xFF)) / 3
+            }
+            for (y in 0 until rh) {
+                val rowOff = y * rw
+                for (x in 0 until rw) {
+                    val p = pixels[rowOff + x]
+                    val r = (p shr 16) and 0xFF
+                    val g = (p shr 8) and 0xFF
+                    val b = p and 0xFF
+                    val minC = minOf(r, g, b)
+                    val maxC = maxOf(r, g, b)
+                    if (minC < 140 || (maxC - minC) > 48) continue
+                    val c = luma5[rowOff + x]
+                    var minN = 255
+                    val y0 = (y - 2).coerceAtLeast(0)
+                    val y1 = (y + 2).coerceAtMost(rh - 1)
+                    val x0 = (x - 2).coerceAtLeast(0)
+                    val x1 = (x + 2).coerceAtMost(rw - 1)
+                    for (ny in y0..y1) {
+                        val nOff = ny * rw
+                        for (nx in x0..x1) {
+                            val v = luma5[nOff + nx]
+                            if (v < minN) minN = v
+                        }
+                    }
+                    if (minN <= 105 && (c - minN) >= 55) {
+                        universalMask[rowOff + x] = Color.BLACK
+                    }
+                }
+            }
+            val raw5 = runSmoothMask(universalMask)
+            if (raw5.isNotEmpty()) {
+                cleanText = raw5
+                parsed = parseWorldCoordMlKit(raw5)
             }
         }
 
@@ -2137,10 +2225,14 @@ class BestiaryEngine(
                 }
             }
 
-            // 4) Alvo atrás de cerca sem progresso (> 2.1s) ou travado (> 3.2s): blacklist e troca
-            val stuckLimit = if (behindFence) 2100L else 3200L
+            // 4) v101: Alvo travado atrás de parede/mesa/cerca (qualquer bioma): blacklist mais rápido e retoma a rota
+            val stuckLimit = when {
+                behindFence -> 1900L
+                routeOn -> 2300L
+                else -> 3000L
+            }
             if (now - lastAnyProgressTime > stuckLimit && canTap(now)) {
-                blacklistSpot(lockedTarget.x, lockedTarget.y, now + 5000L)
+                blacklistSpot(lockedTarget.x, lockedTarget.y, now + 6500L)
                 hadAnyLockedTarget = false
                 lastAnyProgressTime = now
                 bestAnyDist = Float.MAX_VALUE
@@ -2149,12 +2241,15 @@ class BestiaryEngine(
                     tapMap(now, alt.x, alt.y, jitter = 3f)
                     lastAutoAtkTapTime = now
                     onStatusChanged("Auto Atk: trocando para alvo livre!")
+                } else if (routeOn) {
+                    // Com rota ativa, não clica na espada (evita retravar o mesmo mob atrás da parede/mesa)
+                    resumeRouteAfterCombat(now)
+                    onStatusChanged("Auto Atk: alvo bloqueado → seguindo rota")
                 } else {
                     tapAttackTargetButton(frame, now)
                     lastAutoAtkTapTime = now
                     onStatusChanged("Auto Atk: alvo bloqueado, trocando...")
                 }
-                if (routeOn) resumeRouteAfterCombat(now)
                 return
             }
 
@@ -2259,6 +2354,8 @@ class BestiaryEngine(
         val ux = dx / dist
         val uy = dy / dist
 
+        // v101: aprende a cor do piso atual debaixo do personagem (funciona em caverna, neve, deserto, pedra, grama, etc.)
+        val floorPalette = sampleCurrentFloorColors(frame, charX, charY, tileSize)
         val angles = floatArrayOf(0f, 0.78f, -0.78f, 1.57f, -1.57f, 2.35f, -2.35f)
         for (ang in angles) {
             val cosA = kotlin.math.cos(ang.toDouble()).toFloat()
@@ -2269,7 +2366,8 @@ class BestiaryEngine(
             val wy = (targetY + ry * tileSize * 0.98f).coerceIn(h * 0.12f, h * 0.82f)
             if (isInsideUiExclusion(wx, wy, w, h)) continue
             val p = frame.getPixel(wx.toInt(), wy.toInt())
-            if (isWater(p) || isWoodenFence(p) || isTreeShadowOrDark(p)) continue
+            if (isPureVoidBlack(p) || isWater(p) || isWoodenFence(p)) continue
+            if (!isUniversalWalkableTile(frame, wx.toInt(), wy.toInt(), floorPalette)) continue
             if (hasFenceBetween(frame, charX, charY, wx, wy, tileSize)) continue
             return PointF(wx, wy)
         }
@@ -2702,13 +2800,13 @@ class BestiaryEngine(
             // Se já estava andando e o OCR falhou 2x seguidas num piso claro/difícil:
             // se já estava a <= 1.5 SQM do waypoint, avança para o próximo WP (evita loop L <-> R);
             // caso contrário, dá 1 passo curto (60ms) para deslocar o fundo do Mapa sem pular 3 SQMs.
-            val mapVisible = (now - lastMapaSeenTime) < 3000L
+            val mapVisible = (now - lastMapaSeenTime) < 12000L
             if (!mapVisible) {
                 onStatusChanged("Abra o Mapa na Guia!")
                 nextWpReadyTime = now + 450L
                 return
             }
-            if (wpInitialized && ocrMissStreak in 2..6 && prev != null &&
+            if (wpInitialized && ocrMissStreak in 2..8 && prev != null &&
                 !lastOcrRawDebug.startsWith("chk:")
             ) {
                 val idx = currentWpIndex % n
@@ -2931,12 +3029,12 @@ class BestiaryEngine(
             sameCoordHits = 0
         }
 
-        // Se travado 6+ vezes seguidas num waypoint intermediário inalcançável, pula para o próximo
-        if (sameCoordHits >= 6 && idx != 0 && idx != n - 1 && n > 2) {
+        // v101: Se travado 6+ vezes no mesmo tile (mesa/parede/árvore em qualquer bioma), avança/inverte sem travar infinito
+        if (sameCoordHits >= 6 && n > 1) {
             routeCleanLap = false
             advanceWaypoint(now)
             nextWpReadyTime = now + 150L
-            onStatusChanged("WP ${idx + 1}/$n bloqueado → pulando para WP ${currentWpIndex + 1}")
+            onStatusChanged("WP ${idx + 1}/$n bloqueado → WP ${currentWpIndex + 1}")
             return
         }
 
@@ -2944,13 +3042,14 @@ class BestiaryEngine(
         val tryUnstuck = sameCoordHits >= 2
         val goHorizontal = if (tryUnstuck) !preferHorizontal else preferHorizontal
         val useSecondaryAxis = tryUnstuck
+        val flipUnstuck = sameCoordHits >= 4
 
         val dir = if (goHorizontal) {
-            if (abs(dx) >= 0.5f) (if (dx > 0f) "R" else "L")
-            else if (sameCoordHits % 2 == 0) "R" else "L"
+            val baseRight = if (abs(dx) >= 0.5f) dx > 0f else (sameCoordHits % 2 == 0)
+            if (flipUnstuck) (if (baseRight) "L" else "R") else (if (baseRight) "R" else "L")
         } else {
-            if (abs(dy) >= 0.5f) (if (dy > 0f) "D" else "U")
-            else if (sameCoordHits % 2 == 0) "D" else "U"
+            val baseDown = if (abs(dy) >= 0.5f) dy > 0f else (sameCoordHits % 2 == 0)
+            if (flipUnstuck) (if (baseDown) "U" else "D") else (if (baseDown) "D" else "U")
         }
 
         val pt = getTouchpadTarget(dir, frame.width, frame.height)
