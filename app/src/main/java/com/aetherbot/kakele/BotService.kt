@@ -167,7 +167,7 @@ class BotService : AccessibilityService() {
             val visualReady = if (isPurpleSlot) engine.isPurpleSpellReady(frame, pt) else true
             val timerReady = if (isPurpleSlot) {
                 // v99: usa a cor do ícone roxo para saber quando está pronta (trava mínima de 1.1s anti-spam)
-                visualReady && (slot.lastCastTime == 0L || (now - slot.lastCastTime) >= 1100L)
+                visualReady && (slot.lastCastTime == 0L || (now - slot.lastCastTime) >= 1600L)
             } else {
                 slot.lastCastTime == 0L || (now - slot.lastCastTime) >= intervalMs
             }
@@ -707,7 +707,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v99"
+            text = "⠿ v100"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1959,8 +1959,17 @@ class BotService : AccessibilityService() {
             while (savedHunts.has("Hunt $n")) n++
             "Hunt $n"
         }
+        // v100: remove pontos idênticos consecutivos gravados durante o combate
         val arr = JSONArray()
-        for (obj in draftWaypoints) arr.put(obj)
+        var lastKey = ""
+        for (obj in draftWaypoints) {
+            if (obj.optBoolean("isGlobalCoord", false)) {
+                val key = "${obj.optInt("wx")},${obj.optInt("wy")},${obj.optInt("wz")}"
+                if (key == lastKey) continue
+                lastKey = key
+            }
+            arr.put(obj)
+        }
         savedHunts.put(name, arr)
         persistHunts()
         refreshHuntsSpinner(name)

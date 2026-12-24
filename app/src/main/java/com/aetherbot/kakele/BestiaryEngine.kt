@@ -1709,14 +1709,17 @@ class BestiaryEngine(
         val charX = frame.width * 0.50f
         val charY = frame.height * 0.50f
 
-        // 0.3) Magias customizadas da aba Magia (respeita cooldown global e prioridade de cura)
-        if (customSpellHandler != null) {
+        // v100: customSpellHandler roda junto com o combate/rota (sem travar Auto Atk ou Waypoints!)
+        var customSpellTried = false
+        fun runCustomSpellsIfReady(): Boolean {
+            if (customSpellTried || customSpellHandler == null) return false
+            customSpellTried = true
             val mobCount = if (hasMobSpellEnabled) {
                 countNearbyMonstersByHpBar(frame, charX, charY, tileSize)
             } else {
                 -1
             }
-            if (customSpellHandler(frame, now, mobCount)) return
+            return customSpellHandler(frame, now, mobCount)
         }
 
         val currSig = captureFrameSignature(frame)
@@ -1750,17 +1753,25 @@ class BestiaryEngine(
             }
         }
 
-        // Modo Auto Atk (ataca todos os targets próximos) quando o Bestiário: Porco não está ativo
+        // Modo Auto Atk (ataca todos os targets próximos) + Magias juntas sem travar
         if (isAutoAtkEnabled && !isRunning) {
+            val hadCombat = findAnyLockedTarget(frame, charX, charY, tileSize) != null
+            if (hadCombat) {
+                // Em combate ativo, permite disparar magia roxa/buffs nos intervalos do ataque
+                if (runCustomSpellsIfReady()) return
+            }
             processAutoAtkFrame(frame, now, charX, charY, tileSize, cameraMoved)
+            // Se não estava em combate nem travou alvo, aproveita para renovar buffs/magias
+            runCustomSpellsIfReady()
             return
         }
 
-        // Se Waypoints está ligado sozinho (sem Bestiário e sem Auto Atk), executa o percurso contínuo
+        // Se Waypoints está ligado sozinho (sem Bestiário e sem Auto Atk), executa o percurso + magias juntas
         if (!isRunning) {
             if (isWaypointsEnabled && activeWaypoints.isNotEmpty()) {
                 handleWaypointStep(frame, now, cameraMoved)
             }
+            runCustomSpellsIfReady()
             return
         }
 
