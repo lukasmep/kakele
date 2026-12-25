@@ -251,6 +251,12 @@ class BotService : AccessibilityService() {
     private var captureWpBtn: TextView? = null
     private var wpPreviewTv: TextView? = null
     private var wpToggleBtn: TextView? = null
+    private var wpStartInfoTv: TextView? = null
+    private var wpStartIndex: Int = 0
+    private var wpStartDir: Int = 1
+    private var wpStartManual: Boolean = false
+    private var fishingToggleBtn: TextView? = null
+    private var fishingWaterBtn: TextView? = null
     private var wpModeBtn: TextView? = null
     private var mapGuideBtn: TextView? = null
 
@@ -334,7 +340,8 @@ class BotService : AccessibilityService() {
                 mainHandler.post {
                     setStatusText("$key achado em (${x.toInt()},${y.toInt()})!")
                 }
-            }
+            },
+            onDrag = { x1, y1, x2, y2, durationMs -> performDrag(x1, y1, x2, y2, durationMs) }
         )
     }
 
@@ -360,6 +367,7 @@ class BotService : AccessibilityService() {
                 engine.isComboAtkEnabled ||
                 engine.isAutoAtkEnabled ||
                 engine.isWaypointsEnabled ||
+                engine.isFishingEnabled ||
                 engine.isHealingActive() ||
                 hasAnyCustomSpellEnabled()
             )
@@ -466,6 +474,7 @@ class BotService : AccessibilityService() {
         engine.mpPotButton = readPoint("mpPotBtn")
         engine.touchpadCenter = readPoint("touchpadCenter")
         engine.minimapCenter = readPoint("minimapCenter")
+        engine.fishingWaterPoint = readPoint("fishingWater")
 
         engine.healSpellThreshold = prefs.getInt("heal_spell_thr", 75)
         engine.hpPotThreshold = prefs.getInt("hp_pot_thr", 50)
@@ -707,7 +716,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v103"
+            text = "⠿ v104"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1603,8 +1612,39 @@ class BotService : AccessibilityService() {
         wpModeBtn = makeActionBtn(ctx, initModeLabel, "#334155") { toggleWaypointModeAction() }
         col.addView(wpModeBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) })
 
+        // v104: Seletor de Waypoint inicial (#1 Normal ou Último Inverso)
+        val startRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val btnPrevWp = makeActionBtn(ctx, "◀", "#1E293B") { stepManualStartWp(-1) }
+        val btnFirstWp = makeActionBtn(ctx, "#1 ▶", "#1E293B") { setManualStartFirst() }
+        val btnLastWp = makeActionBtn(ctx, "Fim ◀", "#1E293B") { setManualStartLast() }
+        val btnNextWp = makeActionBtn(ctx, "▶", "#1E293B") { stepManualStartWp(1) }
+        startRow.addView(btnPrevWp, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f).apply { rightMargin = dp(3) })
+        startRow.addView(btnFirstWp, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f).apply { rightMargin = dp(3) })
+        startRow.addView(btnLastWp, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f).apply { rightMargin = dp(3) })
+        startRow.addView(btnNextWp, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f))
+        col.addView(startRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(3) })
+
+        wpStartInfoTv = TextView(ctx).apply {
+            text = "Início: Automático (mais próximo)"
+            textSize = 10f
+            setTextColor(Color.parseColor("#94A3B8"))
+            gravity = Gravity.CENTER
+        }
+        col.addView(wpStartInfoTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) })
+
         wpToggleBtn = makeActionBtn(ctx, "Waypoints: OFF") { toggleWaypointsAction() }
-        col.addView(wpToggleBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        col.addView(wpToggleBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
+
+        // v104: Módulo de Pesca Automática no HUD
+        val fishRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+        fishingToggleBtn = makeActionBtn(ctx, "🎣 Pesca: OFF", "#1E293B") { toggleFishingAction() }
+        fishingWaterBtn = makeActionBtn(ctx, "🎯 Água", "#0369A1") {
+            setStatusText("Toque na ÁGUA onde deseja pescar...")
+            openCalibrationOverlay("fishingWater")
+        }
+        fishRow.addView(fishingToggleBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.5f).apply { rightMargin = dp(4) })
+        fishRow.addView(fishingWaterBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f))
+        col.addView(fishRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         return col
     }
@@ -2149,6 +2189,12 @@ class BotService : AccessibilityService() {
             if (wpReverse && !engine.waypointPingPong) list.reverse()
             autoUnpauseIfNeeded()
             engine.loadMinimapWaypoints(list)
+            if (wpStartManual && list.isNotEmpty()) {
+                val safeIdx = wpStartIndex.coerceIn(0, list.size - 1)
+                engine.setStartWaypoint(safeIdx, wpStartDir)
+            } else {
+                engine.clearManualStartWaypoint()
+            }
             engine.setWaypointsEnabled(true)
             wpToggleBtn?.text = "Waypoints: ON"
             wpToggleBtn?.background = makeBg(Color.parseColor("#16A34A"), 6, Color.parseColor("#4ADE80"), 1)
@@ -2666,6 +2712,7 @@ class BotService : AccessibilityService() {
                             "mpPotBtn" -> engine.mpPotButton = pt
                             "touchpadCenter" -> engine.touchpadCenter = pt
                             "minimapCenter" -> engine.minimapCenter = pt
+                            "fishingWater" -> engine.fishingWaterPoint = pt
                             else -> {
                                 if (pointName.startsWith("spell_")) {
                                     val sKey = pointName.removePrefix("spell_")
@@ -2690,7 +2737,7 @@ class BotService : AccessibilityService() {
                             refreshMagiaPanelUi()
                             setStatusText("${slot?.label ?: "Magia"} calibrada ✓")
                             finishCalibrationAndResume()
-                        } else if (pointName == "touchpadCenter" || pointName == "minimapCenter" || pointName == "chaseBtn") {
+                        } else if (pointName == "touchpadCenter" || pointName == "minimapCenter" || pointName == "chaseBtn" || pointName == "fishingWater") {
                             setStatusText("${calibBaseLabels[pointName] ?: pointName} salvo!")
                             finishCalibrationAndResume()
                         } else {
@@ -2856,6 +2903,89 @@ class BotService : AccessibilityService() {
         mainHandler.postAtTime({
             if (engine.isPaused || isCalibrating) return@postAtTime
             val path = Path().apply { moveTo(x, y) }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            dispatchGesture(gesture, null, null)
+        }, tapToken, SystemClock.uptimeMillis() + delay)
+    }
+
+    private fun updateStartWpLabel() {
+        val total = draftWaypoints.size
+        if (!wpStartManual || total == 0) {
+            wpStartInfoTv?.text = "Início: Automático (mais próximo)"
+            return
+        }
+        val idx = wpStartIndex.coerceIn(0, total - 1)
+        val dirTxt = if (wpStartDir >= 0) "▶ Normal" else "◀ Inverso"
+        wpStartInfoTv?.text = "Início: WP #${idx + 1}/$total ($dirTxt)"
+    }
+
+    private fun stepManualStartWp(delta: Int) {
+        val total = draftWaypoints.size
+        if (total == 0) {
+            setStatusText("Selecione uma Hunt primeiro!")
+            return
+        }
+        wpStartManual = true
+        wpStartIndex = ((wpStartIndex + delta) % total + total) % total
+        updateStartWpLabel()
+        if (engine.isWaypointsEnabled) {
+            engine.setStartWaypoint(wpStartIndex, wpStartDir)
+        }
+    }
+
+    private fun setManualStartFirst() {
+        val total = draftWaypoints.size
+        if (total == 0) return
+        wpStartManual = true
+        wpStartIndex = 0
+        wpStartDir = 1
+        updateStartWpLabel()
+        if (engine.isWaypointsEnabled) engine.setStartWaypoint(0, 1)
+        setStatusText("Início definido: WP #1/$total (▶ Normal)")
+    }
+
+    private fun setManualStartLast() {
+        val total = draftWaypoints.size
+        if (total == 0) return
+        wpStartManual = true
+        wpStartIndex = total - 1
+        wpStartDir = -1
+        updateStartWpLabel()
+        if (engine.isWaypointsEnabled) engine.setStartWaypoint(total - 1, -1)
+        setStatusText("Início definido: WP #$total/$total (◀ Inverso)")
+    }
+
+    private fun toggleFishingAction() {
+        val next = !engine.isFishingEnabled
+        engine.isFishingEnabled = next
+        if (next) {
+            autoUnpauseIfNeeded()
+            fishingToggleBtn?.text = "🎣 Pesca: ON"
+            fishingToggleBtn?.background = makeBg(Color.parseColor("#16A34A"), 6, Color.parseColor("#4ADE80"), 1)
+            setStatusText("Pesca ativada! Minimizando HUD...")
+            setMinimizedState(true)
+            ensureLoopRunning(forceRestart = true)
+        } else {
+            fishingToggleBtn?.text = "🎣 Pesca: OFF"
+            fishingToggleBtn?.background = makeBg(Color.parseColor("#1E293B"), 6, Color.argb(80, 148, 163, 184), 1)
+            setStatusText("Pesca desativada.")
+            stopLoopIfIdle()
+        }
+    }
+
+    private fun performDrag(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 175L) {
+        if (engine.isPaused || isCalibrating) return
+        val now = System.currentTimeMillis()
+        val delay = (nextAvailableTapTime - now).coerceAtLeast(0L)
+        nextAvailableTapTime = maxOf(now, nextAvailableTapTime) + durationMs + 25L
+
+        mainHandler.postAtTime({
+            if (engine.isPaused || isCalibrating) return@postAtTime
+            val path = Path().apply {
+                moveTo(x1, y1)
+                lineTo(x2, y2)
+            }
             val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
             val gesture = GestureDescription.Builder().addStroke(stroke).build()
             dispatchGesture(gesture, null, null)
