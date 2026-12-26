@@ -101,6 +101,8 @@ class BotService : AccessibilityService() {
     private var isLoopActive = false
     private var nextAvailableTapTime = 0L
     private var captureIntervalMs = 260L
+    private var fishingCaptureIntervalMs = 110L
+    private var fishingOkStreak = 0
 
     private var isMinimized = false
     private var isTranslucent = false
@@ -716,7 +718,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v107"
+            text = "⠿ v109"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -2925,7 +2927,19 @@ class BotService : AccessibilityService() {
                                     isProcessingFrame.set(false)
                                     mainHandler.post {
                                         if (isLoopActive && !isCalibrating && !engine.isPaused && isAnyFeatureActive()) {
-                                            mainHandler.postDelayed(frameLoop, captureIntervalMs)
+                                            val delayMs = if (engine.isFishingEnabled && engine.isFishingModalActive) {
+                                                fishingOkStreak++
+                                                if (fishingOkStreak >= 8 && fishingCaptureIntervalMs > 110L) {
+                                                    fishingCaptureIntervalMs = (fishingCaptureIntervalMs - 15L).coerceAtLeast(110L)
+                                                    fishingOkStreak = 0
+                                                }
+                                                fishingCaptureIntervalMs
+                                            } else if (engine.isFishingEnabled) {
+                                                180L
+                                            } else {
+                                                captureIntervalMs
+                                            }
+                                            mainHandler.postDelayed(frameLoop, delayMs)
                                         }
                                     }
                                 }
@@ -2942,10 +2956,20 @@ class BotService : AccessibilityService() {
                 override fun onFailure(errorCode: Int) {
                     isProcessingFrame.set(false)
                     if (errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
-                        captureIntervalMs = (captureIntervalMs + 100L).coerceAtMost(1050L)
+                        if (engine.isFishingEnabled) {
+                            fishingOkStreak = 0
+                            fishingCaptureIntervalMs = (fishingCaptureIntervalMs + 45L).coerceAtMost(600L)
+                        } else {
+                            captureIntervalMs = (captureIntervalMs + 100L).coerceAtMost(1050L)
+                        }
                     }
                     if (isLoopActive && !isCalibrating && !engine.isPaused && isAnyFeatureActive()) {
-                        mainHandler.postDelayed(frameLoop, captureIntervalMs.coerceAtLeast(450L))
+                        val retryMs = if (engine.isFishingEnabled) {
+                            fishingCaptureIntervalMs.coerceAtLeast(220L)
+                        } else {
+                            captureIntervalMs.coerceAtLeast(450L)
+                        }
+                        mainHandler.postDelayed(frameLoop, retryMs)
                     }
                 }
             }
@@ -2956,7 +2980,8 @@ class BotService : AccessibilityService() {
         if (engine.isPaused || isCalibrating) return
         val now = System.currentTimeMillis()
         val delay = (nextAvailableTapTime - now).coerceAtLeast(0L)
-        nextAvailableTapTime = maxOf(now, nextAvailableTapTime) + durationMs + 45L
+        val gap = if (durationMs <= 35L) 20L else 45L
+        nextAvailableTapTime = maxOf(now, nextAvailableTapTime) + durationMs + gap
 
         mainHandler.postAtTime({
             if (engine.isPaused || isCalibrating) return@postAtTime
