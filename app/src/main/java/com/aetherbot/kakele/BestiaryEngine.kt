@@ -3154,36 +3154,17 @@ class BestiaryEngine(
             }
         }
 
-        // 2b) v110: Chegou no waypoint OU já avançou na diagonal em direção ao WP seguinte (evita dar ré 1 SQM!)
+        // 2b) v111: Chegada fiel em cada waypoint (sem pular curvas diagonais para dentro das árvores!)
         val hasMultiZ = activeWaypoints.any { it.wz != activeWaypoints[0].wz }
         val floorMatches = if (hasMultiZ) (wp.wz == cur.z) else (wp.wz == 0 || wp.wz == cur.z)
         val isEndpointWp = (!isClosedLoopRoute()) && (idx == 0 || idx == n - 1)
-        val arrivalTol = if (isStraightThrough(idx)) 1.05f else 0.55f
-
-        var passedDiagForward = false
-        if (n > 2 && floorMatches && !isEndpointWp && dist <= 2.15f) {
-            val nextStep = stepIndex(idx, wpDirection)
-            val prevStep = stepIndex(idx, -wpDirection)
-            if (nextStep.first != idx && nextStep.second == wpDirection) {
-                val nWp = activeWaypoints[nextStep.first]
-                val pWp = activeWaypoints[prevStep.first]
-                if (nWp.wz == wp.wz && pWp.wz == wp.wz) {
-                    val inDx = wp.wx - pWp.wx
-                    val inDy = wp.wy - pWp.wy
-                    val outDx = nWp.wx - wp.wx
-                    val outDy = nWp.wy - wp.wy
-                    val notReversal = (inDx * outDx + inDy * outDy) >= -0.1f
-                    val segLen = hypot(outDx.toDouble(), outDy.toDouble()).toFloat()
-                    val distToNext = hypot((nWp.wx - cur.x).toDouble(), (nWp.wy - cur.y).toDouble()).toFloat()
-                    // Se já está mais perto do próximo WP do que o WP atual estava (e dentro da pista), avança sem dar ré!
-                    if (notReversal && segLen >= 1.0f && distToNext < segLen - 0.15f && distToNext <= 2.4f) {
-                        passedDiagForward = true
-                    }
-                }
-            }
+        val arrivalTol = when {
+            isStraightThrough(idx) -> 1.05f
+            isEndpointWp -> 0.55f
+            else -> 0.75f
         }
 
-        if ((dist <= arrivalTol || passedDiagForward) && floorMatches) {
+        if (dist <= arrivalTol && floorMatches) {
             advanceWaypoint(now)
             if (!routeValidated) {
                 routeVisitedCount++
@@ -3256,30 +3237,12 @@ class BestiaryEngine(
             sameCoordHits = 0
         }
 
-        // v107: Se travado 5+ vezes no mesmo tile: se colado no WP avança 1, senão re-sincroniza no WP mais próximo
+        // v111: Se travado 5+ vezes no mesmo tile, avança para o próximo WP (nunca volta para o mesmo WP preso na árvore!)
         if (sameCoordHits >= 5 && n > 1) {
             routeCleanLap = false
             sameCoordHits = 0
-            if (dist <= 1.85f && floorMatches) {
-                advanceWaypoint(now)
-                onStatusChanged("WP ${idx + 1}/$n bloqueado → WP ${currentWpIndex + 1}")
-            } else {
-                var bestIdx = -1
-                var bestD = Float.MAX_VALUE
-                for (i in activeWaypoints.indices) {
-                    val w = activeWaypoints[i]
-                    if (hasMultiZ && w.wz != cur.z) continue
-                    val d = hypot((w.wx - cur.x).toDouble(), (w.wy - cur.y).toDouble()).toFloat()
-                    if (d < bestD) { bestD = d; bestIdx = i }
-                }
-                if (bestIdx >= 0 && bestIdx != idx) {
-                    gotoWaypoint(bestIdx, wpDirection, now)
-                    onStatusChanged("Re-sincronizado → WP ${bestIdx + 1}/$n (${dirTag()})")
-                } else {
-                    advanceWaypoint(now)
-                    onStatusChanged("WP ${idx + 1}/$n bloqueado → WP ${currentWpIndex + 1}")
-                }
-            }
+            advanceWaypoint(now)
+            onStatusChanged("WP ${idx + 1}/$n bloqueado → WP ${currentWpIndex + 1} (${dirTag()})")
             nextWpReadyTime = now + 150L
             return
         }
@@ -3287,22 +3250,26 @@ class BestiaryEngine(
         val preferHorizontal = abs(dx) >= abs(dy)
         val useSecondaryAxis = sameCoordHits >= 2
         val goHorizontal = if (useSecondaryAxis) !preferHorizontal else preferHorizontal
+        // Na 4ª tentativa presa (canto fechado por árvores), tenta o lado oposto do eixo secundário para escapar!
+        val flipSecondary = (sameCoordHits == 4)
 
-        // v107: Sem inversão para trás (flipUnstuck removido): contorna perpendicularmente para o lado livre
         val dir = if (goHorizontal) {
             val baseRight = if (abs(dx) >= 0.5f) dx > 0f else (sameCoordHits % 2 == 0)
-            if (baseRight) "R" else "L"
+            val finalRight = if (flipSecondary) !baseRight else baseRight
+            if (finalRight) "R" else "L"
         } else {
             val baseDown = if (abs(dy) >= 0.5f) dy > 0f else (sameCoordHits % 2 == 0)
-            if (baseDown) "D" else "U"
+            val finalDown = if (flipSecondary) !baseDown else baseDown
+            if (finalDown) "D" else "U"
         }
 
         val pt = getTouchpadTarget(dir, frame.width, frame.height)
         val axisDist = if (goHorizontal) abs(dx) else abs(dy)
+        val isDiagonalTarget = (abs(dx) >= 1.0f && abs(dy) >= 1.0f)
 
-        // Olhar à frente nas retas (desde a 1ª volta!) para manter velocidade real sem parar em micro-pontos
+        // Olhar à frente apenas em retas puras (em diagonais NUNCA faz sprint longo em 1 eixo para não cortar sobre árvores!)
         var effectiveDist = axisDist
-        if (!useSecondaryAxis && n > 1) {
+        if (!useSecondaryAxis && !isDiagonalTarget && n > 1) {
             var scanIdx = idx
             var scanDir = wpDirection
             var lastWp = wp
@@ -3332,13 +3299,17 @@ class BestiaryEngine(
             routeCleanLap = false
         }
 
-        // v107 (portado da v2.1 do PC): Passada cronometrada exata desde a 1ª volta!
-        // - Retas >= 3 SQMs: segura contínuo por (dist - 1) tiles (velocidade real) e solta 1 SQM antes da curva
-        // - 2 SQMs: passada calibrada de ~1.25x ms/SQM
-        // - 1 SQM: >= 95ms (antes era 38ms e o boneco só virava parado no lugar sem andar!)
+        // v111: Escadinha diagonal fiel (1-2 SQMs alternando X e Y quando dx!=0 e dy!=0) + sprint real nas retas puras!
         val maxSprintMs = if (isAutoAtkEnabled) 680L else 850L
         val holdMs = if (useSecondaryAxis) {
-            105L
+            115L
+        } else if (isDiagonalTarget) {
+            // Na diagonal, anda no máximo 1-2 SQMs no eixo maior para alternar X/Y colado na linha gravada!
+            if (axisDist >= 2.5f) {
+                (emaMsPerSqm * 0.95f).toLong().coerceIn(105L, 175L)
+            } else {
+                (emaMsPerSqm * 0.68f).toLong().coerceIn(82L, 125L)
+            }
         } else when {
             effectiveDist >= 3.0f -> {
                 val targetSqms = (effectiveDist - 1.0f).coerceIn(1.5f, 5.0f)
@@ -4910,16 +4881,26 @@ class BestiaryEngine(
                     val localContrast = abs(r - nbR) + abs(g - nbG) + abs(b - nbB)
                     if (localContrast <= 25) continue
 
-                    // Menor diferença contra os slots confirmados de fundo desse pixel
+                    // Menor diferença contra os slots de fundo (com fallback para hits>=1 para zero pontos cegos!)
                     val ns = fishBgN[idx]
                     val base = idx * slots
                     var minDiff = 9999
                     var hasRef = false
+                    var fallbackDiff = 9999
+                    var hasFallback = false
                     for (s in 0 until ns) {
-                        if (fishBgHits[base + s] < minHitsReq) continue
-                        hasRef = true
                         val d = abs(r - fishBgR[base + s]) + abs(g - fishBgG[base + s]) + abs(b - fishBgB[base + s])
-                        if (d < minDiff) minDiff = d
+                        if (fishBgHits[base + s] >= minHitsReq) {
+                            hasRef = true
+                            if (d < minDiff) minDiff = d
+                        } else if (fishBgHits[base + s] >= 1) {
+                            hasFallback = true
+                            if (d < fallbackDiff) fallbackDiff = d
+                        }
+                    }
+                    if (!hasRef && hasFallback) {
+                        hasRef = true
+                        minDiff = fallbackDiff
                     }
 
                     if (hasRef && minDiff > 48) {
@@ -4946,8 +4927,8 @@ class BestiaryEngine(
                     }
                     if (sum > 0f && hasRecentFish) {
                         val distPrev = hypot((cx.toFloat() - lastFishGridX).toDouble(), (cy.toFloat() - lastFishGridY).toDouble()).toFloat()
-                        if (distPrev <= 14.0f) {
-                            sum *= 1.20f
+                        if (distPrev <= 16.0f) {
+                            sum *= 1.35f
                         }
                     }
                     if (sum > bestVal) {
@@ -5071,12 +5052,12 @@ class BestiaryEngine(
             var clickY = -1f
 
             if (detected != null) {
-                // Antecipação de velocidade (30%) para manter a minhoca centralizada no peixe
+                // Antecipação de velocidade (40%) para manter a minhoca centrada mesmo quando o peixe acelera!
                 if (lastFishTargetX > 0f && now - lastFishSeenTime < 900L) {
-                    val vx = (detected.x - lastFishTargetX).coerceIn(-65f, 65f)
-                    val vy = (detected.y - lastFishTargetY).coerceIn(-65f, 65f)
-                    clickX = (detected.x + vx * 0.30f).coerceIn((box.left + 8).toFloat(), (box.right - 8).toFloat())
-                    clickY = (detected.y + vy * 0.30f).coerceIn((box.top + 8).toFloat(), (box.bottom - 8).toFloat())
+                    val vx = (detected.x - lastFishTargetX).coerceIn(-75f, 75f)
+                    val vy = (detected.y - lastFishTargetY).coerceIn(-75f, 75f)
+                    clickX = (detected.x + vx * 0.40f).coerceIn((box.left + 8).toFloat(), (box.right - 8).toFloat())
+                    clickY = (detected.y + vy * 0.40f).coerceIn((box.top + 8).toFloat(), (box.bottom - 8).toFloat())
                 } else {
                     clickX = detected.x
                     clickY = detected.y

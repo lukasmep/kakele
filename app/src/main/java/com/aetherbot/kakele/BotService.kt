@@ -101,7 +101,7 @@ class BotService : AccessibilityService() {
     private var isLoopActive = false
     private var nextAvailableTapTime = 0L
     private var captureIntervalMs = 260L
-    private var fishingCaptureIntervalMs = 110L
+    private var fishingCaptureIntervalMs = 140L
     private var fishingOkStreak = 0
 
     private var isMinimized = false
@@ -718,7 +718,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v110"
+            text = "⠿ v111"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -2606,13 +2606,14 @@ class BotService : AccessibilityService() {
                         cleanedPass = true
                         continue
                     }
-                    // Caso 2: Micro-recuo de 1-2 SQMs na diagonal (ex.: (105,972)->(106,971)->(104,972))
+                    // Caso 2 (v111): Só remove micro-recuo se p2 voltar EXATAMENTE no mesmo eixo oposto (nunca apaga pontos diagonais reais!)
                     val v01x = p1[0] - p0[0]
                     val v01y = p1[1] - p0[1]
-                    val v02x = p2[0] - p0[0]
-                    val v02y = p2[1] - p0[1]
-                    val dot = v01x * v02x + v01y * v02y
-                    if (d01 <= 2 && d02 <= 2 && dot <= 0) {
+                    val v12x = p2[0] - p1[0]
+                    val v12y = p2[1] - p1[1]
+                    val isPureBacktrack = ((v01x == 0 && v12x == 0 && v01y * v12y < 0) ||
+                        (v01y == 0 && v12y == 0 && v01x * v12x < 0))
+                    if (d01 <= 2 && d02 <= 2 && isPureBacktrack) {
                         work.removeAt(i)
                         cleanedPass = true
                         continue
@@ -2956,8 +2957,8 @@ class BotService : AccessibilityService() {
                                         if (isLoopActive && !isCalibrating && !engine.isPaused && isAnyFeatureActive()) {
                                             val delayMs = if (engine.isFishingEnabled && engine.isFishingModalActive) {
                                                 fishingOkStreak++
-                                                if (fishingOkStreak >= 8 && fishingCaptureIntervalMs > 110L) {
-                                                    fishingCaptureIntervalMs = (fishingCaptureIntervalMs - 15L).coerceAtLeast(110L)
+                                                if (fishingOkStreak >= 4 && fishingCaptureIntervalMs > 130L) {
+                                                    fishingCaptureIntervalMs = (fishingCaptureIntervalMs - 15L).coerceAtLeast(130L)
                                                     fishingOkStreak = 0
                                                 }
                                                 fishingCaptureIntervalMs
