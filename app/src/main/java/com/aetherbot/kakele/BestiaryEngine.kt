@@ -356,6 +356,7 @@ class BestiaryEngine(
     private var lastDpadCoordX = Int.MIN_VALUE
     private var lastDpadCoordY = Int.MIN_VALUE
     private var sameCoordHits = 0
+    private var sameTileSince: Long = 0L
     private var ocrMissStreak = 0
     private var routeValidated = false
     private var routeVisitedCount = 0
@@ -2788,6 +2789,7 @@ class BestiaryEngine(
         wpStuckTotal = 0
         wpBestDistTiles = Float.MAX_VALUE
         sameCoordHits = 0
+        sameTileSince = now
         lastDpadCoordX = Int.MIN_VALUE
         lastDpadCoordY = Int.MIN_VALUE
         ocrMissStreak = 0
@@ -3206,37 +3208,75 @@ class BestiaryEngine(
         }
 
         // 3) Navegação 100% D-Pad guiada por coordenadas exatas (X,Y,Z) do Google ML Kit:
-        //    - Detecta se o boneco ficou parado no mesmo tile (ex.: bateu numa cerca/quina na curva)
-        //      e alterna automaticamente para o eixo secundário para contornar o obstáculo!
+        //    v115: Trava de obstáculo baseada em TEMPO REAL (sameTileSince >= 1.4s) + contagem,
+        //    impedindo desvios falsos em campo aberto quando a animação do passo ainda está terminando!
         if (cur.x == lastDpadCoordX && cur.y == lastDpadCoordY) {
             sameCoordHits++
+            if (sameTileSince == 0L) sameTileSince = now
         } else {
             lastDpadCoordX = cur.x
             lastDpadCoordY = cur.y
             sameCoordHits = 0
+            sameTileSince = now
         }
+        val stuckOnTileMs = if (sameTileSince > 0L) (now - sameTileSince) else 0L
 
-        // v114: Só considera bloqueado após 6 tentativas paradas (evita pular WP por 1 toque curto!)
-        if (sameCoordHits >= 6 && n > 1) {
+        // v115: Só considera WP bloqueado após 6 tentativas paradas E >= 2.6s no mesmo tile
+        if (sameCoordHits >= 6 && stuckOnTileMs >= 2600L && n > 1) {
             routeCleanLap = false
             sameCoordHits = 0
+            sameTileSince = now
             advanceWaypoint(now)
             onStatusChanged("WP ${idx + 1}/$n bloqueado → WP ${currentWpIndex + 1} (${dirTag()})")
-            nextWpReadyTime = now + 90L
+            nextWpReadyTime = now + 110L
             return
         }
 
-        // v113: Em empates diagonais (|dx| == |dy|), alterna o eixo usando lastMoveAxisHorizontal
-        val preferHorizontal = when {
-            abs(dx) > abs(dy) -> true
-            abs(dy) > abs(dx) -> false
-            else -> !lastMoveAxisHorizontal
+        // v115: Rastreamento de linha diagonal (Bresenham):
+        // Em trechos onde dx != 0 e dy != 0, escolhe o eixo (X ou Y) cujo próximo passo fica mais perto
+        // da linha central entre o waypoint anterior e o atual — fazendo ida e volta pisarem nos mesmos SQMs!
+        val preferHorizontal = if (abs(dx) < 0.5f) {
+            false
+        } else if (abs(dy) < 0.5f) {
+            true
+        } else {
+            var bresenhamChoice: Boolean? = null
+            val refPrevIdx = if (prevWpIndex in activeWaypoints.indices && prevWpIndex != idx) {
+                prevWpIndex
+            } else {
+                val pStep = stepIndex(idx, -wpDirection)
+                if (pStep.first in activeWaypoints.indices && pStep.first != idx) pStep.first else -1
+            }
+            if (refPrevIdx >= 0) {
+                val pWp = activeWaypoints[refPrevIdx]
+                if (pWp.wz == wp.wz) {
+                    val sx = wp.wx - pWp.wx
+                    val sy = wp.wy - pWp.wy
+                    if (abs(sx) >= 1.0f && abs(sy) >= 1.0f) {
+                        val stepX = if (dx > 0f) 1.0f else -1.0f
+                        val stepY = if (dy > 0f) 1.0f else -1.0f
+                        val errH = abs((cur.x.toFloat() + stepX - pWp.wx) * sy - (cur.y.toFloat() - pWp.wy) * sx)
+                        val errV = abs((cur.x.toFloat() - pWp.wx) * sy - (cur.y.toFloat() + stepY - pWp.wy) * sx)
+                        if (errH < errV - 0.05f) {
+                            bresenhamChoice = true
+                        } else if (errV < errH - 0.05f) {
+                            bresenhamChoice = false
+                        }
+                    }
+                }
+            }
+            bresenhamChoice ?: when {
+                abs(dx) > abs(dy) -> true
+                abs(dy) > abs(dx) -> false
+                else -> !lastMoveAxisHorizontal
+            }
         }
-        // v114: Só desvia perpendicularmente a partir da 3ª tentativa parada (antes era na 2ª e desviava sem motivo!)
-        val useSecondaryAxis = sameCoordHits >= 3
+
+        // v115: Só aciona desvio perpendicular quando REALMENTE preso no mesmo tile (>= 3 tentativas E >= 1.4s parado!)
+        val useSecondaryAxis = (sameCoordHits >= 3 && stuckOnTileMs >= 1400L)
         val goHorizontal = if (useSecondaryAxis) !preferHorizontal else preferHorizontal
         // Na 5ª tentativa presa (canto fechado por árvores), tenta o lado oposto do eixo secundário para escapar!
-        val flipSecondary = (sameCoordHits == 5)
+        val flipSecondary = (useSecondaryAxis && sameCoordHits >= 5)
 
         val dir = if (goHorizontal) {
             val baseRight = if (abs(dx) >= 0.5f) dx > 0f else (sameCoordHits % 2 == 0)
@@ -3284,35 +3324,33 @@ class BestiaryEngine(
             routeCleanLap = false
         }
 
-        // v114: Passo firme de 1 SQM (78-108ms + reforço se só virou no lugar) + espera curta para andar no ritmo real!
-        val sameTileBoostMs = if (!useSecondaryAxis && sameCoordHits in 1..2) 25L else 0L
+        // v115: Passo exato (1 SQM firme em diagonais, sprint em retas puras) + tempo real de assentamento (150-190ms)
+        // para que o OCR sempre leia a nova coordenada depois que a animação do passo terminar!
+        val sameTileBoostMs = if (!useSecondaryAxis && sameCoordHits in 1..2 && stuckOnTileMs >= 500L) 22L else 0L
         val maxSprintMs = if (isAutoAtkEnabled) 640L else 820L
         val holdMs = if (useSecondaryAxis) {
             105L
         } else if (isDiagonalTarget) {
-            if (axisDist >= 3.0f) {
-                (emaMsPerSqm * 1.00f).toLong().coerceIn(105L, 160L)
-            } else {
-                ((emaMsPerSqm * 0.78f).toLong().coerceIn(78L, 108L) + sameTileBoostMs).coerceAtMost(135L)
-            }
+            // Na diagonal com Bresenham, anda 1 SQM limpo por vez para seguir a linha central exata!
+            ((emaMsPerSqm * 0.78f).toLong().coerceIn(78L, 108L) + sameTileBoostMs).coerceAtMost(132L)
         } else when {
             effectiveDist >= 3.0f -> {
                 val targetSqms = (effectiveDist - 1.0f).coerceIn(1.5f, 4.5f)
                 (targetSqms * emaMsPerSqm * 0.85f).toLong().coerceIn(155L, maxSprintMs)
             }
             effectiveDist >= 1.5f -> {
-                (emaMsPerSqm * 1.05f).toLong().coerceIn(110L, 165L)
+                (emaMsPerSqm * 1.00f).toLong().coerceIn(105L, 160L)
             }
             else -> {
-                ((emaMsPerSqm * 0.78f).toLong().coerceIn(78L, 108L) + sameTileBoostMs).coerceAtMost(135L)
+                ((emaMsPerSqm * 0.78f).toLong().coerceIn(78L, 108L) + sameTileBoostMs).coerceAtMost(132L)
             }
         }
         val waitMs = if (useSecondaryAxis) {
-            holdMs + 100L
+            holdMs + 190L
         } else when {
-            effectiveDist >= 3.0f -> holdMs + 55L
-            effectiveDist >= 1.5f -> holdMs + 70L
-            else -> holdMs + 85L
+            effectiveDist >= 3.0f -> holdMs + 150L
+            effectiveDist >= 1.5f -> holdMs + 165L
+            else -> holdMs + 185L
         }
 
         // Registra o passo atual para auto-calibragem de velocidade (ms/SQM) e verificação do eixo do D-Pad
@@ -3334,6 +3372,7 @@ class BestiaryEngine(
         }
         if (useSecondaryAxis) {
             sameCoordHits = 0
+            sameTileSince = now
         }
 
         onTap(pt.x, pt.y, holdMs)

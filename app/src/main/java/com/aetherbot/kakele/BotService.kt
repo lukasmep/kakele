@@ -98,7 +98,7 @@ class BotService : AccessibilityService() {
     private var prevRecDirX = 0f
     private var prevRecDirY = 0f
     private var hasPrevRecDir = false
-    private var recordLoopIntervalMs = 360L
+    private var recordLoopIntervalMs = 260L
     // Migalhas de pão: toda posição nova lida durante a gravação (x, y, z). A rota final é reconstruída a partir delas.
     private val recCrumbs: MutableList<FloatArray> = java.util.Collections.synchronizedList(mutableListOf<FloatArray>())
     private var isLoopActive = false
@@ -106,7 +106,7 @@ class BotService : AccessibilityService() {
     private var captureIntervalMs = 260L
     private var fishingCaptureIntervalMs = 110L
     private var fishingOkStreak = 0
-    private var waypointCaptureIntervalMs = 155L
+    private var waypointCaptureIntervalMs = 240L
     private var waypointOkStreak = 0
 
     private var isMinimized = false
@@ -723,7 +723,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v114"
+            text = "⠿ v115"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -2395,7 +2395,7 @@ class BotService : AccessibilityService() {
         prevRecDirX = 0f
         prevRecDirY = 0f
         engine.setKnownStartPosition(0f, 0f, false)
-        recordLoopIntervalMs = 360L
+        recordLoopIntervalMs = 260L
         removeMapGuideOverlay()
         isRecordingRoute = true
 
@@ -3089,8 +3089,8 @@ class BotService : AccessibilityService() {
                                                 180L
                                             } else if (engine.isWaypointsEnabled) {
                                                 waypointOkStreak++
-                                                if (waypointOkStreak >= 6 && waypointCaptureIntervalMs > 150L) {
-                                                    waypointCaptureIntervalMs = (waypointCaptureIntervalMs - 15L).coerceAtLeast(150L)
+                                                if (waypointOkStreak >= 6 && waypointCaptureIntervalMs > 230L) {
+                                                    waypointCaptureIntervalMs = (waypointCaptureIntervalMs - 15L).coerceAtLeast(230L)
                                                     waypointOkStreak = 0
                                                 }
                                                 waypointCaptureIntervalMs
