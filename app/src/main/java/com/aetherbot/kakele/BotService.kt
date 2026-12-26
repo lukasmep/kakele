@@ -1552,7 +1552,7 @@ class BotService : AccessibilityService() {
         pasteJsonBox?.visibility = View.GONE
         pasteJsonEdit?.setText("")
         setHudFocusable(false)
-        setStatusText("📂 $count Hunt(s) carregadas ($loadedFrom) — "$lastKey" pronta!")
+        setStatusText("📂 $count Hunt(s) carregadas ($loadedFrom) — $lastKey pronta!")
         return true
     }
 
