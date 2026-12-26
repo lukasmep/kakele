@@ -118,10 +118,11 @@ class BotService : AccessibilityService() {
     private var currentTab = "atk"
     private var savedHunts = JSONObject()
 
-    // Aba Magia (v94): 5 Magias + 4 M. Def com temporizador, cooldown global e gatilho por mobs
+    // Aba Magia (v119): 5 Magias + 4 Defesas com nome real do Kakele (editável), temporizador e gatilho por mobs
     private data class SpellSlot(
         val key: String,
-        val label: String,
+        val defaultLabel: String,
+        var label: String,
         val isDef: Boolean,
         var enabled: Boolean = false,
         var intervalSec: Int = 30,
@@ -131,20 +132,21 @@ class BotService : AccessibilityService() {
     )
 
     private val spellSlots = listOf(
-        SpellSlot("magia_1", "Magia 1", false, false, 30),
-        SpellSlot("magia_2", "Magia 2", false, false, 50),
-        SpellSlot("magia_3", "Magia 3", false, false, 60),
-        SpellSlot("magia_4", "Magia 4", false, false, 5, 2),
-        SpellSlot("magia_5", "Magia 5", false, false, 180),
-        SpellSlot("mdef_1", "M. Def 1", true, false, 30),
-        SpellSlot("mdef_2", "M. Def 2", true, false, 60),
-        SpellSlot("mdef_3", "M. Def 3", true, false, 120),
-        SpellSlot("mdef_4", "M. Def 4", true, false, 180)
+        SpellSlot("magia_1", "Peq. Adrenalina", "Peq. Adrenalina", false, false, 175),
+        SpellSlot("magia_2", "Fúria Leve", "Fúria Leve", false, false, 175),
+        SpellSlot("magia_3", "Sanguessuga", "Sanguessuga", false, false, 175),
+        SpellSlot("magia_4", "Enfurecer Peq.", "Enfurecer Peq.", false, false, 5, 2),
+        SpellSlot("magia_5", "Aceleração", "Aceleração", false, false, 30),
+        SpellSlot("mdef_1", "Defesa 1", "Defesa 1", true, false, 30),
+        SpellSlot("mdef_2", "Defesa 2", "Defesa 2", true, false, 60),
+        SpellSlot("mdef_3", "Defesa 3", "Defesa 3", true, false, 120),
+        SpellSlot("mdef_4", "Defesa 4", "Defesa 4", true, false, 180)
     )
-    private var selectedSpellKey = "magia_1"
+    private var selectedSpellKey = "magia_4"
     private val spellSubTabBtns = linkedMapOf<String, TextView>()
     private val spellMobBtns = linkedMapOf<Int, TextView>()
     private var spellTitleTv: TextView? = null
+    private var spellNameEdit: EditText? = null
     private var spellToggleBtn: TextView? = null
     private var spellCalibBtn: TextView? = null
     private var spellTimerEdit: EditText? = null
@@ -171,21 +173,18 @@ class BotService : AccessibilityService() {
             val pt = resolveSpellTapPoint(slot, frame) ?: continue
             val intervalMs = slot.intervalSec.coerceAtLeast(1) * 1000L
             val isPurpleSlot = slot.key == "magia_4"
-            val visualReady = if (isPurpleSlot) engine.isPurpleSpellReady(frame, pt) else true
-            val timerReady = if (isPurpleSlot) {
-                // v99: usa a cor do ícone roxo para saber quando está pronta (trava mínima de 1.1s anti-spam)
-                visualReady && (slot.lastCastTime == 0L || (now - slot.lastCastTime) >= 1600L)
-            } else {
-                slot.lastCastTime == 0L || (now - slot.lastCastTime) >= intervalMs
-            }
+            val elapsed = if (slot.lastCastTime == 0L) Long.MAX_VALUE else (now - slot.lastCastTime)
+            // v119: NUNCA trava a Magia Roxa (Enfurecer Pequeno) quando o tempo configurado já venceu!
+            val visualFastReady = isPurpleSlot && elapsed >= 1600L && engine.isPurpleSpellReady(frame, pt)
+            val timerReady = (elapsed >= intervalMs) || visualFastReady
             val mobReady = slot.minMobs == 0 || (monsterCount >= slot.minMobs)
             val cdOk = if (slot.minMobs > 0) engine.canCastMobSpell(now) else engine.canCastGlobalSpell(now)
             if (timerReady && mobReady && cdOk) {
                 slot.lastCastTime = now
                 engine.castExternalUiSpell(now, pt.x, pt.y)
                 val tag = if (slot.minMobs > 0) " ($monsterCount mobs)" else ""
-                val modeTag = if (isPurpleSlot) "pronta" else "${slot.intervalSec}s"
-                setStatusText("✨ ${slot.label}$tag renovada ($modeTag)")
+                val modeTag = if (visualFastReady && elapsed < intervalMs) "pronta" else "${slot.intervalSec}s"
+                setStatusText("✨ ${slot.label}$tag ativada ($modeTag)")
                 return true
             }
         }
@@ -207,6 +206,7 @@ class BotService : AccessibilityService() {
     private fun saveSpellSlot(slot: SpellSlot) {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit()
+            .putString("spell_${slot.key}_name", slot.label)
             .putBoolean("spell_${slot.key}_en", slot.enabled)
             .putInt("spell_${slot.key}_sec", slot.intervalSec)
             .putInt("spell_${slot.key}_mobs", slot.minMobs)
@@ -269,16 +269,6 @@ class BotService : AccessibilityService() {
     private var wpModeBtn: TextView? = null
     private var mapGuideBtn: TextView? = null
 
-    // Aba Task
-    private var taskPorcoStarsTv: TextView? = null
-    private var taskPorcoBarFill: View? = null
-    private var taskPorcoCountTv: TextView? = null
-    private var taskPorcoLevelTv: TextView? = null
-    private var taskAutoStarsTv: TextView? = null
-    private var taskAutoBarFill: View? = null
-    private var taskAutoCountTv: TextView? = null
-    private var taskAutoLevelTv: TextView? = null
-
     // Abas e Botões de Calibração
     private val tabButtons = mutableMapOf<String, LinearLayout>()
     private val tabPanels = mutableMapOf<String, View>()
@@ -290,6 +280,7 @@ class BotService : AccessibilityService() {
         "atkSBtn" to "Botão AtkS",
         "comboAtkSpeedBtn" to "Combo: Peq. Adrenalina (AS)",
         "comboDmgBtn" to "Combo: Fúria Leve (Dano)",
+        "comboLeechBtn" to "Combo: Sanguessuga de Saúde",
         "healSpellBtn" to "Botão Cura (Magia)",
         "hpPotBtn" to "Botão Poção HP",
         "mpPotBtn" to "Botão Poção MP",
@@ -329,9 +320,7 @@ class BotService : AccessibilityService() {
                     spellsStatusTv?.text = "Hur $lastHurText · AtkS $lastAtkSText"
                 }
             },
-            onTaskKill = { taskKey ->
-                incrementTaskCount(taskKey)
-            },
+            onTaskKill = { _ -> },
             onVitalsUpdated = { hpPct, mpPct ->
                 mainHandler.post {
                     vitalHpTv?.text = if (hpPct >= 0) "$hpPct%" else "--%"
@@ -476,6 +465,7 @@ class BotService : AccessibilityService() {
         engine.atkSButton = readPoint("atkSBtn")
         engine.comboAtkSpeedButton = readPoint("comboAtkSpeedBtn")
         engine.comboDmgButton = readPoint("comboDmgBtn")
+        engine.comboLeechButton = readPoint("comboLeechBtn")
         engine.chaseButton = readPoint("chaseBtn")
         engine.attackButton = readPoint("attackBtn")
         engine.healSpellButton = readPoint("healSpellBtn")
@@ -506,9 +496,11 @@ class BotService : AccessibilityService() {
         }.getOrElse { JSONObject() }
 
         for (slot in spellSlots) {
+            val savedName = prefs.getString("spell_${slot.key}_name", null)?.trim()
+            slot.label = if (!savedName.isNullOrEmpty()) savedName else slot.defaultLabel
             slot.enabled = prefs.getBoolean("spell_${slot.key}_en", false)
             slot.intervalSec = prefs.getInt("spell_${slot.key}_sec", slot.intervalSec).coerceAtLeast(1)
-            slot.minMobs = prefs.getInt("spell_${slot.key}_mobs", 0).coerceIn(0, 8)
+            slot.minMobs = prefs.getInt("spell_${slot.key}_mobs", slot.minMobs).coerceIn(0, 8)
             slot.point = PointF(
                 prefs.getFloat("spell_${slot.key}_x", 0f),
                 prefs.getFloat("spell_${slot.key}_y", 0f)
@@ -538,57 +530,6 @@ class BotService : AccessibilityService() {
         prefs.edit().putString("saved_hunts_json", savedHunts.toString()).apply()
     }
 
-    private fun incrementTaskCount(taskKey: String) {
-        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val prefKey = "task_count_$taskKey"
-        val updated = prefs.getInt(prefKey, 0) + 1
-        prefs.edit().putInt(prefKey, updated).apply()
-        mainHandler.post { refreshTasksUi() }
-    }
-
-    private fun refreshTasksUi() {
-        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val porcoKills = prefs.getInt("task_count_porco", 0)
-        val autoKills = prefs.getInt("task_count_autoatk", 0)
-        updateTaskCardUi(
-            kills = porcoKills, t1 = 80, t2 = 250, t3 = 500,
-            starsTv = taskPorcoStarsTv, barFill = taskPorcoBarFill,
-            countTv = taskPorcoCountTv, levelTv = taskPorcoLevelTv
-        )
-        updateTaskCardUi(
-            kills = autoKills, t1 = 100, t2 = 250, t3 = 500,
-            starsTv = taskAutoStarsTv, barFill = taskAutoBarFill,
-            countTv = taskAutoCountTv, levelTv = taskAutoLevelTv
-        )
-    }
-
-    private fun updateTaskCardUi(
-        kills: Int, t1: Int, t2: Int, t3: Int,
-        starsTv: TextView?, barFill: View?, countTv: TextView?, levelTv: TextView?
-    ) {
-        val k = kills.coerceAtLeast(0)
-        val stars: Int
-        val prevTier: Int
-        val nextTier: Int
-        when {
-            k >= t3 -> { stars = 3; prevTier = t3; nextTier = t3 }
-            k >= t2 -> { stars = 2; prevTier = t2; nextTier = t3 }
-            k >= t1 -> { stars = 1; prevTier = t1; nextTier = t2 }
-            else -> { stars = 0; prevTier = 0; nextTier = t1 }
-        }
-        val pct = if (stars == 3) 100 else (((k - prevTier) * 100f) / (nextTier - prevTier)).toInt().coerceIn(0, 100)
-        starsTv?.text = "★".repeat(stars) + "☆".repeat(3 - stars)
-        countTv?.text = if (stars == 3) "$k / $t3 (MAX)" else "$k / $nextTier"
-        levelTv?.text = if (stars == 3) "★★★ 3/3 (100%)" else "★ $stars/3 ($pct%)"
-        barFill?.let { fill ->
-            val lp = fill.layoutParams as? LinearLayout.LayoutParams
-            if (lp != null) {
-                lp.weight = pct.toFloat().coerceAtLeast(0.01f)
-                fill.layoutParams = lp
-            }
-        }
-    }
-
     private fun stopAllInternal() {
         isRecordingRoute = false
         lastRecOdomGrid = null
@@ -606,6 +547,7 @@ class BotService : AccessibilityService() {
         syncCustomSpellsToEngine()
         engine.setAutoHur(false)
         engine.setAutoAtkS(false)
+        engine.setComboAtk(false)
         engine.setAutoAtk(false)
         engine.setWaypointsEnabled(false)
         engine.isHealSpellEnabled = false
@@ -725,7 +667,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v117"
+            text = "⠿ v119"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -821,7 +763,6 @@ class BotService : AccessibilityService() {
             Triple("magia", "✨", "Magia"),
             Triple("heal", "❤️", "Heal"),
             Triple("cave", "🗺️", "Cave"),
-            Triple("task", "★", "Task"),
             Triple("calib", "🎯", "Calib")
         )
         for ((key, ico, label) in tabsSpec) {
@@ -873,7 +814,6 @@ class BotService : AccessibilityService() {
         tabPanels["magia"] = buildMagiaPanel(ctx)
         tabPanels["heal"] = buildHealPanel(ctx)
         tabPanels["cave"] = buildCavePanel(ctx)
-        tabPanels["task"] = buildTaskPanel(ctx)
         tabPanels["calib"] = buildCalibPanel(ctx)
 
         for ((_, panelView) in tabPanels) {
@@ -980,7 +920,6 @@ class BotService : AccessibilityService() {
 
         switchTab("atk")
         refreshCalibButtonsUi()
-        refreshTasksUi()
         refreshHuntsSpinner("")
     }
 
@@ -1213,10 +1152,12 @@ class BotService : AccessibilityService() {
                 val slot = spellSlots[idx]
                 val chip = TextView(ctx).apply {
                     text = slot.label
-                    textSize = 9f
+                    textSize = 8.5f
                     setTypeface(null, Typeface.BOLD)
                     gravity = Gravity.CENTER
-                    setPadding(dp(2), dp(3), dp(2), dp(3))
+                    isSingleLine = true
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(dp(2), dp(4), dp(2), dp(4))
                     setOnClickListener {
                         selectedSpellKey = slot.key
                         refreshMagiaPanelUi()
@@ -1244,6 +1185,35 @@ class BotService : AccessibilityService() {
             setTextColor(Color.WHITE)
         }
         card.addView(spellTitleTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(4) })
+
+        // v119: Campo para nomear cada magia com o nome exato da sua barra no Kakele
+        val nameRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val nameEdit = EditText(ctx).apply {
+            hint = "Nome da magia..."
+            setHintTextColor(Color.parseColor("#64748B"))
+            setTextColor(Color.WHITE)
+            textSize = 10f
+            isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            setPadding(dp(6), dp(3), dp(6), dp(3))
+            background = makeBg(Color.argb(230, 30, 41, 59), 5, Color.argb(80, 148, 163, 184), 1)
+            setOnFocusChangeListener { _, hasFocus -> setHudFocusable(hasFocus) }
+            setOnClickListener { setHudFocusable(true); requestFocus() }
+        }
+        spellNameEdit = nameEdit
+        val saveNameBtn = makeActionBtn(ctx, "✓ Nome", "#0F766E") {
+            val slot = spellSlots.firstOrNull { it.key == selectedSpellKey } ?: return@makeActionBtn
+            val typed = spellNameEdit?.text?.toString()?.trim().orEmpty()
+            slot.label = if (typed.isNotEmpty()) typed.take(18) else slot.defaultLabel
+            saveSpellSlot(slot)
+            setHudFocusable(false)
+            spellNameEdit?.clearFocus()
+            refreshMagiaPanelUi()
+            setStatusText("Magia renomeada: ${slot.label}")
+        }
+        nameRow.addView(nameEdit, LinearLayout.LayoutParams(0, dp(28), 1f).apply { marginEnd = dp(3) })
+        nameRow.addView(saveNameBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        card.addView(nameRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(4) })
 
         val topBtnsRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
         spellToggleBtn = makeActionBtn(ctx, "Status: OFF", "#1E293B") {
@@ -1413,7 +1383,10 @@ class BotService : AccessibilityService() {
         }
         val mobInfo = if (cur.minMobs > 0) " • ≥${cur.minMobs} mobs" else ""
         spellTitleTv?.text = "${cur.label}$mobInfo • $posLabel"
-        spellToggleBtn?.text = if (cur.enabled) "ON (${cur.intervalSec}s)" else "OFF"
+        if (spellNameEdit?.hasFocus() != true) {
+            spellNameEdit?.setText(cur.label)
+        }
+        spellToggleBtn?.text = if (cur.enabled) "${cur.label}: ON (${cur.intervalSec}s)" else "${cur.label}: OFF"
         spellToggleBtn?.background = if (cur.enabled) {
             makeBg(Color.parseColor("#15803D"), 6, Color.parseColor("#4ADE80"), 1)
         } else {
@@ -1854,61 +1827,6 @@ class BotService : AccessibilityService() {
         return col
     }
 
-    private fun buildTaskPanel(ctx: Context): View {
-        val col = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-
-        val title = TextView(ctx).apply {
-            text = "PROGRESSO DE BESTIÁRIO"
-            textSize = 10f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#94A3B8"))
-        }
-        col.addView(title, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) })
-
-        fun addTaskCard(name: String, isPorco: Boolean) {
-            val card = LinearLayout(ctx).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(7), dp(6), dp(7), dp(6))
-                background = makeBg(Color.argb(200, 30, 41, 59), 7, Color.argb(75, 251, 146, 60), 1)
-            }
-            val top = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-            val nameTv = TextView(ctx).apply { text = name; textSize = 11f; setTypeface(null, Typeface.BOLD); setTextColor(Color.WHITE) }
-            val starsTv = TextView(ctx).apply { text = "☆☆☆"; textSize = 12f; setTextColor(Color.parseColor("#FB923C")) }
-            top.addView(nameTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            top.addView(starsTv)
-            card.addView(top, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(4) })
-
-            val track = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                weightSum = 100f
-                background = makeBg(Color.parseColor("#0F172A"), 5, Color.argb(70, 148, 163, 184), 1)
-            }
-            val fill = View(ctx).apply {
-                background = makeBg(Color.parseColor("#F97316"), 5)
-            }
-            track.addView(fill, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.01f))
-            card.addView(track, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(9)).apply { bottomMargin = dp(4) })
-
-            val bot = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
-            val countTv = TextView(ctx).apply { text = "0 / 80"; textSize = 10f; setTextColor(Color.parseColor("#FED7AA")) }
-            val levelTv = TextView(ctx).apply { text = "★ 0/3 (0%)"; textSize = 10f; setTextColor(Color.parseColor("#FED7AA")) }
-            bot.addView(countTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            bot.addView(levelTv)
-            card.addView(bot)
-
-            if (isPorco) {
-                taskPorcoStarsTv = starsTv; taskPorcoBarFill = fill; taskPorcoCountTv = countTv; taskPorcoLevelTv = levelTv
-            } else {
-                taskAutoStarsTv = starsTv; taskAutoBarFill = fill; taskAutoCountTv = countTv; taskAutoLevelTv = levelTv
-            }
-            col.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
-        }
-
-        addTaskCard("Porco", isPorco = true)
-        addTaskCard("Alvos (Auto Atk)", isPorco = false)
-        return col
-    }
-
     private fun buildCalibPanel(ctx: Context): View {
         val col = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
 
@@ -2032,8 +1950,9 @@ class BotService : AccessibilityService() {
         if (next) {
             val hasAs = engine.comboAtkSpeedButton.x > 0f && engine.comboAtkSpeedButton.y > 0f
             val hasDmg = engine.comboDmgButton.x > 0f && engine.comboDmgButton.y > 0f
-            if (!hasAs && !hasDmg) {
-                setStatusText("Calibre Peq. Adrenalina e Fúria Leve na aba Calib!")
+            val hasLeech = engine.comboLeechButton.x > 0f && engine.comboLeechButton.y > 0f
+            if (!hasAs && !hasDmg && !hasLeech) {
+                setStatusText("Calibre Adrenalina, Fúria Leve ou Sanguessuga na aba Calib!")
                 return
             }
             autoUnpauseIfNeeded()
@@ -2101,6 +2020,9 @@ class BotService : AccessibilityService() {
         mark("attackBtn", engine.attackButton.x > 0f, engine.hasButtonTemplate("attackBtn"))
         mark("hurBtn", engine.hurButton.x > 0f, engine.hasButtonTemplate("hurBtn"))
         mark("atkSBtn", engine.atkSButton.x > 0f, engine.hasButtonTemplate("atkSBtn"))
+        mark("comboAtkSpeedBtn", engine.comboAtkSpeedButton.x > 0f, false)
+        mark("comboDmgBtn", engine.comboDmgButton.x > 0f, false)
+        mark("comboLeechBtn", engine.comboLeechButton.x > 0f, false)
         mark("healSpellBtn", engine.healSpellButton.x > 0f, engine.hasButtonTemplate("healSpellBtn"))
         mark("hpPotBtn", engine.hpPotButton.x > 0f, engine.hasButtonTemplate("hpPotBtn"))
         mark("mpPotBtn", engine.mpPotButton.x > 0f, engine.hasButtonTemplate("mpPotBtn"))
@@ -2747,7 +2669,8 @@ class BotService : AccessibilityService() {
     private fun sanitizeGlobalCoords(raw: List<IntArray>): List<IntArray> {
         if (raw.size <= 1) return raw
         val repaired = mutableListOf<IntArray>()
-        for (p in raw) {
+        for (idx in raw.indices) {
+            val p = raw[idx]
             var x = p[0]
             var y = p[1]
             val z = p[2]
@@ -2755,9 +2678,24 @@ class BotService : AccessibilityService() {
                 val prev = repaired.last()
                 x = repairAxisInt(x, prev[0], 6)
                 y = repairAxisInt(y, prev[1], 6)
-                // Descarta salto absurdo de OCR (ex.: (10,967) ou (46,967) no meio de uma rota em 100..118)
                 val jump = kotlin.math.max(kotlin.math.abs(x - prev[0]), kotlin.math.abs(y - prev[1]))
-                if (jump > 14) continue
+                if (jump > 14) {
+                    // v118: Diferencia erro isolado de OCR de TELEPORTE REAL (portal azul no mesmo andar Z)!
+                    // Se o ponto seguinte (idx+1 ou idx+2) também está na nova região (<= 14 tiles), MANTÉM o teleporte!
+                    var confirmedTeleport = false
+                    for (la in 1..2) {
+                        if (idx + la < raw.size) {
+                            val nxt = raw[idx + la]
+                            if (nxt[2] == z &&
+                                kotlin.math.max(kotlin.math.abs(nxt[0] - x), kotlin.math.abs(nxt[1] - y)) <= 14
+                            ) {
+                                confirmedTeleport = true
+                                break
+                            }
+                        }
+                    }
+                    if (!confirmedTeleport) continue
+                }
             }
             repaired.add(intArrayOf(x, y, z))
         }
@@ -2790,9 +2728,13 @@ class BotService : AccessibilityService() {
             val b = dedup[i]
             val c = dedup[i + 1]
             if (a[2] == b[2] && b[2] == c[2]) {
-                val sameX = (a[0] == b[0] && b[0] == c[0]) && ((b[1] - a[1]) * (c[1] - b[1]) > 0)
-                val sameY = (a[1] == b[1] && b[1] == c[1]) && ((b[0] - a[0]) * (c[0] - b[0]) > 0)
-                if (sameX || sameY) continue
+                val dAb = kotlin.math.max(kotlin.math.abs(b[0] - a[0]), kotlin.math.abs(b[1] - a[1]))
+                val dBc = kotlin.math.max(kotlin.math.abs(c[0] - b[0]), kotlin.math.abs(c[1] - b[1]))
+                if (dAb <= 14 && dBc <= 14) {
+                    val sameX = (a[0] == b[0] && b[0] == c[0]) && ((b[1] - a[1]) * (c[1] - b[1]) > 0)
+                    val sameY = (a[1] == b[1] && b[1] == c[1]) && ((b[0] - a[0]) * (c[0] - b[0]) > 0)
+                    if (sameX || sameY) continue
+                }
             }
             compressed.add(b)
         }
@@ -2810,7 +2752,13 @@ class BotService : AccessibilityService() {
                 val p2 = work[i + 1]
                 if (p0[2] == p1[2] && p1[2] == p2[2]) {
                     val d01 = kotlin.math.max(kotlin.math.abs(p1[0] - p0[0]), kotlin.math.abs(p1[1] - p0[1]))
+                    val d12 = kotlin.math.max(kotlin.math.abs(p2[0] - p1[0]), kotlin.math.abs(p2[1] - p1[1]))
                     val d02 = kotlin.math.max(kotlin.math.abs(p2[0] - p0[0]), kotlin.math.abs(p2[1] - p0[1]))
+                    // v118: Nunca apagar pontos de entrada/saída de portal real (salto > 14)!
+                    if (d01 > 14 || d12 > 14) {
+                        i++
+                        continue
+                    }
                     // Caso 1: A -> B -> A (excursão absurda >14 ou micro-volta de 1-2 tiles)
                     if (p0[0] == p2[0] && p0[1] == p2[1] && (d01 > 14 || d01 <= 2)) {
                         work.removeAt(i + 1)
@@ -3022,6 +2970,7 @@ class BotService : AccessibilityService() {
                             "atkSBtn" -> engine.atkSButton = pt
                             "comboAtkSpeedBtn" -> engine.comboAtkSpeedButton = pt
                             "comboDmgBtn" -> engine.comboDmgButton = pt
+                            "comboLeechBtn" -> engine.comboLeechButton = pt
                             "healSpellBtn" -> engine.healSpellButton = pt
                             "hpPotBtn" -> engine.hpPotButton = pt
                             "mpPotBtn" -> engine.mpPotButton = pt
@@ -3052,7 +3001,7 @@ class BotService : AccessibilityService() {
                             refreshMagiaPanelUi()
                             setStatusText("${slot?.label ?: "Magia"} calibrada ✓")
                             finishCalibrationAndResume()
-                        } else if (pointName == "touchpadCenter" || pointName == "minimapCenter" || pointName == "chaseBtn" || pointName == "fishingWater") {
+                        } else if (pointName == "touchpadCenter" || pointName == "minimapCenter" || pointName == "chaseBtn" || pointName == "fishingWater" || pointName.startsWith("combo")) {
                             setStatusText("${calibBaseLabels[pointName] ?: pointName} salvo!")
                             finishCalibrationAndResume()
                         } else {
