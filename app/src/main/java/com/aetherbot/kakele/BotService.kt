@@ -106,7 +106,7 @@ class BotService : AccessibilityService() {
     private var captureIntervalMs = 260L
     private var fishingCaptureIntervalMs = 110L
     private var fishingOkStreak = 0
-    private var waypointCaptureIntervalMs = 240L
+    private var waypointCaptureIntervalMs = 200L
     private var waypointOkStreak = 0
 
     private var isMinimized = false
@@ -264,6 +264,8 @@ class BotService : AccessibilityService() {
     private var wpStartManual: Boolean = false
     private var fishingToggleBtn: TextView? = null
     private var fishingWaterBtn: TextView? = null
+    private var pasteJsonBox: LinearLayout? = null
+    private var pasteJsonEdit: EditText? = null
     private var wpModeBtn: TextView? = null
     private var mapGuideBtn: TextView? = null
 
@@ -723,7 +725,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v115"
+            text = "⠿ v116"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1508,19 +1510,57 @@ class BotService : AccessibilityService() {
             // 3) Backups internos do app
             runCatching { File(getExternalFilesDir(null), fileName).writeText(jsonText, Charsets.UTF_8) }
             runCatching { File(filesDir, "KakeleBot_Hunts_backup.json").writeText(jsonText, Charsets.UTF_8) }
-            // 4) Copia também para a Área de Transferência (permite restaurar mesmo após desinstalar o APK no Android 15!)
-            var copied = false
-            runCatching {
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                cm?.setPrimaryClip(ClipData.newPlainText("KakeleBot_Hunts", jsonText))
-                copied = true
-            }
+            // 4) v116: Foca o HUD por 120ms para que o Android 10-15 permita copiar para a Área de Transferência!
             if (savedWhere.isEmpty()) savedWhere = "App"
-            val clipHint = if (copied) " + Copiadas!" else "!"
-            setStatusText("💾 ${savedHunts.length()} Hunt(s) salvas ($savedWhere)$clipHint")
+            val finalWhere = savedWhere
+            val countSaved = savedHunts.length()
+            setHudFocusable(true)
+            mainHandler.postDelayed({
+                var copied = false
+                runCatching {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("KakeleBot_Hunts", jsonText))
+                    copied = true
+                }
+                setHudFocusable(false)
+                val clipHint = if (copied) " + Copiadas!" else "!"
+                setStatusText("💾 $countSaved Hunt(s) salvas ($finalWhere)$clipHint")
+            }, 120L)
         } catch (e: Exception) {
+            setHudFocusable(false)
             setStatusText("Erro ao salvar no celular: ${e.message}")
         }
+    }
+
+    private fun applyImportedHuntsObject(imported: JSONObject, loadedFrom: String): Boolean {
+        var count = 0
+        var lastKey = ""
+        val keys = imported.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val arr = imported.optJSONArray(k) ?: continue
+            savedHunts.put(k, arr)
+            lastKey = k
+            count++
+        }
+        if (count == 0) {
+            setStatusText("Nenhuma Hunt válida no JSON!")
+            return false
+        }
+        persistHunts()
+        refreshHuntsSpinner(lastKey)
+        pasteJsonBox?.visibility = View.GONE
+        pasteJsonEdit?.setText("")
+        setHudFocusable(false)
+        setStatusText("📂 $count Hunt(s) carregadas ($loadedFrom)!")
+        return true
+    }
+
+    private fun openPasteJsonFallback(reason: String) {
+        pasteJsonBox?.visibility = View.VISIBLE
+        setHudFocusable(true)
+        pasteJsonEdit?.requestFocus()
+        setStatusText(reason)
     }
 
     private fun importHuntsFromPhoneAction() {
@@ -1599,43 +1639,33 @@ class BotService : AccessibilityService() {
                     }
                 }
             }
-            // 4) Fallback garantido no Android 15 (Scoped Storage): lê JSON da Área de Transferência!
-            if (imported == null) {
+            if (imported != null) {
+                applyImportedHuntsObject(imported!!, loadedFrom)
+                return
+            }
+
+            // 4) v116: Foca o HUD por 120ms para o Android 10-15 liberar a leitura da Área de Transferência!
+            // Se ainda não houver JSON copiado, abre a caixa "📋 Colar Rota JSON" direto no HUD!
+            setHudFocusable(true)
+            setStatusText("Lendo Área de Transferência...")
+            mainHandler.postDelayed({
+                var clipImported: JSONObject? = null
                 runCatching {
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                     val clip = cm?.primaryClip
                     if (clip != null && clip.itemCount > 0) {
                         val txt = clip.getItemAt(0).coerceToText(this)?.toString()
-                        val parsed = parseValidHuntsJson(txt)
-                        if (parsed != null) {
-                            imported = parsed
-                            loadedFrom = "Área de Transferência"
-                        }
+                        clipImported = parseValidHuntsJson(txt)
                     }
                 }
-            }
-            if (imported == null) {
-                setStatusText("Android bloqueou arquivo antigo. Abra o JSON, copie o texto e toque Carregar!")
-                return
-            }
-            var count = 0
-            var lastKey = ""
-            val keys = imported!!.keys()
-            while (keys.hasNext()) {
-                val k = keys.next()
-                val arr = imported!!.optJSONArray(k) ?: continue
-                savedHunts.put(k, arr)
-                lastKey = k
-                count++
-            }
-            if (count == 0) {
-                setStatusText("Nenhuma Hunt válida no arquivo!")
-                return
-            }
-            persistHunts()
-            refreshHuntsSpinner(lastKey)
-            setStatusText("📂 $count Hunt(s) carregadas ($loadedFrom)!")
+                if (clipImported != null) {
+                    applyImportedHuntsObject(clipImported!!, "Área de Transferência")
+                } else {
+                    openPasteJsonFallback("Cole o JSON da rota abaixo e toque em Importar!")
+                }
+            }, 120L)
         } catch (e: Exception) {
+            setHudFocusable(false)
             setStatusText("Erro ao carregar: ${e.message}")
         }
     }
@@ -1728,7 +1758,56 @@ class BotService : AccessibilityService() {
         val importBtn = makeActionBtn(ctx, "📂 Carregar", "#4338CA") { importHuntsFromPhoneAction() }
         fileRow.addView(exportBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
         fileRow.addView(importBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        col.addView(fileRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
+        col.addView(fileRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) })
+
+        // v116: Caixa inline "📋 Colar Rota JSON" (abre automaticamente se o Android 15 bloquear arquivo antigo)
+        val pasteBox = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            background = makeBg(Color.argb(235, 15, 23, 42), 6, Color.parseColor("#6366F1"), 1)
+        }
+        val pasteTitle = TextView(ctx).apply {
+            text = "📋 COLAR ROTA JSON (Android 15):"
+            textSize = 9.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#A5B4FC"))
+        }
+        pasteBox.addView(pasteTitle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(4) })
+        val pasteEdit = EditText(ctx).apply {
+            hint = "Segure aqui e toque em Colar..."
+            setHintTextColor(Color.parseColor("#64748B"))
+            setTextColor(Color.WHITE)
+            textSize = 10f
+            maxLines = 3
+            imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            setPadding(dp(6), dp(5), dp(6), dp(5))
+            background = makeBg(Color.argb(230, 30, 41, 59), 5, Color.argb(90, 148, 163, 184), 1)
+            setOnFocusChangeListener { _, hasFocus -> setHudFocusable(hasFocus) }
+            setOnClickListener { setHudFocusable(true); requestFocus() }
+        }
+        pasteJsonEdit = pasteEdit
+        pasteBox.addView(pasteEdit, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(4) })
+        val pasteBtnRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+        val pasteOkBtn = makeActionBtn(ctx, "✓ Importar JSON", "#15803D") {
+            val txt = pasteJsonEdit?.text?.toString()
+            val parsed = parseValidHuntsJson(txt)
+            if (parsed != null) {
+                applyImportedHuntsObject(parsed, "Texto Colado")
+            } else {
+                setStatusText("JSON inválido! Copie todo o conteúdo do arquivo KakeleBot_Hunts.json.")
+            }
+        }
+        val pasteCancelBtn = makeActionBtn(ctx, "✕", "#334155") {
+            pasteJsonBox?.visibility = View.GONE
+            pasteJsonEdit?.setText("")
+            setHudFocusable(false)
+        }
+        pasteBtnRow.addView(pasteOkBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
+        pasteBtnRow.addView(pasteCancelBtn, LinearLayout.LayoutParams(dp(34), ViewGroup.LayoutParams.WRAP_CONTENT))
+        pasteBox.addView(pasteBtnRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        pasteJsonBox = pasteBox
+        col.addView(pasteBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
 
         mapGuideBtn = makeActionBtn(ctx, "📐 Guia do Mapa: OFF", "#1E293B") { toggleMapGuideAction() }
         col.addView(mapGuideBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) })
@@ -2749,6 +2828,21 @@ class BotService : AccessibilityService() {
                         cleanedPass = true
                         continue
                     }
+                    // Caso 4 (v116): Remove pico isolado de 1 tile contra o sentido da rota
+                    // (ex.: (110,968) -> (109,971) -> (109,970) -> (105,971): remove (109,970)!)
+                    if (i + 2 < work.size) {
+                        val p3 = work[i + 2]
+                        if (p2[2] == p3[2]) {
+                            val step12Man = kotlin.math.abs(p2[0] - p1[0]) + kotlin.math.abs(p2[1] - p1[1])
+                            val oppX = (p1[0] - p0[0]) * (p2[0] - p1[0]) < 0 && (p3[0] - p2[0]) * (p2[0] - p1[0]) < 0
+                            val oppY = (p1[1] - p0[1]) * (p2[1] - p1[1]) < 0 && (p3[1] - p2[1]) * (p2[1] - p1[1]) < 0
+                            if (step12Man == 1 && (oppX || oppY)) {
+                                work.removeAt(i + 1)
+                                cleanedPass = true
+                                continue
+                            }
+                        }
+                    }
                 }
                 i++
             }
@@ -3089,8 +3183,8 @@ class BotService : AccessibilityService() {
                                                 180L
                                             } else if (engine.isWaypointsEnabled) {
                                                 waypointOkStreak++
-                                                if (waypointOkStreak >= 6 && waypointCaptureIntervalMs > 230L) {
-                                                    waypointCaptureIntervalMs = (waypointCaptureIntervalMs - 15L).coerceAtLeast(230L)
+                                                if (waypointOkStreak >= 6 && waypointCaptureIntervalMs > 190L) {
+                                                    waypointCaptureIntervalMs = (waypointCaptureIntervalMs - 15L).coerceAtLeast(190L)
                                                     waypointOkStreak = 0
                                                 }
                                                 waypointCaptureIntervalMs

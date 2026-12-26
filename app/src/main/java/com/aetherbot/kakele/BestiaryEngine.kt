@@ -145,6 +145,7 @@ class BestiaryEngine(
     private var lastValidCoord: WorldCoord? = null
     private var lastValidCoordTime = 0L
     private var pendingGlitchCoord: WorldCoord? = null
+    private var pendingGlitchTapTime: Long = -1L
     @Volatile var lastOcrRawDebug: String = ""
     private val mlKitRecognizer by lazy {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
@@ -1467,7 +1468,7 @@ class BestiaryEngine(
         val pixels = IntArray(rw * rh)
         frame.getPixels(pixels, 0, rw, rx0, ry0, rw, rh)
 
-        fun runSmoothMask(maskPixels: IntArray): String {
+        fun runSmoothMask(maskPixels: IntArray, smooth: Boolean = true): String {
             var maskBmp: Bitmap? = null
             var maskScaled: Bitmap? = null
             var paddedBmp: Bitmap? = null
@@ -1475,8 +1476,8 @@ class BestiaryEngine(
                 maskBmp = Bitmap.createBitmap(maskPixels, rw, rh, Bitmap.Config.ARGB_8888)
                 val sw = rw * 4
                 val sh = rh * 4
-                // filter=true suaviza os degraus pixelados para a rede neural do ML Kit reconhecer os dígitos
-                maskScaled = Bitmap.createScaledBitmap(maskBmp, sw, sh, true)
+                // v116: smooth=false (pixel nítido) evita borrar dígitos colados como "111,967,0"!
+                maskScaled = Bitmap.createScaledBitmap(maskBmp, sw, sh, smooth)
                 val pad = 24
                 paddedBmp = Bitmap.createBitmap(sw + pad * 2, sh + pad * 2, Bitmap.Config.ARGB_8888)
                 val canvas = Canvas(paddedBmp)
@@ -1490,8 +1491,7 @@ class BestiaryEngine(
             }
         }
 
-        // Passada 0 (v86): Núcleo Branco Puro (minC >= 232, sat <= 20) — separa a fonte branca (255,255,255)
-        // de pisos de pedra cinza-claro (~190-220) que faziam o ML Kit ler só "OCR:4" em (202,164,0).
+        // Passada 0 (v116): Núcleo Branco Puro com escala NÍTIDA (filter=false) primeiro para não borrar "111,967,0"
         val pureWhiteMask = IntArray(rw * rh)
         for (i in 0 until rw * rh) {
             val p = pixels[i]
@@ -1502,10 +1502,17 @@ class BestiaryEngine(
             val maxC = maxOf(r, g, b)
             pureWhiteMask[i] = if (minC >= 232 && (maxC - minC) <= 20) Color.BLACK else Color.WHITE
         }
-        val raw0 = runSmoothMask(pureWhiteMask)
-        if (raw0.isNotEmpty()) {
-            cleanText = raw0
-            parsed = parseWorldCoordMlKit(raw0)
+        val raw0Crisp = runSmoothMask(pureWhiteMask, smooth = false)
+        if (raw0Crisp.isNotEmpty()) {
+            cleanText = raw0Crisp
+            parsed = parseWorldCoordMlKit(raw0Crisp)
+        }
+        if (parsed == null) {
+            val raw0 = runSmoothMask(pureWhiteMask, smooth = true)
+            if (raw0.isNotEmpty()) {
+                cleanText = raw0
+                parsed = parseWorldCoordMlKit(raw0)
+            }
         }
 
         // Passada 1 (v81): Texto branco COM contorno escuro do Kakele ao redor (raio 2px).
@@ -1808,13 +1815,20 @@ class BestiaryEngine(
             val isGlitch = (dt < 2500L && jump > sprintBudget) || (dt < 30000L && jump > 25.0)
             if (isGlitch) {
                 val pend = pendingGlitchCoord
-                if (pend != null && hypot((parsed.x - pend.x).toDouble(), (parsed.y - pend.y).toDouble()) <= 2.5) {
+                // v116: NUNCA aceita 2 leituras erradas idênticas da MESMA tela parada!
+                // Só confirma um salto grande se houve novo toque no meio (ou pausa longa > 5s) e o valor mudou/confirmou.
+                val movedBetweenReads = (lastTapTime != pendingGlitchTapTime) || (dt > 5000L)
+                if (pend != null && movedBetweenReads &&
+                    hypot((parsed.x - pend.x).toDouble(), (parsed.y - pend.y).toDouble()) <= 2.5
+                ) {
                     lastValidCoord = parsed
                     lastValidCoordTime = now
                     pendingGlitchCoord = null
+                    pendingGlitchTapTime = -1L
                     return parsed
                 }
                 pendingGlitchCoord = parsed
+                pendingGlitchTapTime = lastTapTime
                 lastOcrRawDebug = "chk:${parsed.x},${parsed.y}"
                 return null
             }
@@ -2962,16 +2976,15 @@ class BestiaryEngine(
                 nextWpReadyTime = now + 450L
                 return
             }
-            if (wpInitialized && ocrMissStreak in 2..8 && prev != null &&
-                !lastOcrRawDebug.startsWith("chk:")
-            ) {
+            // v116: Também destrava quando trava 2 frames em "chk:" (dá 1 passo limpo em direção ao WP para trocar os dígitos!)
+            if (wpInitialized && ocrMissStreak in 2..8 && prev != null) {
                 val idx = currentWpIndex % n
                 val wp = activeWaypoints[idx]
                 val dx = wp.wx - prev.x.toFloat()
                 val dy = wp.wy - prev.y.toFloat()
                 val prevDist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
 
-                val isEndpoint = (idx == 0 || idx == n - 1)
+                val isEndpoint = (!isClosedLoopRoute()) && (idx == 0 || idx == n - 1)
                 if (!isEndpoint && prevDist <= 1.0f && n > 2) {
                     advanceWaypoint(now)
                     ocrMissStreak = 0
@@ -2986,10 +2999,10 @@ class BestiaryEngine(
                     if (dy >= 0f) "D" else "U"
                 }
                 val pt = getTouchpadTarget(dir, frame.width, frame.height)
-                onTap(pt.x, pt.y, 60L)
+                onTap(pt.x, pt.y, 78L)
                 lastTapTime = now
                 ocrMissStreak = 0
-                nextWpReadyTime = now + 320L
+                nextWpReadyTime = now + 220L
                 onStatusChanged("WP ${idx + 1}/$n destravando OCR ($dir)")
                 return
             }
@@ -3176,34 +3189,44 @@ class BestiaryEngine(
             wpStuckFrames++
         }
 
-        // v104 (portado da v2.1 do PC): Folga maior (5.5s) na escada; se travou longe do WP, re-sincroniza no WP mais próximo do mesmo andar!
+        // v116: Re-sincronização somente PARA FRENTE no sentido atual (NUNCA volta para waypoints já percorridos!)
         val stuckLimitMs = if (!floorMatches) 5500L else 3800L
         if ((now - wpStartedAt > stuckLimitMs || now - wpTotalStartedAt > 11000L) && n > 1) {
             routeCleanLap = false
-            if (dist <= 1.85f && floorMatches) {
+            if (dist <= 2.4f && floorMatches) {
                 advanceWaypoint(now)
                 onStatusChanged("WP ${idx + 1}/$n ocupado → WP ${currentWpIndex + 1} (${dirTag()})")
             } else {
-                var bestIdx = -1
-                var bestD = Float.MAX_VALUE
-                for (i in activeWaypoints.indices) {
-                    val w = activeWaypoints[i]
+                // Procura apenas nos próximos waypoints à frente em wpDirection (até 5 passos adiante)
+                var bestAheadIdx = -1
+                var bestAheadDir = wpDirection
+                var bestAheadD = Float.MAX_VALUE
+                var probeIdx = idx
+                var probeDir = wpDirection
+                val maxProbe = (n - 1).coerceAtMost(5)
+                for (stepNum in 1..maxProbe) {
+                    val nxt = stepIndex(probeIdx, probeDir)
+                    if (nxt.first == probeIdx) break
+                    probeIdx = nxt.first
+                    probeDir = nxt.second
+                    val w = activeWaypoints[probeIdx]
                     if (hasMultiZ && w.wz != cur.z) continue
                     val d = hypot((w.wx - cur.x).toDouble(), (w.wy - cur.y).toDouble()).toFloat()
-                    if (d < bestD) {
-                        bestD = d
-                        bestIdx = i
+                    if (d < bestAheadD) {
+                        bestAheadD = d
+                        bestAheadIdx = probeIdx
+                        bestAheadDir = probeDir
                     }
                 }
-                if (bestIdx >= 0 && bestIdx != idx) {
-                    gotoWaypoint(bestIdx, wpDirection, now)
-                    onStatusChanged("Re-sincronizado → WP ${bestIdx + 1}/$n (${dirTag()})")
+                if (bestAheadIdx >= 0 && bestAheadD <= dist + 3.0f) {
+                    gotoWaypoint(bestAheadIdx, bestAheadDir, now)
+                    onStatusChanged("Avançando → WP ${bestAheadIdx + 1}/$n (${dirTag()})")
                 } else {
                     advanceWaypoint(now)
-                    onStatusChanged("WP ${idx + 1}/$n sem progresso → WP ${currentWpIndex + 1}")
+                    onStatusChanged("WP ${idx + 1}/$n sem progresso → WP ${currentWpIndex + 1} (${dirTag()})")
                 }
             }
-            nextWpReadyTime = now + 120L
+            nextWpReadyTime = now + 110L
             return
         }
 
@@ -3324,14 +3347,18 @@ class BestiaryEngine(
             routeCleanLap = false
         }
 
-        // v115: Passo exato (1 SQM firme em diagonais, sprint em retas puras) + tempo real de assentamento (150-190ms)
-        // para que o OCR sempre leia a nova coordenada depois que a animação do passo terminar!
-        val sameTileBoostMs = if (!useSecondaryAxis && sameCoordHits in 1..2 && stuckOnTileMs >= 500L) 22L else 0L
+        // v116: Passo ágil e preciso:
+        // - Diagonal rasa (ex.: |dx| >= 3 e |dy| <= 1): libera passada de 2 SQMs no eixo longo
+        // - Diagonal 45° / 1 SQM: passo firme de 1 SQM + espera equilibrada (115-135ms) para fluidez sem atraso!
+        val otherAxisDist = if (goHorizontal) abs(dy) else abs(dx)
+        val isShallowDiag = isDiagonalTarget && axisDist >= 3.0f && otherAxisDist <= 1.5f
+        val sameTileBoostMs = if (!useSecondaryAxis && sameCoordHits in 1..2 && stuckOnTileMs >= 450L) 22L else 0L
         val maxSprintMs = if (isAutoAtkEnabled) 640L else 820L
         val holdMs = if (useSecondaryAxis) {
             105L
+        } else if (isShallowDiag) {
+            (emaMsPerSqm * 0.95f).toLong().coerceIn(105L, 155L)
         } else if (isDiagonalTarget) {
-            // Na diagonal com Bresenham, anda 1 SQM limpo por vez para seguir a linha central exata!
             ((emaMsPerSqm * 0.78f).toLong().coerceIn(78L, 108L) + sameTileBoostMs).coerceAtMost(132L)
         } else when {
             effectiveDist >= 3.0f -> {
@@ -3346,11 +3373,11 @@ class BestiaryEngine(
             }
         }
         val waitMs = if (useSecondaryAxis) {
-            holdMs + 190L
+            holdMs + 145L
         } else when {
-            effectiveDist >= 3.0f -> holdMs + 150L
-            effectiveDist >= 1.5f -> holdMs + 165L
-            else -> holdMs + 185L
+            effectiveDist >= 3.0f -> holdMs + 115L
+            effectiveDist >= 1.5f -> holdMs + 125L
+            else -> holdMs + 135L
         }
 
         // Registra o passo atual para auto-calibragem de velocidade (ms/SQM) e verificação do eixo do D-Pad
