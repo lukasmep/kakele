@@ -4594,8 +4594,8 @@ class BestiaryEngine(
                     val cy = ((y - y0) * rows / spanY).coerceIn(0, rows - 1)
                     val idx = cy * cols + cx
                     cellCount[idx]++
-                    cellSumX[idx] += x
-                    cellSumY[idx] += y
+                    cellSumX[idx] = cellSumX[idx] + x.toDouble()
+                    cellSumY[idx] = cellSumY[idx] + y.toDouble()
                 }
                 x += 3
             }
