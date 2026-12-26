@@ -718,7 +718,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v109"
+            text = "⠿ v110"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -2586,23 +2586,50 @@ class BotService : AccessibilityService() {
         }
         compressed.add(dedup.last())
 
-        // Remove idas-e-voltas falsas de 1 ponto geradas por rotas antigas corrompidas (ex.: A -> B -> A)
-        val finalPts = mutableListOf<IntArray>()
-        for (p in compressed) {
-            if (finalPts.size >= 2) {
-                val prev2 = finalPts[finalPts.size - 2]
-                val prev1 = finalPts[finalPts.size - 1]
-                if (prev2[0] == p[0] && prev2[1] == p[1] && prev2[2] == p[2] && prev1[2] == p[2]) {
-                    val excursion = kotlin.math.max(kotlin.math.abs(prev1[0] - p[0]), kotlin.math.abs(prev1[1] - p[1]))
-                    if (excursion > 14) {
-                        finalPts.removeAt(finalPts.size - 1)
+        // v110: Remove idas-e-voltas falsas (picos >14 SQMs OU micro-voltas de 1-2 SQMs no meio de diagonais!)
+        val work = compressed.toMutableList()
+        var cleanedPass = true
+        while (cleanedPass && work.size >= 3) {
+            cleanedPass = false
+            var i = 1
+            while (i < work.size - 1) {
+                val p0 = work[i - 1]
+                val p1 = work[i]
+                val p2 = work[i + 1]
+                if (p0[2] == p1[2] && p1[2] == p2[2]) {
+                    val d01 = kotlin.math.max(kotlin.math.abs(p1[0] - p0[0]), kotlin.math.abs(p1[1] - p0[1]))
+                    val d02 = kotlin.math.max(kotlin.math.abs(p2[0] - p0[0]), kotlin.math.abs(p2[1] - p0[1]))
+                    // Caso 1: A -> B -> A (excursão absurda >14 ou micro-volta de 1-2 tiles)
+                    if (p0[0] == p2[0] && p0[1] == p2[1] && (d01 > 14 || d01 <= 2)) {
+                        work.removeAt(i + 1)
+                        work.removeAt(i)
+                        cleanedPass = true
+                        continue
+                    }
+                    // Caso 2: Micro-recuo de 1-2 SQMs na diagonal (ex.: (105,972)->(106,971)->(104,972))
+                    val v01x = p1[0] - p0[0]
+                    val v01y = p1[1] - p0[1]
+                    val v02x = p2[0] - p0[0]
+                    val v02y = p2[1] - p0[1]
+                    val dot = v01x * v02x + v01y * v02y
+                    if (d01 <= 2 && d02 <= 2 && dot <= 0) {
+                        work.removeAt(i)
+                        cleanedPass = true
+                        continue
+                    }
+                    // Caso 3: Colinearidade após remoção anterior
+                    val sameX = (p0[0] == p1[0] && p1[0] == p2[0]) && ((p1[1] - p0[1]) * (p2[1] - p1[1]) > 0)
+                    val sameY = (p0[1] == p1[1] && p1[1] == p2[1]) && ((p1[0] - p0[0]) * (p2[0] - p1[0]) > 0)
+                    if (sameX || sameY) {
+                        work.removeAt(i)
+                        cleanedPass = true
                         continue
                     }
                 }
+                i++
             }
-            finalPts.add(p)
         }
-        return finalPts
+        return work
     }
 
     private fun rebuildRouteFromCrumbs() {

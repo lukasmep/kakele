@@ -413,8 +413,22 @@ class BestiaryEngine(
     private var lastFishSeenTime: Long = 0L
     private var lastFishBoxLeft: Int = -1
     private var lastFishBoxTop: Int = -1
-    private data class FishBgFrame(val pixels: IntArray, val valid: BooleanArray)
-    private val fishBgPool = ArrayList<FishBgFrame>()
+    // v110: Modelo de fundo persistente por pixel (4 slots de cor + contagem de acertos)
+    private val fishGw = 66
+    private val fishGh = 42
+    private val fishBgSlots = 4
+    private val fishBgR = IntArray(fishGw * fishGh * fishBgSlots)
+    private val fishBgG = IntArray(fishGw * fishGh * fishBgSlots)
+    private val fishBgB = IntArray(fishGw * fishGh * fishBgSlots)
+    private val fishBgHits = IntArray(fishGw * fishGh * fishBgSlots)
+    private val fishBgN = IntArray(fishGw * fishGh)
+    private var fishModalFrames: Int = 0
+
+    private fun resetFishBgModel() {
+        fishBgN.fill(0)
+        fishBgHits.fill(0)
+        fishModalFrames = 0
+    }
 
     fun setStartWaypoint(index: Int, direction: Int) {
         manualStartWpIndex = index
@@ -3140,12 +3154,36 @@ class BestiaryEngine(
             }
         }
 
-        // 2b) v104 (portado da v2.1 do PC): Chegou no waypoint!
-        // Exige o mesmo andar Z quando a rota tem múltiplos andares (evita marcar WP em cima da escada no andar errado).
+        // 2b) v110: Chegou no waypoint OU já avançou na diagonal em direção ao WP seguinte (evita dar ré 1 SQM!)
         val hasMultiZ = activeWaypoints.any { it.wz != activeWaypoints[0].wz }
         val floorMatches = if (hasMultiZ) (wp.wz == cur.z) else (wp.wz == 0 || wp.wz == cur.z)
+        val isEndpointWp = (!isClosedLoopRoute()) && (idx == 0 || idx == n - 1)
         val arrivalTol = if (isStraightThrough(idx)) 1.05f else 0.55f
-        if (dist <= arrivalTol && floorMatches) {
+
+        var passedDiagForward = false
+        if (n > 2 && floorMatches && !isEndpointWp && dist <= 2.15f) {
+            val nextStep = stepIndex(idx, wpDirection)
+            val prevStep = stepIndex(idx, -wpDirection)
+            if (nextStep.first != idx && nextStep.second == wpDirection) {
+                val nWp = activeWaypoints[nextStep.first]
+                val pWp = activeWaypoints[prevStep.first]
+                if (nWp.wz == wp.wz && pWp.wz == wp.wz) {
+                    val inDx = wp.wx - pWp.wx
+                    val inDy = wp.wy - pWp.wy
+                    val outDx = nWp.wx - wp.wx
+                    val outDy = nWp.wy - wp.wy
+                    val notReversal = (inDx * outDx + inDy * outDy) >= -0.1f
+                    val segLen = hypot(outDx.toDouble(), outDy.toDouble()).toFloat()
+                    val distToNext = hypot((nWp.wx - cur.x).toDouble(), (nWp.wy - cur.y).toDouble()).toFloat()
+                    // Se já está mais perto do próximo WP do que o WP atual estava (e dentro da pista), avança sem dar ré!
+                    if (notReversal && segLen >= 1.0f && distToNext < segLen - 0.15f && distToNext <= 2.4f) {
+                        passedDiagForward = true
+                    }
+                }
+            }
+        }
+
+        if ((dist <= arrivalTol || passedDiagForward) && floorMatches) {
             advanceWaypoint(now)
             if (!routeValidated) {
                 routeVisitedCount++
@@ -3307,7 +3345,7 @@ class BestiaryEngine(
                 (targetSqms * emaMsPerSqm * 0.88f).toLong().coerceIn(175L, maxSprintMs)
             }
             effectiveDist >= 1.5f -> {
-                (emaMsPerSqm * 1.15f).toLong().coerceIn(115L, 220L)
+                (emaMsPerSqm * 0.95f).toLong().coerceIn(105L, 195L)
             }
             else -> {
                 (emaMsPerSqm * 0.68f).toLong().coerceIn(82L, 125L)
@@ -4744,7 +4782,7 @@ class BestiaryEngine(
         val ax0 = ((w / 2) - halfW).coerceIn(0, w - 2)
         val ax1 = ((w / 2) + halfW).coerceIn(ax0 + 20, w - 1)
         val ay0 = (ryMax + (h * 0.032f).toInt()).coerceIn(0, h - 20)
-        val ay1 = (ay0 + (h * 0.410f).toInt()).coerceIn(ay0 + 20, h - 1)
+        val ay1 = (ay0 + (h * 0.445f).toInt()).coerceIn(ay0 + 20, h - 1)
 
         // Confirma o azul da água na metade superior do aquário
         val bx0 = ax0 + ((ax1 - ax0) * 0.15f).toInt()
@@ -4772,162 +4810,220 @@ class BestiaryEngine(
     }
 
     /**
-     * v108: Rastreio rápido e persistente do peixe:
-     * - Mantém o fundo limpo (fishBgPool) entre um peixe e outro -> detecção instantânea já no 1º frame!
-     * - Mascara o círculo da minhoca ao gravar o fundo -> zero "fantasma" no canto superior esquerdo!
-     * - Exige contraste local -> água vazia nunca rouba o clique do peixe!
-     * - Bônus de continuidade espacial -> algas dos cantos não desviam a mira quando o peixe está sendo seguido!
+     * v110: Rastreio de pesca com fundo persistente por pixel (4 slots de cor):
+     * - O fundo limpo NUNCA expira enquanto a minhoca fica em cima do peixe por vários segundos!
+     * - Aprende permanentemente todas as fases das algas animadas (count >= 2).
+     * - Varredura fina (passo ~2px) para o círculo branco da minhoca -> nunca perde o anel perto das bordas!
      */
     private fun trackSwimmingFish(frame: Bitmap, box: FishBox, now: Long): PointF? {
-        val gw = 66
-        val gh = 40
+        val gw = fishGw
+        val gh = fishGh
         val totalCells = gw * gh
+        val slots = fishBgSlots
         val curr = IntArray(totalCells)
 
         val spanX = (box.right - box.left).coerceAtLeast(1)
         val spanY = (box.bottom - box.top).coerceAtLeast(1)
 
+        // 1) Varredura fina (~2px) dedicada para localizar o círculo tracejado branco da minhoca com precisão
+        val fineStep = (spanX / 130).coerceAtLeast(2)
         var whiteSumX = 0f
         var whiteSumY = 0f
         var whiteCnt = 0
+        var fyScan = box.top
+        while (fyScan < box.bottom) {
+            var fxScan = box.left
+            while (fxScan < box.right) {
+                val p = frame.getPixel(fxScan, fyScan)
+                if (Color.red(p) >= 215 && Color.green(p) >= 215 && Color.blue(p) >= 215) {
+                    whiteSumX += fxScan.toFloat()
+                    whiteSumY += fyScan.toFloat()
+                    whiteCnt++
+                }
+                fxScan += fineStep
+            }
+            fyScan += fineStep
+        }
 
+        val wormGx = if (whiteCnt >= 6) {
+            ((whiteSumX / whiteCnt.toFloat() - box.left.toFloat()) / spanX.toFloat()) * (gw - 1).toFloat()
+        } else {
+            -1f
+        }
+        val wormGy = if (whiteCnt >= 6) {
+            ((whiteSumY / whiteCnt.toFloat() - box.top.toFloat()) / spanY.toFloat()) * (gh - 1).toFloat()
+        } else {
+            -1f
+        }
+
+        // 2) Amostra grade 66x42 do aquário inteiro (até o topo da barra verde)
         for (gy in 0 until gh) {
             val py = box.top + (gy * (spanY - 1)) / (gh - 1)
             val rowOff = gy * gw
             for (gx in 0 until gw) {
                 val px = box.left + (gx * (spanX - 1)) / (gw - 1)
-                val p = frame.getPixel(px, py)
-                curr[rowOff + gx] = p
-                if (Color.red(p) >= 215 && Color.green(p) >= 215 && Color.blue(p) >= 215) {
-                    whiteSumX += gx.toFloat()
-                    whiteSumY += gy.toFloat()
-                    whiteCnt++
-                }
+                curr[rowOff + gx] = frame.getPixel(px, py)
             }
         }
 
-        val wormGx = if (whiteCnt >= 3) whiteSumX / whiteCnt.toFloat() else -1f
-        val wormGy = if (whiteCnt >= 3) whiteSumY / whiteCnt.toFloat() else -1f
+        fishModalFrames++
+        val minHitsReq = if (fishModalFrames >= 6) 2 else 1
+        val scores = FloatArray(totalCells)
 
-        // Máscara de fundo válido: exclui toda a área da minhoca (raio 11) para nunca contaminar o fundo!
-        val validBg = BooleanArray(totalCells) { true }
-        if (wormGx >= 0f) {
+        // 3) Pontua cada célula contra os 4 slots persistentes de fundo (se já houver pelo menos 1 frame aprendido)
+        if (fishModalFrames >= 2) {
             for (gy in 0 until gh) {
-                val dy = gy.toFloat() - wormGy
-                val dy2 = dy * dy
                 val rowOff = gy * gw
+                val yUp = (gy - 2).coerceAtLeast(0) * gw
+                val yDn = (gy + 2).coerceAtMost(gh - 1) * gw
                 for (gx in 0 until gw) {
-                    val dx = gx.toFloat() - wormGx
-                    if (dx * dx + dy2 <= 121.0f) {
-                        validBg[rowOff + gx] = false
+                    val idx = rowOff + gx
+                    val p = curr[idx]
+                    val r = Color.red(p)
+                    val g = Color.green(p)
+                    val b = Color.blue(p)
+
+                    // Ignora folhagem verde animada das algas nos cantos
+                    if (g > r + 15 && g > b + 6) continue
+
+                    // Ignora o círculo tracejado branco e a minhoca rosa (mantendo o peixe dentro do círculo visível!)
+                    if (wormGx >= 0f) {
+                        val distW = hypot((gx.toFloat() - wormGx).toDouble(), (gy.toFloat() - wormGy).toDouble()).toFloat()
+                        if (distW <= 10.5f) {
+                            val isWhiteRing = (r >= 185 && g >= 185 && b >= 185) ||
+                                (distW >= 4.0f && r >= 150 && g >= 155 && b >= 155)
+                            val isPinkWorm = (distW <= 5.8f && r > b + 12 && r >= 115)
+                            if (isWhiteRing || isPinkWorm) continue
+                        }
+                    }
+
+                    // Contraste local com 4 vizinhos a 2 células: elimina água vazia deixada para trás
+                    val xLt = (gx - 2).coerceAtLeast(0)
+                    val xRt = (gx + 2).coerceAtMost(gw - 1)
+                    val pU = curr[yUp + gx]
+                    val pD = curr[yDn + gx]
+                    val pL = curr[rowOff + xLt]
+                    val pR = curr[rowOff + xRt]
+                    val nbR = (Color.red(pU) + Color.red(pD) + Color.red(pL) + Color.red(pR)) / 4
+                    val nbG = (Color.green(pU) + Color.green(pD) + Color.green(pL) + Color.green(pR)) / 4
+                    val nbB = (Color.blue(pU) + Color.blue(pD) + Color.blue(pL) + Color.blue(pR)) / 4
+                    val localContrast = abs(r - nbR) + abs(g - nbG) + abs(b - nbB)
+                    if (localContrast <= 25) continue
+
+                    // Menor diferença contra os slots confirmados de fundo desse pixel
+                    val ns = fishBgN[idx]
+                    val base = idx * slots
+                    var minDiff = 9999
+                    var hasRef = false
+                    for (s in 0 until ns) {
+                        if (fishBgHits[base + s] < minHitsReq) continue
+                        hasRef = true
+                        val d = abs(r - fishBgR[base + s]) + abs(g - fishBgG[base + s]) + abs(b - fishBgB[base + s])
+                        if (d < minDiff) minDiff = d
+                    }
+
+                    if (hasRef && minDiff > 48) {
+                        scores[idx] = minDiff.toFloat()
                     }
                 }
             }
         }
 
-        // Apenas no 1º peixe da sessão acumula 2 frames (~0.3s); nos seguintes já dispara no frame 1 (0ms)!
-        if (fishBgPool.size < 2) {
-            fishBgPool.add(FishBgFrame(curr, validBg))
-            return null
+        // 4) Encontra janela 5x5 mais forte (bônus suave de 1.20x perto da última posição do peixe)
+        val hasRecentFish = lastFishGridX >= 0f && (now - lastFishSeenTime) < 1000L
+        var bestVal = 0f
+        var bestGx = -1
+        var bestGy = -1
+        if (fishModalFrames >= 2) {
+            for (cy in 2 until (gh - 2)) {
+                for (cx in 2 until (gw - 2)) {
+                    var sum = 0f
+                    for (dy in -2..2) {
+                        val ro = (cy + dy) * gw
+                        for (dx in -2..2) {
+                            sum += scores[ro + (cx + dx)]
+                        }
+                    }
+                    if (sum > 0f && hasRecentFish) {
+                        val distPrev = hypot((cx.toFloat() - lastFishGridX).toDouble(), (cy.toFloat() - lastFishGridY).toDouble()).toFloat()
+                        if (distPrev <= 14.0f) {
+                            sum *= 1.20f
+                        }
+                    }
+                    if (sum > bestVal) {
+                        bestVal = sum
+                        bestGx = cx
+                        bestGy = cy
+                    }
+                }
+            }
         }
 
-        val scores = FloatArray(totalCells)
-        val compareCount = if (fishBgPool.size >= 4) fishBgPool.size - 1 else fishBgPool.size
+        val detectedOk = bestVal >= 175f && bestGx >= 0
 
+        // 5) Atualiza o fundo persistente APENAS fora da minhoca (raio > 11) e fora do peixe detectado (raio > 7)
         for (gy in 0 until gh) {
             val rowOff = gy * gw
-            val yUp = (gy - 2).coerceAtLeast(0) * gw
-            val yDn = (gy + 2).coerceAtMost(gh - 1) * gw
+            val wyDiff = if (wormGx >= 0f) gy.toFloat() - wormGy else 999f
+            val wy2 = wyDiff * wyDiff
+            val fyDiff = if (detectedOk) (gy - bestGy).toFloat() else 999f
+            val fy2 = fyDiff * fyDiff
             for (gx in 0 until gw) {
+                if (wormGx >= 0f) {
+                    val wxDiff = gx.toFloat() - wormGx
+                    if (wxDiff * wxDiff + wy2 <= 121.0f) continue
+                }
+                if (detectedOk) {
+                    val fxDiff = (gx - bestGx).toFloat()
+                    if (fxDiff * fxDiff + fy2 <= 49.0f) continue
+                }
                 val idx = rowOff + gx
                 val p = curr[idx]
                 val r = Color.red(p)
                 val g = Color.green(p)
                 val b = Color.blue(p)
-
-                // Ignora algas verdes animadas nos cantos
-                if (g > r + 22 && g > b + 12) continue
-
-                // Ignora o círculo tracejado branco e a minhoca rosa (mantendo o peixe dentro do círculo visível!)
-                if (wormGx >= 0f) {
-                    val distW = hypot((gx.toFloat() - wormGx).toDouble(), (gy.toFloat() - wormGy).toDouble()).toFloat()
-                    if (distW <= 10.5f) {
-                        val isWhiteRing = (r >= 195 && g >= 195 && b >= 195) ||
-                            (distW >= 4.5f && r >= 160 && g >= 165 && b >= 165)
-                        val isPinkWorm = (distW <= 5.5f && r > b + 15 && r >= 125)
-                        if (isWhiteRing || isPinkWorm) continue
+                val ns = fishBgN[idx]
+                val base = idx * slots
+                var matched = -1
+                for (s in 0 until ns) {
+                    val d = abs(r - fishBgR[base + s]) + abs(g - fishBgG[base + s]) + abs(b - fishBgB[base + s])
+                    if (d <= 34) {
+                        matched = s
+                        break
                     }
                 }
-
-                // Contraste local com 4 vizinhos a 2 células: elimina água vazia deixada para trás!
-                val xLt = (gx - 2).coerceAtLeast(0)
-                val xRt = (gx + 2).coerceAtMost(gw - 1)
-                val pU = curr[yUp + gx]
-                val pD = curr[yDn + gx]
-                val pL = curr[rowOff + xLt]
-                val pR = curr[rowOff + xRt]
-                val nbR = (Color.red(pU) + Color.red(pD) + Color.red(pL) + Color.red(pR)) / 4
-                val nbG = (Color.green(pU) + Color.green(pD) + Color.green(pL) + Color.green(pR)) / 4
-                val nbB = (Color.blue(pU) + Color.blue(pD) + Color.blue(pL) + Color.blue(pR)) / 4
-                val localContrast = abs(r - nbR) + abs(g - nbG) + abs(b - nbB)
-                if (localContrast <= 28) continue
-
-                // Menor diferença contra frames de fundo válidos (descarta tanto fundo fixo quanto algas 2-frame!)
-                var minDiff = 9999
-                var hasRef = false
-                for (k in 0 until compareCount) {
-                    val bgFrame = fishBgPool[k]
-                    if (!bgFrame.valid[idx]) continue
-                    hasRef = true
-                    val prevP = bgFrame.pixels[idx]
-                    val d = abs(r - Color.red(prevP)) + abs(g - Color.green(prevP)) + abs(b - Color.blue(prevP))
-                    if (d < minDiff) minDiff = d
-                }
-
-                if (hasRef && minDiff > 45) {
-                    scores[idx] = minDiff.toFloat()
+                if (matched >= 0) {
+                    val hCur = fishBgHits[base + matched]
+                    if (hCur < 200) fishBgHits[base + matched] = hCur + 1
+                } else if (ns < slots) {
+                    fishBgR[base + ns] = r
+                    fishBgG[base + ns] = g
+                    fishBgB[base + ns] = b
+                    fishBgHits[base + ns] = 1
+                    fishBgN[idx] = ns + 1
+                } else {
+                    var minS = 0
+                    var minH = fishBgHits[base]
+                    for (s in 1 until slots) {
+                        val hs = fishBgHits[base + s]
+                        if (hs < minH) {
+                            minH = hs
+                            minS = s
+                        }
+                    }
+                    if (minH <= 2) {
+                        fishBgR[base + minS] = r
+                        fishBgG[base + minS] = g
+                        fishBgB[base + minS] = b
+                        fishBgHits[base + minS] = 1
+                    }
                 }
             }
         }
 
-        // Mantém até 10 snapshots limpos persistentes (cobre todas as fases de animação das algas)
-        fishBgPool.add(FishBgFrame(curr, validBg))
-        if (fishBgPool.size > 10) {
-            fishBgPool.removeAt(0)
-        }
+        if (!detectedOk) return null
 
-        val hasRecentFish = lastFishGridX >= 0f && (now - lastFishSeenTime) < 1200L
-
-        // Janela 5x5 com bônus de continuidade perto da última posição real do peixe
-        var bestVal = 0f
-        var bestGx = -1
-        var bestGy = -1
-        for (cy in 2 until (gh - 2)) {
-            for (cx in 2 until (gw - 2)) {
-                var sum = 0f
-                for (dy in -2..2) {
-                    val ro = (cy + dy) * gw
-                    for (dx in -2..2) {
-                        sum += scores[ro + (cx + dx)]
-                    }
-                }
-                if (sum > 0f && hasRecentFish) {
-                    val distPrev = hypot((cx.toFloat() - lastFishGridX).toDouble(), (cy.toFloat() - lastFishGridY).toDouble()).toFloat()
-                    if (distPrev <= 16.0f) {
-                        sum *= 1.40f
-                    }
-                }
-                if (sum > bestVal) {
-                    bestVal = sum
-                    bestGx = cx
-                    bestGy = cy
-                }
-            }
-        }
-
-        if (bestVal < 175f || bestGx < 0) return null
-
-        // Centroide ponderado 7x7 ao redor do pico para precisão sub-célula
+        // 6) Centroide ponderado 7x7 ao redor do pico para mirar no centro exato do peixe
         val ya = (bestGy - 3).coerceAtLeast(0)
         val yb = (bestGy + 3).coerceAtMost(gh - 1)
         val xa = (bestGx - 3).coerceAtLeast(0)
@@ -4963,9 +5059,9 @@ class BestiaryEngine(
         val box = detectFishingModalBox(frame)
         if (box != null) {
             isFishingModalActive = true
-            // Só limpa o fundo memorizado se a janela mudou de lugar/tamanho (não limpa entre um peixe e outro!)
+            // Só reseta o fundo memorizado se a janela mudou de posição/tamanho (NUNCA reseta entre peixes!)
             if (lastFishBoxLeft >= 0 && (abs(box.left - lastFishBoxLeft) > 8 || abs(box.top - lastFishBoxTop) > 8)) {
-                fishBgPool.clear()
+                resetFishBgModel()
             }
             lastFishBoxLeft = box.left
             lastFishBoxTop = box.top
@@ -4975,12 +5071,12 @@ class BestiaryEngine(
             var clickY = -1f
 
             if (detected != null) {
-                // Antecipação de velocidade (35%) para manter a minhoca colada no peixe em movimento
+                // Antecipação de velocidade (30%) para manter a minhoca centralizada no peixe
                 if (lastFishTargetX > 0f && now - lastFishSeenTime < 900L) {
                     val vx = (detected.x - lastFishTargetX).coerceIn(-65f, 65f)
                     val vy = (detected.y - lastFishTargetY).coerceIn(-65f, 65f)
-                    clickX = (detected.x + vx * 0.35f).coerceIn((box.left + 8).toFloat(), (box.right - 8).toFloat())
-                    clickY = (detected.y + vy * 0.35f).coerceIn((box.top + 8).toFloat(), (box.bottom - 8).toFloat())
+                    clickX = (detected.x + vx * 0.30f).coerceIn((box.left + 8).toFloat(), (box.right - 8).toFloat())
+                    clickY = (detected.y + vy * 0.30f).coerceIn((box.top + 8).toFloat(), (box.bottom - 8).toFloat())
                 } else {
                     clickX = detected.x
                     clickY = detected.y
@@ -4997,13 +5093,13 @@ class BestiaryEngine(
                 lastFishDragTime = now
                 onTap(clickX, clickY, 30L)
                 onStatusChanged("🎣 Peixe (${clickX.toInt()},${clickY.toInt()})")
-            } else if (fishBgPool.size < 2) {
+            } else if (fishModalFrames < 2) {
                 onStatusChanged("🎣 Calibrando aquário...")
             }
             return true
         } else {
             isFishingModalActive = false
-            // NÃO limpa fishBgPool! Mantém o fundo aprendido para o próximo peixe começar em 0ms!
+            // Mantém o modelo persistente de 4 slots aprendido para o próximo peixe começar em 0ms!
             lastFishTargetX = -1f
             lastFishTargetY = -1f
             lastFishGridX = -1f
