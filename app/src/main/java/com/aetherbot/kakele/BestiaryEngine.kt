@@ -4556,18 +4556,28 @@ class BestiaryEngine(
         return total > 0 && (blueHits.toFloat() / total.toFloat()) >= 0.35f
     }
 
-    private fun detectFishCircleCenter(frame: Bitmap): PointF? {
+    /**
+     * v105: Detecta o PEIXE (silhueta azul-escura nadando na água clara do aquário),
+     * ignorando o círculo branco da isca e os corais/pedras do fundo.
+     */
+    private fun detectSwimmingFishCenter(frame: Bitmap): PointF? {
         val w = frame.width
         val h = frame.height
-        val x0 = (w * 0.336f).toInt().coerceIn(0, w - 1)
-        val x1 = (w * 0.664f).toInt().coerceIn(x0 + 1, w)
-        val y0 = (h * 0.338f).toInt().coerceIn(0, h - 1)
-        val y1 = (h * 0.652f).toInt().coerceIn(y0 + 1, h)
+        val x0 = (w * 0.340f).toInt().coerceIn(0, w - 1)
+        val x1 = (w * 0.660f).toInt().coerceIn(x0 + 1, w)
+        val y0 = (h * 0.342f).toInt().coerceIn(0, h - 1)
+        val y1 = (h * 0.565f).toInt().coerceIn(y0 + 1, h)
 
-        // O alvo da pesca no Kakele é um círculo tracejado BRANCO brilhante em volta do peixe
-        var sumX = 0.0
-        var sumY = 0.0
-        var count = 0
+        // Divide a área da água em uma grade grossa (12x8) e escolhe a célula mais densa
+        // de pixels azul-escuros do peixe (evita puxar o centro para o meio quando há 2 silhuetas de fundo)
+        val cols = 12
+        val rows = 8
+        val cellCount = IntArray(cols * rows)
+        val cellSumX = DoubleArray(cols * rows)
+        val cellSumY = DoubleArray(cols * rows)
+        val spanX = (x1 - x0).coerceAtLeast(1)
+        val spanY = (y1 - y0).coerceAtLeast(1)
+
         var y = y0
         while (y < y1) {
             var x = x0
@@ -4576,32 +4586,72 @@ class BestiaryEngine(
                 val r = Color.red(p)
                 val g = Color.green(p)
                 val b = Color.blue(p)
-                if (r >= 225 && g >= 225 && b >= 225) {
-                    sumX += x
-                    sumY += y
-                    count++
+                // Peixe: bem mais escuro que a água azul-clara (que tem G>=140, B>=200),
+                // mas mantendo tom azulado (B >= R + 12) para ignorar algas/corais vermelhos/verdes
+                val isDarkFish = (r <= 72 && g in 30..125 && b in 65..175 && b >= r + 12)
+                if (isDarkFish) {
+                    val cx = ((x - x0) * cols / spanX).coerceIn(0, cols - 1)
+                    val cy = ((y - y0) * rows / spanY).coerceIn(0, rows - 1)
+                    val idx = cy * cols + cx
+                    cellCount[idx]++
+                    cellSumX[idx] += x
+                    cellSumY[idx] += y
                 }
                 x += 3
             }
             y += 3
         }
-        if (count < 8) return null
-        return PointF((sumX / count).toFloat(), (sumY / count).toFloat())
+
+        // Procura o bloco 2x2 de células com maior concentração de pixels do peixe
+        var bestScore = 0
+        var bestCx = -1
+        var bestCy = -1
+        for (cy in 0 until rows) {
+            for (cx in 0 until cols) {
+                var score = cellCount[cy * cols + cx]
+                if (cx + 1 < cols) score += cellCount[cy * cols + (cx + 1)]
+                if (cy + 1 < rows) score += cellCount[(cy + 1) * cols + cx]
+                if (cx + 1 < cols && cy + 1 < rows) score += cellCount[(cy + 1) * cols + (cx + 1)]
+                if (score > bestScore) {
+                    bestScore = score
+                    bestCx = cx
+                    bestCy = cy
+                }
+            }
+        }
+        if (bestScore < 6 || bestCx < 0) return null
+
+        var totalCnt = 0
+        var sumX = 0.0
+        var sumY = 0.0
+        for (dy in 0..1) {
+            for (dx in 0..1) {
+                val nx = bestCx + dx
+                val ny = bestCy + dy
+                if (nx < cols && ny < rows) {
+                    val idx = ny * cols + nx
+                    totalCnt += cellCount[idx]
+                    sumX += cellSumX[idx]
+                    sumY += cellSumY[idx]
+                }
+            }
+        }
+        if (totalCnt <= 0) return null
+        return PointF((sumX / totalCnt).toFloat(), (sumY / totalCnt).toFloat())
     }
 
     private fun handleFishingStep(frame: Bitmap, now: Long): Boolean {
         val w = frame.width
         val h = frame.height
         if (isFishingModalOpen(frame)) {
-            val target = detectFishCircleCenter(frame)
-            if (target != null && now - lastFishDragTime >= 150L) {
+            val target = detectSwimmingFishCenter(frame)
+            if (target != null && now - lastFishDragTime >= 160L) {
                 lastFishDragTime = now
-                val fromX = if (lastFishTargetX > 0f) lastFishTargetX else target.x
-                val fromY = if (lastFishTargetY > 0f) lastFishTargetY else target.y
                 lastFishTargetX = target.x
                 lastFishTargetY = target.y
-                onDrag(fromX, fromY, target.x, target.y, 175L)
-                onStatusChanged("🎣 Pescando... seguindo peixe (${target.x.toInt()},${target.y.toInt()})")
+                // v105: Clica diretamente em cima do peixe para centralizar a isca nele!
+                onTap(target.x, target.y, 45L)
+                onStatusChanged("🎣 Clicando no peixe (${target.x.toInt()},${target.y.toInt()})")
             }
             return true
         } else {
