@@ -397,6 +397,7 @@ class BestiaryEngine(
     private var lastSentPadY: Int = Int.MIN_VALUE
     private var lastSentPadZ: Int = Int.MIN_VALUE
     private var lastSentPadTime: Long = 0L
+    private var lastMoveAxisHorizontal: Boolean = false
 
     // v104: Módulo de Pesca Automática (clica na água -> acompanha o círculo branco do peixe até a barra verde fechar)
     @Volatile
@@ -1854,21 +1855,21 @@ class BestiaryEngine(
     }
 
     fun getTouchpadTarget(dir: String, screenW: Int, screenH: Int): PointF {
-        // v109: Centro real do D-Pad do Kakele Mobile em telas 20:9/16:9 é (0.164 * W, 0.779 * H).
-        // Se um valor antigo salvo estiver muito à esquerda (< 0.142 * W, que fazia "D" clicar na seta Esquerda!),
-        // usa automaticamente o centro seguro 0.164 * W.
-        val rawCx = if (touchpadCenter.x >= screenW * 0.142f && touchpadCenter.x <= screenW * 0.28f) {
+        // v113: Centro exato e blindado do D-Pad do Kakele Mobile (0.165 * W, 0.775 * H).
+        // Ignora qualquer valor corrompido salvo anteriormente fora da zona segura (0.148..0.195 * W, 0.72..0.82 * H)
+        // para que os toques NUNCA caiam fora do D-Pad na água/grama!
+        val rawCx = if (touchpadCenter.x >= screenW * 0.148f && touchpadCenter.x <= screenW * 0.195f) {
             touchpadCenter.x
         } else {
-            screenW * 0.164f
+            screenW * 0.165f
         }
-        val rawCy = if (touchpadCenter.y >= screenH * 0.65f && touchpadCenter.y <= screenH * 0.86f) {
+        val rawCy = if (touchpadCenter.y >= screenH * 0.720f && touchpadCenter.y <= screenH * 0.820f) {
             touchpadCenter.y
         } else {
-            screenH * 0.779f
+            screenH * 0.775f
         }
-        val offY = screenH * 0.106f
-        val offX = (screenH * 0.108f).coerceAtLeast(screenW * 0.046f)
+        val offY = screenH * 0.095f
+        val offX = (screenW * 0.044f).coerceAtMost(screenH * 0.100f)
         return when (dir) {
             "U" -> PointF(rawCx, (rawCy - offY).coerceAtLeast(10f))
             "D" -> PointF(rawCx, (rawCy + offY).coerceAtMost(screenH - 10f))
@@ -2999,33 +3000,7 @@ class BestiaryEngine(
         val rect = resolved.first
         val cur = resolved.second
 
-        // v109: Auto-correção em tempo real do D-Pad!
-        // Se o bot mandou D/U e o boneco andou na horizontal (ou mandou L/R e andou na vertical),
-        // ajusta touchpadCenter automaticamente e salva para acertar a seta exata na próxima!
-        if (lastSentPadDir.isNotEmpty() && lastSentPadX != Int.MIN_VALUE && (now - lastSentPadTime) in 80L..2200L && cur.z == lastSentPadZ) {
-            val mx = cur.x - lastSentPadX
-            val my = cur.y - lastSentPadY
-            var curCx = if (touchpadCenter.x >= frame.width * 0.142f && touchpadCenter.x <= frame.width * 0.28f) touchpadCenter.x else frame.width * 0.164f
-            var curCy = if (touchpadCenter.y >= frame.height * 0.65f && touchpadCenter.y <= frame.height * 0.86f) touchpadCenter.y else frame.height * 0.779f
-            var adjusted = false
-            if ((lastSentPadDir == "D" || lastSentPadDir == "U") && my == 0 && mx != 0) {
-                // Queria vertical mas andou horizontal -> centro estava deslocado em X!
-                curCx = (curCx + if (mx < 0) frame.width * 0.022f else -frame.width * 0.022f)
-                    .coerceIn(frame.width * 0.142f, frame.width * 0.26f)
-                adjusted = true
-            } else if ((lastSentPadDir == "L" || lastSentPadDir == "R") && mx == 0 && my != 0) {
-                // Queria horizontal mas andou vertical -> centro estava deslocado em Y!
-                curCy = (curCy + if (my < 0) frame.height * 0.032f else -frame.height * 0.032f)
-                    .coerceIn(frame.height * 0.66f, frame.height * 0.85f)
-                adjusted = true
-            }
-            if (adjusted) {
-                touchpadCenter = PointF(curCx, curCy)
-                onButtonRelocated("touchpadCenter", curCx, curCy)
-                onStatusChanged("Auto-ajuste D-Pad (${curCx.toInt()},${curCy.toInt()})")
-            }
-            lastSentPadDir = ""
-        }
+        // v113: Auto-ajuste destrutivo do D-Pad removido (ele deslocava o centro para fora do D-Pad em passos com lag!).
 
         // v112: Auto-calibragem de velocidade para personagens rápidos (lvl 500+ / Hur):
         // mede também passadas curtas (>= 80ms) e permite emaMsPerSqm descer até 48ms/SQM para nunca pular 2 tiles num passo de 1 SQM!
@@ -3248,12 +3223,12 @@ class BestiaryEngine(
             return
         }
 
-        // v112: Em empates diagonais (|dx| == |dy|), alterna o eixo em relação ao passo anterior
-        // (se acabou de andar L/R, agora anda U/D) para colar perfeitamente na trilha diagonal tanto na ida quanto na volta!
+        // v113: Em empates diagonais (|dx| == |dy|), alterna o eixo de verdade usando lastMoveAxisHorizontal
+        // (na v112 o lastSentPadDir era zerado antes e sempre escolhia horizontal!)
         val preferHorizontal = when {
             abs(dx) > abs(dy) -> true
             abs(dy) > abs(dx) -> false
-            else -> (lastSentPadDir != "L" && lastSentPadDir != "R")
+            else -> !lastMoveAxisHorizontal
         }
         val useSecondaryAxis = sameCoordHits >= 2
         val goHorizontal = if (useSecondaryAxis) !preferHorizontal else preferHorizontal
@@ -3338,6 +3313,7 @@ class BestiaryEngine(
         }
 
         // Registra o passo atual para auto-calibragem de velocidade (ms/SQM) e verificação do eixo do D-Pad
+        lastMoveAxisHorizontal = goHorizontal
         lastSentPadDir = dir
         lastSentPadX = cur.x
         lastSentPadY = cur.y
