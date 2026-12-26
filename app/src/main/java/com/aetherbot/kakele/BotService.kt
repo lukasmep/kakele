@@ -7,7 +7,10 @@ import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.res.Configuration
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.os.Build
+import android.os.Environment
 import android.provider.MediaStore
 import android.text.InputType
 import java.io.File
@@ -103,6 +106,8 @@ class BotService : AccessibilityService() {
     private var captureIntervalMs = 260L
     private var fishingCaptureIntervalMs = 110L
     private var fishingOkStreak = 0
+    private var waypointCaptureIntervalMs = 155L
+    private var waypointOkStreak = 0
 
     private var isMinimized = false
     private var isTranslucent = false
@@ -718,7 +723,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v113"
+            text = "⠿ v114"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1425,7 +1430,34 @@ class BotService : AccessibilityService() {
         }
     }
 
+    private fun parseValidHuntsJson(text: String?): JSONObject? {
+        if (text.isNullOrBlank()) return null
+        val trimmed = text.trim()
+        if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null
+        return try {
+            val obj = JSONObject(trimmed)
+            var validCount = 0
+            val it = obj.keys()
+            while (it.hasNext()) {
+                val k = it.next()
+                val arr = obj.optJSONArray(k)
+                if (arr != null && arr.length() > 0) {
+                    val first = arr.optJSONObject(0)
+                    if (first != null && (first.has("wx") || first.has("isGlobalCoord") || first.has("tpl"))) {
+                        validCount++
+                    }
+                }
+            }
+            if (validCount > 0) obj else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun exportHuntsToPhoneAction() {
+        if (savedHunts.length() == 0 && draftWaypoints.isNotEmpty()) {
+            saveCurrentHuntAction()
+        }
         if (savedHunts.length() == 0) {
             setStatusText("Nenhuma Hunt salva para exportar!")
             return
@@ -1434,37 +1466,58 @@ class BotService : AccessibilityService() {
         val fileName = "KakeleBot_Hunts.json"
         var savedWhere = ""
         try {
+            // 1) MediaStore.Downloads em subpasta própria (Downloads/KakeleBot/) para evitar conflito com arquivos antigos de outro APK
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val resolver = contentResolver
-                val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
-                val sel = "${MediaStore.Downloads.DISPLAY_NAME} = ?"
-                val args = arrayOf(fileName)
-                resolver.query(collection, arrayOf(MediaStore.Downloads._ID), sel, args, null)?.use { c ->
-                    while (c.moveToNext()) {
-                        val id = c.getLong(0)
-                        resolver.delete(ContentUris.withAppendedId(collection, id), null, null)
+                runCatching {
+                    val resolver = contentResolver
+                    val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                    val sel = "${MediaStore.Downloads.DISPLAY_NAME} LIKE ?"
+                    val args = arrayOf("KakeleBot_Hunts%.json")
+                    resolver.query(collection, arrayOf(MediaStore.Downloads._ID), sel, args, null)?.use { c ->
+                        while (c.moveToNext()) {
+                            runCatching { resolver.delete(ContentUris.withAppendedId(collection, c.getLong(0)), null, null) }
+                        }
                     }
-                }
-                val values = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                    put(MediaStore.Downloads.MIME_TYPE, "application/json")
-                    put(MediaStore.Downloads.IS_PENDING, 1)
-                }
-                val uri = resolver.insert(collection, values)
-                if (uri != null) {
-                    resolver.openOutputStream(uri)?.use { out ->
-                        out.write(jsonText.toByteArray(Charsets.UTF_8))
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                        put(MediaStore.Downloads.MIME_TYPE, "application/json")
+                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/KakeleBot")
+                        put(MediaStore.Downloads.IS_PENDING, 1)
                     }
-                    values.clear()
-                    values.put(MediaStore.Downloads.IS_PENDING, 0)
-                    resolver.update(uri, values, null, null)
-                    savedWhere = "Downloads/$fileName"
+                    val uri = resolver.insert(collection, values)
+                    if (uri != null) {
+                        resolver.openOutputStream(uri)?.use { out ->
+                            out.write(jsonText.toByteArray(Charsets.UTF_8))
+                        }
+                        values.clear()
+                        values.put(MediaStore.Downloads.IS_PENDING, 0)
+                        resolver.update(uri, values, null, null)
+                        savedWhere = "Downloads/KakeleBot"
+                    }
                 }
             }
-            val fallback = File(getExternalFilesDir(null), fileName)
-            fallback.writeText(jsonText, Charsets.UTF_8)
-            if (savedWhere.isEmpty()) savedWhere = fallback.name
-            setStatusText("💾 ${savedHunts.length()} Hunt(s) salvas em $savedWhere!")
+            // 2) Fallback direto em pastas públicas (funciona quando o sistema permite escrita direta)
+            runCatching {
+                @Suppress("DEPRECATION")
+                val dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                val kbDir = File(dlDir, "KakeleBot")
+                if (!kbDir.exists()) kbDir.mkdirs()
+                File(kbDir, fileName).writeText(jsonText, Charsets.UTF_8)
+                if (savedWhere.isEmpty()) savedWhere = "Downloads/KakeleBot"
+            }
+            // 3) Backups internos do app
+            runCatching { File(getExternalFilesDir(null), fileName).writeText(jsonText, Charsets.UTF_8) }
+            runCatching { File(filesDir, "KakeleBot_Hunts_backup.json").writeText(jsonText, Charsets.UTF_8) }
+            // 4) Copia também para a Área de Transferência (permite restaurar mesmo após desinstalar o APK no Android 15!)
+            var copied = false
+            runCatching {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("KakeleBot_Hunts", jsonText))
+                copied = true
+            }
+            if (savedWhere.isEmpty()) savedWhere = "App"
+            val clipHint = if (copied) " + Copiadas!" else "!"
+            setStatusText("💾 ${savedHunts.length()} Hunt(s) salvas ($savedWhere)$clipHint")
         } catch (e: Exception) {
             setStatusText("Erro ao salvar no celular: ${e.message}")
         }
@@ -1472,35 +1525,105 @@ class BotService : AccessibilityService() {
 
     private fun importHuntsFromPhoneAction() {
         val fileName = "KakeleBot_Hunts.json"
-        var raw: String? = null
+        var imported: JSONObject? = null
+        var loadedFrom = ""
         try {
+            // 1) MediaStore.Downloads buscando KakeleBot_Hunts*.json (inclui "(1).json" e subpasta KakeleBot/)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val resolver = contentResolver
-                val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
-                val sel = "${MediaStore.Downloads.DISPLAY_NAME} = ?"
-                val args = arrayOf(fileName)
-                resolver.query(collection, arrayOf(MediaStore.Downloads._ID), sel, args, "${MediaStore.Downloads.DATE_MODIFIED} DESC")?.use { c ->
-                    if (c.moveToFirst()) {
-                        val uri = ContentUris.withAppendedId(collection, c.getLong(0))
-                        raw = resolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                runCatching {
+                    val resolver = contentResolver
+                    val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                    val sel = "${MediaStore.Downloads.DISPLAY_NAME} LIKE ?"
+                    val args = arrayOf("KakeleBot_Hunts%.json")
+                    resolver.query(collection, arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.DISPLAY_NAME), sel, args, "${MediaStore.Downloads.DATE_MODIFIED} DESC")?.use { c ->
+                        while (c.moveToNext() && imported == null) {
+                            val uri = ContentUris.withAppendedId(collection, c.getLong(0))
+                            val txt = runCatching { resolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } }.getOrNull()
+                            val parsed = parseValidHuntsJson(txt)
+                            if (parsed != null) {
+                                imported = parsed
+                                loadedFrom = "Downloads/${c.getString(1)}"
+                            }
+                        }
                     }
                 }
             }
-            if (raw.isNullOrBlank()) {
-                val fallback = File(getExternalFilesDir(null), fileName)
-                if (fallback.exists()) raw = fallback.readText(Charsets.UTF_8)
+            // 2) MediaStore.Files (cobre Downloads, Documents e subpastas)
+            if (imported == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                runCatching {
+                    val resolver = contentResolver
+                    val collection = MediaStore.Files.getContentUri("external")
+                    val sel = "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE ?"
+                    val args = arrayOf("KakeleBot_Hunts%.json")
+                    resolver.query(collection, arrayOf(MediaStore.Files.FileColumns._ID, MediaStore.Files.FileColumns.DISPLAY_NAME), sel, args, "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC")?.use { c ->
+                        while (c.moveToNext() && imported == null) {
+                            val uri = ContentUris.withAppendedId(collection, c.getLong(0))
+                            val txt = runCatching { resolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } }.getOrNull()
+                            val parsed = parseValidHuntsJson(txt)
+                            if (parsed != null) {
+                                imported = parsed
+                                loadedFrom = c.getString(1) ?: "Celular"
+                            }
+                        }
+                    }
+                }
             }
-            if (raw.isNullOrBlank()) {
-                setStatusText("Arquivo $fileName não encontrado em Downloads!")
+            // 3) Caminhos diretos (Downloads, Downloads/KakeleBot, Documents, pasta do app) ordenados pelo mais recente
+            if (imported == null) {
+                @Suppress("DEPRECATION")
+                val dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                @Suppress("DEPRECATION")
+                val docDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+                val candidates = mutableListOf<File>()
+                runCatching {
+                    candidates.add(File(File(dlDir, "KakeleBot"), fileName))
+                    candidates.add(File(dlDir, fileName))
+                    dlDir.listFiles { f -> f.isFile && f.name.startsWith("KakeleBot_Hunts") && f.name.endsWith(".json") }?.let { candidates.addAll(it) }
+                    File(dlDir, "KakeleBot").listFiles { f -> f.isFile && f.name.startsWith("KakeleBot_Hunts") && f.name.endsWith(".json") }?.let { candidates.addAll(it) }
+                    candidates.add(File(File(docDir, "KakeleBot"), fileName))
+                    candidates.add(File(docDir, fileName))
+                }
+                getExternalFilesDir(null)?.let { candidates.add(File(it, fileName)) }
+                candidates.add(File(filesDir, "KakeleBot_Hunts_backup.json"))
+
+                val existing = candidates.filter { it.exists() && it.canRead() && it.length() > 2L }
+                    .distinctBy { it.absolutePath }
+                    .sortedByDescending { it.lastModified() }
+                for (f in existing) {
+                    val txt = runCatching { f.readText(Charsets.UTF_8) }.getOrNull()
+                    val parsed = parseValidHuntsJson(txt)
+                    if (parsed != null) {
+                        imported = parsed
+                        loadedFrom = f.name
+                        break
+                    }
+                }
+            }
+            // 4) Fallback garantido no Android 15 (Scoped Storage): lê JSON da Área de Transferência!
+            if (imported == null) {
+                runCatching {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    val clip = cm?.primaryClip
+                    if (clip != null && clip.itemCount > 0) {
+                        val txt = clip.getItemAt(0).coerceToText(this)?.toString()
+                        val parsed = parseValidHuntsJson(txt)
+                        if (parsed != null) {
+                            imported = parsed
+                            loadedFrom = "Área de Transferência"
+                        }
+                    }
+                }
+            }
+            if (imported == null) {
+                setStatusText("Android bloqueou arquivo antigo. Abra o JSON, copie o texto e toque Carregar!")
                 return
             }
-            val imported = JSONObject(raw!!)
             var count = 0
             var lastKey = ""
-            val keys = imported.keys()
+            val keys = imported!!.keys()
             while (keys.hasNext()) {
                 val k = keys.next()
-                val arr = imported.optJSONArray(k) ?: continue
+                val arr = imported!!.optJSONArray(k) ?: continue
                 savedHunts.put(k, arr)
                 lastKey = k
                 count++
@@ -1511,7 +1634,7 @@ class BotService : AccessibilityService() {
             }
             persistHunts()
             refreshHuntsSpinner(lastKey)
-            setStatusText("📂 $count Hunt(s) carregadas do celular!")
+            setStatusText("📂 $count Hunt(s) carregadas ($loadedFrom)!")
         } catch (e: Exception) {
             setStatusText("Erro ao carregar: ${e.message}")
         }
@@ -2964,6 +3087,13 @@ class BotService : AccessibilityService() {
                                                 fishingCaptureIntervalMs
                                             } else if (engine.isFishingEnabled) {
                                                 180L
+                                            } else if (engine.isWaypointsEnabled) {
+                                                waypointOkStreak++
+                                                if (waypointOkStreak >= 6 && waypointCaptureIntervalMs > 150L) {
+                                                    waypointCaptureIntervalMs = (waypointCaptureIntervalMs - 15L).coerceAtLeast(150L)
+                                                    waypointOkStreak = 0
+                                                }
+                                                waypointCaptureIntervalMs
                                             } else {
                                                 captureIntervalMs
                                             }
@@ -2987,6 +3117,9 @@ class BotService : AccessibilityService() {
                         if (engine.isFishingEnabled) {
                             fishingOkStreak = 0
                             fishingCaptureIntervalMs = (fishingCaptureIntervalMs + 45L).coerceAtMost(600L)
+                        } else if (engine.isWaypointsEnabled) {
+                            waypointOkStreak = 0
+                            waypointCaptureIntervalMs = (waypointCaptureIntervalMs + 40L).coerceAtMost(520L)
                         } else {
                             captureIntervalMs = (captureIntervalMs + 100L).coerceAtMost(1050L)
                         }
@@ -2994,6 +3127,8 @@ class BotService : AccessibilityService() {
                     if (isLoopActive && !isCalibrating && !engine.isPaused && isAnyFeatureActive()) {
                         val retryMs = if (engine.isFishingEnabled) {
                             fishingCaptureIntervalMs.coerceAtLeast(220L)
+                        } else if (engine.isWaypointsEnabled) {
+                            waypointCaptureIntervalMs.coerceAtLeast(240L)
                         } else {
                             captureIntervalMs.coerceAtLeast(450L)
                         }

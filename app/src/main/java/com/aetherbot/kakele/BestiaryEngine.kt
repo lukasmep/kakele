@@ -3051,14 +3051,14 @@ class BestiaryEngine(
             }
         }
 
-        val idx = currentWpIndex % n
+        var idx = currentWpIndex % n
         if (wpStartedAt == 0L) wpStartedAt = now
         if (wpTotalStartedAt == 0L) wpTotalStartedAt = now
 
-        val wp = activeWaypoints[idx]
-        val dx = wp.wx - cur.x.toFloat()
-        val dy = wp.wy - cur.y.toFloat()
-        val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+        var wp = activeWaypoints[idx]
+        var dx = wp.wx - cur.x.toFloat()
+        var dy = wp.wy - cur.y.toFloat()
+        var dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
 
         // Helper (v90): verifica se um waypoint é um ponto reto intermediário (mesmo eixo e mesmo sentido
         // entre o anterior e o próximo). Esquinas (90°), retornos/cantos (180°) e pontas retornam FALSE
@@ -3130,36 +3130,39 @@ class BestiaryEngine(
             }
         }
 
-        // 2b) v111: Chegada fiel em cada waypoint (sem pular curvas diagonais para dentro das árvores!)
+        // 2b) v114: Chegada SEM PAUSA! Ao alcançar um waypoint, avança imediatamente e já dispara
+        // o passo para o próximo WP no MESMO frame (elimina os 14 freios de 0.5s na rota!).
         val hasMultiZ = activeWaypoints.any { it.wz != activeWaypoints[0].wz }
-        val floorMatches = if (hasMultiZ) (wp.wz == cur.z) else (wp.wz == 0 || wp.wz == cur.z)
-        val isEndpointWp = (!isClosedLoopRoute()) && (idx == 0 || idx == n - 1)
-        val arrivalTol = when {
-            isStraightThrough(idx) -> 1.05f
-            isEndpointWp -> 0.55f
-            else -> 0.75f
-        }
-
-        if (dist <= arrivalTol && floorMatches) {
+        var floorMatches = if (hasMultiZ) (wp.wz == cur.z) else (wp.wz == 0 || wp.wz == cur.z)
+        var advancedHere = 0
+        while (advancedHere < 3) {
+            val isEndpointWp = (!isClosedLoopRoute()) && (idx == 0 || idx == n - 1)
+            val arrivalTol = when {
+                isStraightThrough(idx) -> 1.05f
+                isEndpointWp -> 0.55f
+                else -> 0.75f
+            }
+            if (!(dist <= arrivalTol && floorMatches)) break
             advanceWaypoint(now)
+            advancedHere++
             if (!routeValidated) {
                 routeVisitedCount++
                 if (routeVisitedCount >= n) {
                     if (routeCleanLap) {
                         routeValidated = true
-                        onStatusChanged("Rota validada ✓ Modo Rápido ⚡ (${cur.x},${cur.y})")
-                        nextWpReadyTime = now + 80L
-                        return
                     } else {
                         routeVisitedCount = 0
                         routeCleanLap = true
                     }
                 }
             }
-            nextWpReadyTime = now + 70L
-            val speedTag = if (routeValidated) "⚡" else "✓"
-            onStatusChanged("WP ${idx + 1}/$n $speedTag (${cur.x},${cur.y}) → WP ${currentWpIndex + 1} (${dirTag()})")
-            return
+            idx = currentWpIndex % n
+            wp = activeWaypoints[idx]
+            dx = wp.wx - cur.x.toFloat()
+            dy = wp.wy - cur.y.toFloat()
+            dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+            floorMatches = if (hasMultiZ) (wp.wz == cur.z) else (wp.wz == 0 || wp.wz == cur.z)
+            if (n <= 1) return
         }
 
         // Progresso real pela coordenada exata
@@ -3213,27 +3216,27 @@ class BestiaryEngine(
             sameCoordHits = 0
         }
 
-        // v111: Se travado 5+ vezes no mesmo tile, avança para o próximo WP (nunca volta para o mesmo WP preso na árvore!)
-        if (sameCoordHits >= 5 && n > 1) {
+        // v114: Só considera bloqueado após 6 tentativas paradas (evita pular WP por 1 toque curto!)
+        if (sameCoordHits >= 6 && n > 1) {
             routeCleanLap = false
             sameCoordHits = 0
             advanceWaypoint(now)
             onStatusChanged("WP ${idx + 1}/$n bloqueado → WP ${currentWpIndex + 1} (${dirTag()})")
-            nextWpReadyTime = now + 150L
+            nextWpReadyTime = now + 90L
             return
         }
 
-        // v113: Em empates diagonais (|dx| == |dy|), alterna o eixo de verdade usando lastMoveAxisHorizontal
-        // (na v112 o lastSentPadDir era zerado antes e sempre escolhia horizontal!)
+        // v113: Em empates diagonais (|dx| == |dy|), alterna o eixo usando lastMoveAxisHorizontal
         val preferHorizontal = when {
             abs(dx) > abs(dy) -> true
             abs(dy) > abs(dx) -> false
             else -> !lastMoveAxisHorizontal
         }
-        val useSecondaryAxis = sameCoordHits >= 2
+        // v114: Só desvia perpendicularmente a partir da 3ª tentativa parada (antes era na 2ª e desviava sem motivo!)
+        val useSecondaryAxis = sameCoordHits >= 3
         val goHorizontal = if (useSecondaryAxis) !preferHorizontal else preferHorizontal
-        // Na 4ª tentativa presa (canto fechado por árvores), tenta o lado oposto do eixo secundário para escapar!
-        val flipSecondary = (sameCoordHits == 4)
+        // Na 5ª tentativa presa (canto fechado por árvores), tenta o lado oposto do eixo secundário para escapar!
+        val flipSecondary = (sameCoordHits == 5)
 
         val dir = if (goHorizontal) {
             val baseRight = if (abs(dx) >= 0.5f) dx > 0f else (sameCoordHits % 2 == 0)
@@ -3281,35 +3284,35 @@ class BestiaryEngine(
             routeCleanLap = false
         }
 
-        // v112: Passo de 1 SQM preciso (55-88ms) para não pular 2 tiles em char rápido + escadinha diagonal fiel!
-        val maxSprintMs = if (isAutoAtkEnabled) 620L else 780L
+        // v114: Passo firme de 1 SQM (78-108ms + reforço se só virou no lugar) + espera curta para andar no ritmo real!
+        val sameTileBoostMs = if (!useSecondaryAxis && sameCoordHits in 1..2) 25L else 0L
+        val maxSprintMs = if (isAutoAtkEnabled) 640L else 820L
         val holdMs = if (useSecondaryAxis) {
-            85L
+            105L
         } else if (isDiagonalTarget) {
-            // Na diagonal, anda 1 SQM preciso por vez (ou ~1.5 SQM se axisDist >= 3) para nunca sair da linha gravada!
             if (axisDist >= 3.0f) {
-                (emaMsPerSqm * 0.85f).toLong().coerceIn(85L, 145L)
+                (emaMsPerSqm * 1.00f).toLong().coerceIn(105L, 160L)
             } else {
-                (emaMsPerSqm * 0.56f).toLong().coerceIn(55L, 88L)
+                ((emaMsPerSqm * 0.78f).toLong().coerceIn(78L, 108L) + sameTileBoostMs).coerceAtMost(135L)
             }
         } else when {
             effectiveDist >= 3.0f -> {
                 val targetSqms = (effectiveDist - 1.0f).coerceIn(1.5f, 4.5f)
-                (targetSqms * emaMsPerSqm * 0.82f).toLong().coerceIn(145L, maxSprintMs)
+                (targetSqms * emaMsPerSqm * 0.85f).toLong().coerceIn(155L, maxSprintMs)
             }
             effectiveDist >= 1.5f -> {
-                (emaMsPerSqm * 0.85f).toLong().coerceIn(85L, 155L)
+                (emaMsPerSqm * 1.05f).toLong().coerceIn(110L, 165L)
             }
             else -> {
-                (emaMsPerSqm * 0.56f).toLong().coerceIn(55L, 88L)
+                ((emaMsPerSqm * 0.78f).toLong().coerceIn(78L, 108L) + sameTileBoostMs).coerceAtMost(135L)
             }
         }
         val waitMs = if (useSecondaryAxis) {
-            holdMs + 185L
+            holdMs + 100L
         } else when {
-            effectiveDist >= 3.0f -> holdMs + 150L
-            effectiveDist >= 1.5f -> holdMs + 170L
-            else -> holdMs + 190L
+            effectiveDist >= 3.0f -> holdMs + 55L
+            effectiveDist >= 1.5f -> holdMs + 70L
+            else -> holdMs + 85L
         }
 
         // Registra o passo atual para auto-calibragem de velocidade (ms/SQM) e verificação do eixo do D-Pad
