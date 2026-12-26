@@ -725,7 +725,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v116"
+            text = "⠿ v117"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1548,11 +1548,11 @@ class BotService : AccessibilityService() {
             return false
         }
         persistHunts()
-        refreshHuntsSpinner(lastKey)
+        refreshHuntsSpinner(lastKey, loadIntoDraft = true)
         pasteJsonBox?.visibility = View.GONE
         pasteJsonEdit?.setText("")
         setHudFocusable(false)
-        setStatusText("📂 $count Hunt(s) carregadas ($loadedFrom)!")
+        setStatusText("📂 $count Hunt(s) carregadas ($loadedFrom) — "$lastKey" pronta!")
         return true
     }
 
@@ -1690,7 +1690,8 @@ class BotService : AccessibilityService() {
         sp.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 (view as? TextView)?.apply { setTextColor(Color.WHITE); textSize = 11f }
-                if (suppressSpinnerEvent || position == lastSelectedSpinnerPos) return
+                if (suppressSpinnerEvent) return
+                if (position == lastSelectedSpinnerPos && (position == 0 || draftWaypoints.isNotEmpty())) return
                 lastSelectedSpinnerPos = position
                 onSelectHuntIndex(position)
             }
@@ -2140,7 +2141,7 @@ class BotService : AccessibilityService() {
         return list
     }
 
-    private fun refreshHuntsSpinner(selectedName: String) {
+    private fun refreshHuntsSpinner(selectedName: String, loadIntoDraft: Boolean = false) {
         val sp = huntSpinner ?: return
         val keys = huntKeysList()
         val display = mutableListOf("-- Nova Hunt --")
@@ -2162,6 +2163,9 @@ class BotService : AccessibilityService() {
         val selIdx = (if (selectedName.isNotEmpty()) keys.indexOf(selectedName) + 1 else 0).coerceAtLeast(0)
         lastSelectedSpinnerPos = selIdx
         sp.setSelection(selIdx, false)
+        if (loadIntoDraft && selIdx > 0) {
+            onSelectHuntIndex(selIdx)
+        }
         mainHandler.postDelayed({ suppressSpinnerEvent = false }, 250L)
     }
 
@@ -2384,6 +2388,12 @@ class BotService : AccessibilityService() {
         }
         val next = !engine.isWaypointsEnabled
         if (next) {
+            if (draftWaypoints.isEmpty()) {
+                val spPos = huntSpinner?.selectedItemPosition ?: 0
+                if (spPos > 0) {
+                    onSelectHuntIndex(spPos)
+                }
+            }
             if (draftWaypoints.isEmpty()) {
                 setStatusText("Selecione ou crie uma Hunt!")
                 return

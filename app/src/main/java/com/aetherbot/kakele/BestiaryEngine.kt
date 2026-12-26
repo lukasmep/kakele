@@ -3155,7 +3155,7 @@ class BestiaryEngine(
             val arrivalTol = when {
                 isStraightThrough(idx) -> 1.05f
                 isEndpointWp -> 0.55f
-                else -> 0.75f
+                else -> 0.60f
             }
             if (!(dist <= arrivalTol && floorMatches)) break
             advanceWaypoint(now)
@@ -3352,24 +3352,26 @@ class BestiaryEngine(
         // - Diagonal 45° / 1 SQM: passo firme de 1 SQM + espera equilibrada (115-135ms) para fluidez sem atraso!
         val otherAxisDist = if (goHorizontal) abs(dy) else abs(dx)
         val isShallowDiag = isDiagonalTarget && axisDist >= 3.0f && otherAxisDist <= 1.5f
-        val sameTileBoostMs = if (!useSecondaryAxis && sameCoordHits in 1..2 && stuckOnTileMs >= 450L) 22L else 0L
+        // v117: Passo de 1 SQM firme (92-118ms) + reforço imediato (+24ms) se ficar parado no mesmo tile,
+        // eliminando as pausas de 1-2s antes de virar nas pontas (ex.: 118->119 e 101->100)!
+        val sameTileBoostMs = if (!useSecondaryAxis && sameCoordHits in 1..2) 24L else 0L
         val maxSprintMs = if (isAutoAtkEnabled) 640L else 820L
         val holdMs = if (useSecondaryAxis) {
-            105L
+            110L
         } else if (isShallowDiag) {
             (emaMsPerSqm * 0.95f).toLong().coerceIn(105L, 155L)
         } else if (isDiagonalTarget) {
-            ((emaMsPerSqm * 0.78f).toLong().coerceIn(78L, 108L) + sameTileBoostMs).coerceAtMost(132L)
+            ((emaMsPerSqm * 0.85f).toLong().coerceIn(92L, 118L) + sameTileBoostMs).coerceAtMost(142L)
         } else when {
             effectiveDist >= 3.0f -> {
                 val targetSqms = (effectiveDist - 1.0f).coerceIn(1.5f, 4.5f)
                 (targetSqms * emaMsPerSqm * 0.85f).toLong().coerceIn(155L, maxSprintMs)
             }
             effectiveDist >= 1.5f -> {
-                (emaMsPerSqm * 1.00f).toLong().coerceIn(105L, 160L)
+                (emaMsPerSqm * 1.00f).toLong().coerceIn(108L, 160L)
             }
             else -> {
-                ((emaMsPerSqm * 0.78f).toLong().coerceIn(78L, 108L) + sameTileBoostMs).coerceAtMost(132L)
+                ((emaMsPerSqm * 0.85f).toLong().coerceIn(92L, 118L) + sameTileBoostMs).coerceAtMost(142L)
             }
         }
         val waitMs = if (useSecondaryAxis) {
