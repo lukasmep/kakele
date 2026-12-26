@@ -101,7 +101,7 @@ class BotService : AccessibilityService() {
     private var isLoopActive = false
     private var nextAvailableTapTime = 0L
     private var captureIntervalMs = 260L
-    private var fishingCaptureIntervalMs = 140L
+    private var fishingCaptureIntervalMs = 110L
     private var fishingOkStreak = 0
 
     private var isMinimized = false
@@ -718,7 +718,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v111"
+            text = "⠿ v112"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -2957,8 +2957,8 @@ class BotService : AccessibilityService() {
                                         if (isLoopActive && !isCalibrating && !engine.isPaused && isAnyFeatureActive()) {
                                             val delayMs = if (engine.isFishingEnabled && engine.isFishingModalActive) {
                                                 fishingOkStreak++
-                                                if (fishingOkStreak >= 4 && fishingCaptureIntervalMs > 130L) {
-                                                    fishingCaptureIntervalMs = (fishingCaptureIntervalMs - 15L).coerceAtLeast(130L)
+                                                if (fishingOkStreak >= 4 && fishingCaptureIntervalMs > 110L) {
+                                                    fishingCaptureIntervalMs = (fishingCaptureIntervalMs - 15L).coerceAtLeast(110L)
                                                     fishingOkStreak = 0
                                                 }
                                                 fishingCaptureIntervalMs

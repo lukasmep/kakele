@@ -887,7 +887,7 @@ class BestiaryEngine(
         routeValidated = false
         routeVisitedCount = 0
         routeCleanLap = true
-        emaMsPerSqm = 135f
+        emaMsPerSqm = 105f
         lastStrideHoldMs = 0L
         lastStrideCoordX = Int.MIN_VALUE
         lastStrideCoordY = Int.MIN_VALUE
@@ -3027,12 +3027,13 @@ class BestiaryEngine(
             lastSentPadDir = ""
         }
 
-        // Auto-calibragem de velocidade (v89): mede ms por SQM real do personagem (com ou sem Hur/Montaria)
-        if (lastStrideHoldMs >= 140L && (now - lastStrideTime) < 3500L && lastStrideCoordX != Int.MIN_VALUE) {
+        // v112: Auto-calibragem de velocidade para personagens rápidos (lvl 500+ / Hur):
+        // mede também passadas curtas (>= 80ms) e permite emaMsPerSqm descer até 48ms/SQM para nunca pular 2 tiles num passo de 1 SQM!
+        if (lastStrideHoldMs >= 80L && (now - lastStrideTime) < 3000L && lastStrideCoordX != Int.MIN_VALUE) {
             val moved = if (lastStrideHorizontal) abs(cur.x - lastStrideCoordX) else abs(cur.y - lastStrideCoordY)
             val drift = if (lastStrideHorizontal) abs(cur.y - lastStrideCoordY) else abs(cur.x - lastStrideCoordX)
             if (moved >= 2 && drift == 0) {
-                val sample = (lastStrideHoldMs.toFloat() / moved.toFloat()).coerceIn(75f, 340f)
+                val sample = (lastStrideHoldMs.toFloat() / moved.toFloat()).coerceIn(48f, 260f)
                 emaMsPerSqm = emaMsPerSqm * 0.65f + sample * 0.35f
             }
             lastStrideHoldMs = 0L
@@ -3247,7 +3248,13 @@ class BestiaryEngine(
             return
         }
 
-        val preferHorizontal = abs(dx) >= abs(dy)
+        // v112: Em empates diagonais (|dx| == |dy|), alterna o eixo em relação ao passo anterior
+        // (se acabou de andar L/R, agora anda U/D) para colar perfeitamente na trilha diagonal tanto na ida quanto na volta!
+        val preferHorizontal = when {
+            abs(dx) > abs(dy) -> true
+            abs(dy) > abs(dx) -> false
+            else -> (lastSentPadDir != "L" && lastSentPadDir != "R")
+        }
         val useSecondaryAxis = sameCoordHits >= 2
         val goHorizontal = if (useSecondaryAxis) !preferHorizontal else preferHorizontal
         // Na 4ª tentativa presa (canto fechado por árvores), tenta o lado oposto do eixo secundário para escapar!
@@ -3299,27 +3306,27 @@ class BestiaryEngine(
             routeCleanLap = false
         }
 
-        // v111: Escadinha diagonal fiel (1-2 SQMs alternando X e Y quando dx!=0 e dy!=0) + sprint real nas retas puras!
-        val maxSprintMs = if (isAutoAtkEnabled) 680L else 850L
+        // v112: Passo de 1 SQM preciso (55-88ms) para não pular 2 tiles em char rápido + escadinha diagonal fiel!
+        val maxSprintMs = if (isAutoAtkEnabled) 620L else 780L
         val holdMs = if (useSecondaryAxis) {
-            115L
+            85L
         } else if (isDiagonalTarget) {
-            // Na diagonal, anda no máximo 1-2 SQMs no eixo maior para alternar X/Y colado na linha gravada!
-            if (axisDist >= 2.5f) {
-                (emaMsPerSqm * 0.95f).toLong().coerceIn(105L, 175L)
+            // Na diagonal, anda 1 SQM preciso por vez (ou ~1.5 SQM se axisDist >= 3) para nunca sair da linha gravada!
+            if (axisDist >= 3.0f) {
+                (emaMsPerSqm * 0.85f).toLong().coerceIn(85L, 145L)
             } else {
-                (emaMsPerSqm * 0.68f).toLong().coerceIn(82L, 125L)
+                (emaMsPerSqm * 0.56f).toLong().coerceIn(55L, 88L)
             }
         } else when {
             effectiveDist >= 3.0f -> {
-                val targetSqms = (effectiveDist - 1.0f).coerceIn(1.5f, 5.0f)
-                (targetSqms * emaMsPerSqm * 0.88f).toLong().coerceIn(175L, maxSprintMs)
+                val targetSqms = (effectiveDist - 1.0f).coerceIn(1.5f, 4.5f)
+                (targetSqms * emaMsPerSqm * 0.82f).toLong().coerceIn(145L, maxSprintMs)
             }
             effectiveDist >= 1.5f -> {
-                (emaMsPerSqm * 0.95f).toLong().coerceIn(105L, 195L)
+                (emaMsPerSqm * 0.85f).toLong().coerceIn(85L, 155L)
             }
             else -> {
-                (emaMsPerSqm * 0.68f).toLong().coerceIn(82L, 125L)
+                (emaMsPerSqm * 0.56f).toLong().coerceIn(55L, 88L)
             }
         }
         val waitMs = if (useSecondaryAxis) {
@@ -3337,7 +3344,7 @@ class BestiaryEngine(
         lastSentPadZ = cur.z
         lastSentPadTime = now
 
-        if (!useSecondaryAxis && holdMs >= 140L) {
+        if (!useSecondaryAxis && holdMs >= 80L) {
             lastStrideHoldMs = holdMs
             lastStrideCoordX = cur.x
             lastStrideCoordY = cur.y
@@ -4857,14 +4864,15 @@ class BestiaryEngine(
                     // Ignora folhagem verde animada das algas nos cantos
                     if (g > r + 15 && g > b + 6) continue
 
-                    // Ignora o círculo tracejado branco e a minhoca rosa (mantendo o peixe dentro do círculo visível!)
+                    // v112: Mascara o anel tracejado branco, a minhoca rosa E o contorno escuro da minhoca
+                    // (evita que a minhoca fique perseguindo a própria sombra na água!)
                     if (wormGx >= 0f) {
                         val distW = hypot((gx.toFloat() - wormGx).toDouble(), (gy.toFloat() - wormGy).toDouble()).toFloat()
                         if (distW <= 10.5f) {
-                            val isWhiteRing = (r >= 185 && g >= 185 && b >= 185) ||
-                                (distW >= 4.0f && r >= 150 && g >= 155 && b >= 155)
-                            val isPinkWorm = (distW <= 5.8f && r > b + 12 && r >= 115)
-                            if (isWhiteRing || isPinkWorm) continue
+                            val isWhiteRing = (r >= 180 && g >= 180 && b >= 180) ||
+                                (distW >= 4.2f && r >= 145 && g >= 150 && b >= 150 && abs(r - b) <= 45)
+                            val isWormBody = (distW <= 4.2f && (r > b + 6 || (r <= 85 && g <= 85 && b <= 95)))
+                            if (isWhiteRing || isWormBody) continue
                         }
                     }
 
@@ -4879,32 +4887,24 @@ class BestiaryEngine(
                     val nbG = (Color.green(pU) + Color.green(pD) + Color.green(pL) + Color.green(pR)) / 4
                     val nbB = (Color.blue(pU) + Color.blue(pD) + Color.blue(pL) + Color.blue(pR)) / 4
                     val localContrast = abs(r - nbR) + abs(g - nbG) + abs(b - nbB)
-                    if (localContrast <= 25) continue
+                    if (localContrast <= 26) continue
 
-                    // Menor diferença contra os slots de fundo (com fallback para hits>=1 para zero pontos cegos!)
+                    // v112: Só pontua contra slots CONFIRMADOS (hits >= minHitsReq), evitando falso positivo de 1 frame
                     val ns = fishBgN[idx]
                     val base = idx * slots
                     var minDiff = 9999
                     var hasRef = false
-                    var fallbackDiff = 9999
-                    var hasFallback = false
                     for (s in 0 until ns) {
-                        val d = abs(r - fishBgR[base + s]) + abs(g - fishBgG[base + s]) + abs(b - fishBgB[base + s])
-                        if (fishBgHits[base + s] >= minHitsReq) {
-                            hasRef = true
-                            if (d < minDiff) minDiff = d
-                        } else if (fishBgHits[base + s] >= 1) {
-                            hasFallback = true
-                            if (d < fallbackDiff) fallbackDiff = d
-                        }
-                    }
-                    if (!hasRef && hasFallback) {
+                        if (fishBgHits[base + s] < minHitsReq) continue
                         hasRef = true
-                        minDiff = fallbackDiff
+                        val d = abs(r - fishBgR[base + s]) + abs(g - fishBgG[base + s]) + abs(b - fishBgB[base + s])
+                        if (d < minDiff) minDiff = d
                     }
 
                     if (hasRef && minDiff > 48) {
-                        scores[idx] = minDiff.toFloat()
+                        // Suaviza cantos inferiores das algas animadas (ainda permite pegar peixe lá se for forte)
+                        val isSeaweedCorner = (gy >= gh * 0.58f) && (gx <= gw * 0.22f || gx >= gw * 0.78f)
+                        scores[idx] = if (isSeaweedCorner) minDiff.toFloat() * 0.55f else minDiff.toFloat()
                     }
                 }
             }
@@ -4927,8 +4927,8 @@ class BestiaryEngine(
                     }
                     if (sum > 0f && hasRecentFish) {
                         val distPrev = hypot((cx.toFloat() - lastFishGridX).toDouble(), (cy.toFloat() - lastFishGridY).toDouble()).toFloat()
-                        if (distPrev <= 16.0f) {
-                            sum *= 1.35f
+                        if (distPrev <= 14.0f) {
+                            sum *= 1.15f
                         }
                     }
                     if (sum > bestVal) {
@@ -4950,9 +4950,19 @@ class BestiaryEngine(
             val fyDiff = if (detectedOk) (gy - bestGy).toFloat() else 999f
             val fy2 = fyDiff * fyDiff
             for (gx in 0 until gw) {
+                val idxCheck = rowOff + gx
+                val pCheck = curr[idxCheck]
+                val rC = Color.red(pCheck)
+                val gC = Color.green(pCheck)
+                val bC = Color.blue(pCheck)
                 if (wormGx >= 0f) {
                     val wxDiff = gx.toFloat() - wormGx
-                    if (wxDiff * wxDiff + wy2 <= 121.0f) continue
+                    val d2 = wxDiff * wxDiff + wy2
+                    // Só pula aprendizado nos pixels do anel branco / minhoca, mantendo o aprendizado das algas ao redor!
+                    if (d2 <= 110.0f) {
+                        val isRingOrWorm = (rC >= 165 && gC >= 165 && bC >= 165) || (d2 <= 25.0f && rC > bC + 8)
+                        if (isRingOrWorm) continue
+                    }
                 }
                 if (detectedOk) {
                     val fxDiff = (gx - bestGx).toFloat()
@@ -5052,12 +5062,12 @@ class BestiaryEngine(
             var clickY = -1f
 
             if (detected != null) {
-                // Antecipação de velocidade (40%) para manter a minhoca centrada mesmo quando o peixe acelera!
+                // v112: Antecipação moderada (20%) para manter a minhoca em cima do peixe sem passar dele nas curvas!
                 if (lastFishTargetX > 0f && now - lastFishSeenTime < 900L) {
-                    val vx = (detected.x - lastFishTargetX).coerceIn(-75f, 75f)
-                    val vy = (detected.y - lastFishTargetY).coerceIn(-75f, 75f)
-                    clickX = (detected.x + vx * 0.40f).coerceIn((box.left + 8).toFloat(), (box.right - 8).toFloat())
-                    clickY = (detected.y + vy * 0.40f).coerceIn((box.top + 8).toFloat(), (box.bottom - 8).toFloat())
+                    val vx = (detected.x - lastFishTargetX).coerceIn(-55f, 55f)
+                    val vy = (detected.y - lastFishTargetY).coerceIn(-55f, 55f)
+                    clickX = (detected.x + vx * 0.20f).coerceIn((box.left + 8).toFloat(), (box.right - 8).toFloat())
+                    clickY = (detected.y + vy * 0.20f).coerceIn((box.top + 8).toFloat(), (box.bottom - 8).toFloat())
                 } else {
                     clickX = detected.x
                     clickY = detected.y
