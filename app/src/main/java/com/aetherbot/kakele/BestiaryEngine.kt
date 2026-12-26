@@ -399,12 +399,16 @@ class BestiaryEngine(
     private var lastFishDragTime: Long = 0L
     private var lastFishTargetX: Float = -1f
     private var lastFishTargetY: Float = -1f
+    private var lastFishSeenTime: Long = 0L
+    private var lastFishBoxLeft: Int = -1
+    private val fishRing = ArrayList<IntArray>()
 
     fun setStartWaypoint(index: Int, direction: Int) {
         manualStartWpIndex = index
         manualStartWpDir = if (direction >= 0) 1 else -1
         if (activeWaypoints.isNotEmpty() && index in activeWaypoints.indices) {
-            gotoWaypoint(index, manualStartWpDir, System.currentTimeMillis())
+            wpInitialized = true
+            gotoWaypoint(index, manualStartWpDir, System.currentTimeMillis(), fromIdx = index)
         }
     }
 
@@ -847,7 +851,7 @@ class BestiaryEngine(
         prevOdomGrid = null
         prevOdomFull12 = null
         hasLivePos = false
-        wpDirection = 1
+        wpDirection = if (manualStartWpIndex >= 0) manualStartWpDir else 1
         wpBestDistTiles = Float.MAX_VALUE
         wpTotalStartedAt = wpStartedAt
         routeValidated = false
@@ -1656,13 +1660,51 @@ class BestiaryEngine(
         val now = System.currentTimeMillis()
         val prev = lastValidCoord
 
-        // Trava contra saltos absurdos mesmo durante a gravação (ex.: pular de 205,176 para 1,201)
+        // v107 (portado da v2.1 do PC): Repara dígito inicial perdido/sobrando no OCR (ex.: 101 lido como 10 ou 01)
+        fun repairAxisDigit(v: Int, ref: Int, maxStep: Int): Int {
+            if (abs(v - ref) <= maxStep) return v
+            val rs = ref.toString()
+            val vs = v.toString()
+            if (vs.length < rs.length) {
+                val cand = (rs.substring(0, rs.length - vs.length) + vs).toIntOrNull()
+                if (cand != null && abs(cand - ref) <= maxStep) return cand
+                // Também testa dígito final perdido (ex.: 101 lido como 10)
+                val candTail = (vs + rs.substring(vs.length)).toIntOrNull()
+                if (candTail != null && abs(candTail - ref) <= maxStep) return candTail
+            } else if (vs.length > rs.length) {
+                val cand = vs.substring(vs.length - rs.length).toIntOrNull()
+                if (cand != null && abs(cand - ref) <= maxStep) return cand
+            }
+            return v
+        }
+
+        var fixed = parsed!!
+        if (prev != null && now - lastValidCoordTime < 10000L) {
+            var fx = fixed.x
+            var fy = fixed.y
+            var fz = fixed.z
+            if (fz == prev.z) {
+                fx = repairAxisDigit(fx, prev.x, 8)
+                fy = repairAxisDigit(fy, prev.y, 8)
+            } else if (applyTemporalFilter && activeWaypoints.isNotEmpty()) {
+                // v107: Se o OCR leu um andar Z que nem existe na rota (ex.: 1 lido como 7 no fundo escuro da cave),
+                // mas (x, y) está colado na última posição válida, mantém o andar atual prev.z!
+                val zExistsInRoute = activeWaypoints.any { it.wz == fz }
+                if (!zExistsInRoute && abs(fx - prev.x) <= 3 && abs(fy - prev.y) <= 3) {
+                    fz = prev.z
+                }
+            }
+            fixed = WorldCoord(fx, fy, fz)
+        }
+        parsed = fixed
+
+        // Trava rigorosa contra saltos absurdos durante a gravação (bloqueia 101 -> 10 ou 46!)
         if (!applyTemporalFilter) {
             if (prev != null && now - lastValidCoordTime < 12000L && prev.z == parsed.z) {
                 val jump = hypot((parsed.x - prev.x).toDouble(), (parsed.y - prev.y).toDouble())
-                if (jump > 30.0) {
+                if (jump > 10.0) {
                     val pend = pendingGlitchCoord
-                    if (pend != null && hypot((parsed.x - pend.x).toDouble(), (parsed.y - pend.y).toDouble()) <= 4.0) {
+                    if (pend != null && hypot((parsed.x - pend.x).toDouble(), (parsed.y - pend.y).toDouble()) <= 3.0) {
                         lastValidCoord = parsed
                         lastValidCoordTime = now
                         pendingGlitchCoord = null
@@ -1679,8 +1721,7 @@ class BestiaryEngine(
             return parsed
         }
 
-        // Trava anti-lixo global (v87): se há uma rota ativa, rejeita leituras absurdas (ex.: (2,7) quando a rota é em ~204,170)
-        // antes que contaminem lastValidCoord e bloqueiem a coordenada real com chk:!
+        // Trava anti-lixo global (v107): rejeita leituras absurdas a > 45 tiles da rota inteira
         if (activeWaypoints.isNotEmpty()) {
             var minRouteDist = Double.MAX_VALUE
             for (wp in activeWaypoints) {
@@ -1689,7 +1730,7 @@ class BestiaryEngine(
                     if (d < minRouteDist) minRouteDist = d
                 }
             }
-            if (minRouteDist < Double.MAX_VALUE && minRouteDist > 60.0) {
+            if (minRouteDist < Double.MAX_VALUE && minRouteDist > 45.0) {
                 lastOcrRawDebug = "out:${parsed.x},${parsed.y}"
                 return null
             }
@@ -2904,28 +2945,39 @@ class BestiaryEngine(
 
         fun dirTag(): String = if (wpDirection >= 0) "▶" else "◀"
 
-        // 1) Inicialização: começa no waypoint mais próximo de (cur.x, cur.y) no mesmo andar
+        // 1) Inicialização (v107): respeita o Waypoint inicial escolhido manualmente (#1 ▶ ou Fim ◀)!
         if (!wpInitialized) {
             wpInitialized = true
-            var nearIdx = 0
-            var nearDist = Float.MAX_VALUE
-            for (i in activeWaypoints.indices) {
-                val wp = activeWaypoints[i]
-                val floorPenalty = if (wp.wz != cur.z) 500f else 0f
-                val d = hypot((wp.wx - cur.x).toDouble(), (wp.wy - cur.y).toDouble()).toFloat() + floorPenalty
-                if (d < nearDist) {
-                    nearDist = d
-                    nearIdx = i
-                }
-            }
-            val initDir = if (waypointPingPong && n > 1 && nearIdx == n - 1) -1 else 1
-            if (nearDist <= 0.5f && n > 1) {
-                val s = stepIndex(nearIdx, initDir)
-                gotoWaypoint(s.first, s.second, now, fromIdx = nearIdx)
+            if (manualStartWpIndex in activeWaypoints.indices) {
+                gotoWaypoint(manualStartWpIndex, manualStartWpDir, now, fromIdx = manualStartWpIndex)
+                onStatusChanged("Início manual → WP ${currentWpIndex + 1}/$n (${dirTag()})")
             } else {
-                gotoWaypoint(nearIdx, initDir, now, fromIdx = nearIdx)
+                var nearIdx = 0
+                var nearDist = Float.MAX_VALUE
+                for (i in activeWaypoints.indices) {
+                    val wp = activeWaypoints[i]
+                    val floorPenalty = if (wp.wz != cur.z) 500f else 0f
+                    val d = hypot((wp.wx - cur.x).toDouble(), (wp.wy - cur.y).toDouble()).toFloat() + floorPenalty
+                    if (d < nearDist) {
+                        nearDist = d
+                        nearIdx = i
+                    }
+                }
+                val initDir = if (isClosedLoopRoute()) {
+                    1
+                } else if (waypointPingPong && n > 1 && nearIdx == n - 1) {
+                    -1
+                } else {
+                    1
+                }
+                if (nearDist <= 0.5f && n > 1) {
+                    val s = stepIndex(nearIdx, initDir)
+                    gotoWaypoint(s.first, s.second, now, fromIdx = nearIdx)
+                } else {
+                    gotoWaypoint(nearIdx, initDir, now, fromIdx = nearIdx)
+                }
+                onStatusChanged("Mapa (${cur.x},${cur.y}) → WP ${currentWpIndex + 1}/$n (${dirTag()})")
             }
-            onStatusChanged("Mapa (${cur.x},${cur.y}) → WP ${currentWpIndex + 1}/$n (${dirTag()})")
         }
 
         val idx = currentWpIndex % n
@@ -3011,12 +3063,7 @@ class BestiaryEngine(
         // Exige o mesmo andar Z quando a rota tem múltiplos andares (evita marcar WP em cima da escada no andar errado).
         val hasMultiZ = activeWaypoints.any { it.wz != activeWaypoints[0].wz }
         val floorMatches = if (hasMultiZ) (wp.wz == cur.z) else (wp.wz == 0 || wp.wz == cur.z)
-        val isEndpointWp = (!isClosedLoopRoute()) && (idx == 0 || idx == n - 1)
-        val arrivalTol = when {
-            isStraightThrough(idx) -> 1.15f
-            !isEndpointWp -> 0.85f
-            else -> 0.70f
-        }
+        val arrivalTol = if (isStraightThrough(idx)) 1.05f else 0.55f
         if (dist <= arrivalTol && floorMatches) {
             advanceWaypoint(now)
             if (!routeValidated) {
@@ -3090,43 +3137,59 @@ class BestiaryEngine(
             sameCoordHits = 0
         }
 
-        // v101: Se travado 6+ vezes no mesmo tile (mesa/parede/árvore em qualquer bioma), avança/inverte sem travar infinito
-        if (sameCoordHits >= 6 && n > 1) {
+        // v107: Se travado 5+ vezes no mesmo tile: se colado no WP avança 1, senão re-sincroniza no WP mais próximo
+        if (sameCoordHits >= 5 && n > 1) {
             routeCleanLap = false
-            advanceWaypoint(now)
+            sameCoordHits = 0
+            if (dist <= 1.85f && floorMatches) {
+                advanceWaypoint(now)
+                onStatusChanged("WP ${idx + 1}/$n bloqueado → WP ${currentWpIndex + 1}")
+            } else {
+                var bestIdx = -1
+                var bestD = Float.MAX_VALUE
+                for (i in activeWaypoints.indices) {
+                    val w = activeWaypoints[i]
+                    if (hasMultiZ && w.wz != cur.z) continue
+                    val d = hypot((w.wx - cur.x).toDouble(), (w.wy - cur.y).toDouble()).toFloat()
+                    if (d < bestD) { bestD = d; bestIdx = i }
+                }
+                if (bestIdx >= 0 && bestIdx != idx) {
+                    gotoWaypoint(bestIdx, wpDirection, now)
+                    onStatusChanged("Re-sincronizado → WP ${bestIdx + 1}/$n (${dirTag()})")
+                } else {
+                    advanceWaypoint(now)
+                    onStatusChanged("WP ${idx + 1}/$n bloqueado → WP ${currentWpIndex + 1}")
+                }
+            }
             nextWpReadyTime = now + 150L
-            onStatusChanged("WP ${idx + 1}/$n bloqueado → WP ${currentWpIndex + 1}")
             return
         }
 
         val preferHorizontal = abs(dx) >= abs(dy)
-        val tryUnstuck = sameCoordHits >= 2
-        val goHorizontal = if (tryUnstuck) !preferHorizontal else preferHorizontal
-        val useSecondaryAxis = tryUnstuck
-        val flipUnstuck = sameCoordHits >= 4
+        val useSecondaryAxis = sameCoordHits >= 2
+        val goHorizontal = if (useSecondaryAxis) !preferHorizontal else preferHorizontal
 
+        // v107: Sem inversão para trás (flipUnstuck removido): contorna perpendicularmente para o lado livre
         val dir = if (goHorizontal) {
             val baseRight = if (abs(dx) >= 0.5f) dx > 0f else (sameCoordHits % 2 == 0)
-            if (flipUnstuck) (if (baseRight) "L" else "R") else (if (baseRight) "R" else "L")
+            if (baseRight) "R" else "L"
         } else {
             val baseDown = if (abs(dy) >= 0.5f) dy > 0f else (sameCoordHits % 2 == 0)
-            if (flipUnstuck) (if (baseDown) "U" else "D") else (if (baseDown) "D" else "U")
+            if (baseDown) "D" else "U"
         }
 
         val pt = getTouchpadTarget(dir, frame.width, frame.height)
-        // Usa a distância APENAS do eixo escolhido (axisDist) em vez da diagonal total (dist).
         val axisDist = if (goHorizontal) abs(dx) else abs(dy)
 
-        // Olhar à frente até a próxima curva (v89): lê até 45 SQMs retos em qualquer Hunt
-        // para calcular a distância exata até a esquina/ponta e correr liso sem parar!
+        // Olhar à frente nas retas (desde a 1ª volta!) para manter velocidade real sem parar em micro-pontos
         var effectiveDist = axisDist
-        if (routeValidated && !useSecondaryAxis && n > 1) {
+        if (!useSecondaryAxis && n > 1) {
             var scanIdx = idx
             var scanDir = wpDirection
             var lastWp = wp
             val moveSign = if (goHorizontal) (if (dx > 0f) 1f else -1f) else (if (dy > 0f) 1f else -1f)
             var stepsAhead = 0
-            while (stepsAhead < 45) {
+            while (stepsAhead < 30) {
                 val nxt = stepIndex(scanIdx, scanDir)
                 if (nxt.first == scanIdx || nxt.second != scanDir) break
                 val nWp = activeWaypoints[nxt.first]
@@ -3150,42 +3213,31 @@ class BestiaryEngine(
             routeCleanLap = false
         }
 
-        val maxSprintMs = if (isAutoAtkEnabled) 850L else 1250L
+        // v107 (portado da v2.1 do PC): Passada cronometrada exata desde a 1ª volta!
+        // - Retas >= 3 SQMs: segura contínuo por (dist - 1) tiles (velocidade real) e solta 1 SQM antes da curva
+        // - 2 SQMs: passada calibrada de ~1.25x ms/SQM
+        // - 1 SQM: >= 95ms (antes era 38ms e o boneco só virava parado no lugar sem andar!)
+        val maxSprintMs = if (isAutoAtkEnabled) 680L else 850L
         val holdMs = if (useSecondaryAxis) {
-            if (abs(dx) < 0.5f || abs(dy) < 0.5f) 160L else 140L
-        } else if (!routeValidated) {
-            // 1ª volta (Validação + auto-calibragem de velocidade): ritmo seguro para confirmar cada curva
-            when {
-                axisDist > 3.5f -> 230L
-                axisDist > 1.5f -> 130L
-                else -> 38L
+            125L
+        } else when {
+            effectiveDist >= 3.0f -> {
+                val targetSqms = (effectiveDist - 1.0f).coerceIn(1.5f, 5.0f)
+                (targetSqms * emaMsPerSqm * 0.90f).toLong().coerceIn(185L, maxSprintMs)
             }
-        } else {
-            // 2ª volta em diante (Modo Turbo Contínuo v91): corre liso e freia ~2.2 SQMs antes da curva/canto
-            // para não ultrapassar o canto (ex.: 207 -> 208) e ter que dar ré!
-            when {
-                effectiveDist > 3.2f -> {
-                    val targetSqms = (effectiveDist - 2.2f).coerceAtLeast(1.5f)
-                    (targetSqms * emaMsPerSqm).toLong().coerceIn(150L, maxSprintMs)
-                }
-                effectiveDist > 1.5f -> (emaMsPerSqm * 0.95f).toLong().coerceIn(95L, 180L)
-                else -> 38L
+            effectiveDist >= 1.5f -> {
+                (emaMsPerSqm * 1.25f).toLong().coerceIn(120L, 240L)
+            }
+            else -> {
+                (emaMsPerSqm * 0.78f).toLong().coerceIn(95L, 155L)
             }
         }
         val waitMs = if (useSecondaryAxis) {
-            240L
-        } else if (!routeValidated) {
-            when {
-                axisDist > 3.5f -> 300L
-                axisDist > 1.5f -> 230L
-                else -> 220L
-            }
-        } else {
-            when {
-                effectiveDist > 2.5f -> holdMs + 30L
-                effectiveDist > 1.5f -> holdMs + 70L
-                else -> 190L
-            }
+            holdMs + 170L
+        } else when {
+            effectiveDist >= 3.0f -> holdMs + 140L
+            effectiveDist >= 1.5f -> holdMs + 155L
+            else -> holdMs + 170L
         }
 
         // Registra o passo atual para auto-calibragem de velocidade (ms/SQM)
@@ -4508,112 +4560,62 @@ class BestiaryEngine(
     }
 
     // =========================================================================
-    // v104: PESCA AUTOMÁTICA (clica na água -> mantém a minhoca sobre o peixe até a barra verde encher)
+    // v106: PESCA AUTOMÁTICA (detecção dinâmica do modal + rastreio do peixe por diferença multi-frame)
     // =========================================================================
-    private fun isFishingModalOpen(frame: Bitmap): Boolean {
-        val w = frame.width
-        val h = frame.height
-        if (w < 400 || h < 250) return false
-
-        // 1) Botão vermelho 'X' no canto superior direito da janela "Pesca" (x ~ 0.64..0.67, y ~ 0.27..0.32)
-        var redHits = 0
-        val xStart = (w * 0.635f).toInt().coerceIn(0, w - 1)
-        val xEnd = (w * 0.675f).toInt().coerceIn(xStart + 1, w)
-        val yStart = (h * 0.270f).toInt().coerceIn(0, h - 1)
-        val yEnd = (h * 0.325f).toInt().coerceIn(yStart + 1, h)
-        var y = yStart
-        while (y < yEnd) {
-            var x = xStart
-            while (x < xEnd) {
-                val p = frame.getPixel(x, y)
-                val r = Color.red(p)
-                val g = Color.green(p)
-                val b = Color.blue(p)
-                if (r >= 155 && g <= 75 && b <= 75) redHits++
-                x += 3
-            }
-            y += 3
-        }
-        if (redHits < 6) return false
-
-        // 2) Confirma azul do aquário no centro da janela (x ~ 0.36..0.64, y ~ 0.36..0.58)
-        var blueHits = 0
-        var total = 0
-        var by = (h * 0.36f).toInt()
-        val byEnd = (h * 0.56f).toInt()
-        val bxStart = (w * 0.36f).toInt()
-        val bxEnd = (w * 0.64f).toInt()
-        while (by < byEnd) {
-            var bx = bxStart
-            while (bx < bxEnd) {
-                val p = frame.getPixel(bx, by)
-                if (Color.blue(p) > Color.red(p) + 20 && Color.blue(p) >= 100) blueHits++
-                total++
-                bx += 18
-            }
-            by += 18
-        }
-        return total > 0 && (blueHits.toFloat() / total.toFloat()) >= 0.35f
-    }
+    private data class FishBox(val left: Int, val top: Int, val right: Int, val bottom: Int)
 
     /**
-     * v105: Detecta o PEIXE (silhueta azul-escura nadando na água clara do aquário),
-     * ignorando o círculo branco da isca e os corais/pedras do fundo.
+     * Detecta dinamicamente a janela "Pesca" em qualquer proporção de tela (16:9, 20:9, Poco X7 Pro, etc.)
+     * localizando o botão vermelho 'X' no canto superior direito do modal e confirmando o azul do aquário.
      */
-    private fun detectSwimmingFishCenter(frame: Bitmap): PointF? {
+    private fun detectFishingModalBox(frame: Bitmap): FishBox? {
         val w = frame.width
         val h = frame.height
-        val x0 = (w * 0.340f).toInt().coerceIn(0, w - 1)
-        val x1 = (w * 0.660f).toInt().coerceIn(x0 + 1, w)
-        val y0 = (h * 0.342f).toInt().coerceIn(0, h - 1)
-        val y1 = (h * 0.565f).toInt().coerceIn(y0 + 1, h)
+        if (w < 400 || h < 240) return null
 
-        // Divide a área da água em uma grade grossa (12x8) e escolhe a célula mais densa
-        // de pixels azul-escuros do peixe (evita puxar o centro para o meio quando há 2 silhuetas de fundo)
-        val cols = 12
-        val rows = 8
-        val cellCount = IntArray(cols * rows)
-        val cellSumX = DoubleArray(cols * rows)
-        val cellSumY = DoubleArray(cols * rows)
-        val spanX = (x1 - x0).coerceAtLeast(1)
-        val spanY = (y1 - y0).coerceAtLeast(1)
+        val sx0 = (w * 0.57f).toInt().coerceIn(0, w - 1)
+        val sx1 = (w * 0.78f).toInt().coerceIn(sx0 + 1, w)
+        val sy0 = (h * 0.14f).toInt().coerceIn(0, h - 1)
+        val sy1 = (h * 0.34f).toInt().coerceIn(sy0 + 1, h)
+        val step = (h / 180).coerceAtLeast(2)
 
-        var y = y0
-        while (y < y1) {
-            var x = x0
-            while (x < x1) {
+        // Grade 10x10 sobre a área de busca para isolar o bloco compacto do botão vermelho 'X'
+        val gCols = 10
+        val gRows = 10
+        val gCount = IntArray(gCols * gRows)
+        val spanX = (sx1 - sx0).coerceAtLeast(1)
+        val spanY = (sy1 - sy0).coerceAtLeast(1)
+
+        var y = sy0
+        while (y < sy1) {
+            var x = sx0
+            while (x < sx1) {
                 val p = frame.getPixel(x, y)
                 val r = Color.red(p)
                 val g = Color.green(p)
                 val b = Color.blue(p)
-                // Peixe: bem mais escuro que a água azul-clara (que tem G>=140, B>=200),
-                // mas mantendo tom azulado (B >= R + 12) para ignorar algas/corais vermelhos/verdes
-                val isDarkFish = (r <= 72 && g in 30..125 && b in 65..175 && b >= r + 12)
-                if (isDarkFish) {
-                    val cx = ((x - x0) * cols / spanX).coerceIn(0, cols - 1)
-                    val cy = ((y - y0) * rows / spanY).coerceIn(0, rows - 1)
-                    val idx = cy * cols + cx
-                    cellCount[idx]++
-                    cellSumX[idx] = cellSumX[idx] + x.toDouble()
-                    cellSumY[idx] = cellSumY[idx] + y.toDouble()
+                if (r >= 155 && g <= 75 && b <= 75) {
+                    val cx = ((x - sx0) * gCols / spanX).coerceIn(0, gCols - 1)
+                    val cy = ((y - sy0) * gRows / spanY).coerceIn(0, gRows - 1)
+                    val idx = cy * gCols + cx
+                    gCount[idx] = gCount[idx] + 1
                 }
-                x += 3
+                x += step
             }
-            y += 3
+            y += step
         }
 
-        // Procura o bloco 2x2 de células com maior concentração de pixels do peixe
         var bestScore = 0
         var bestCx = -1
         var bestCy = -1
-        for (cy in 0 until rows) {
-            for (cx in 0 until cols) {
-                var score = cellCount[cy * cols + cx]
-                if (cx + 1 < cols) score += cellCount[cy * cols + (cx + 1)]
-                if (cy + 1 < rows) score += cellCount[(cy + 1) * cols + cx]
-                if (cx + 1 < cols && cy + 1 < rows) score += cellCount[(cy + 1) * cols + (cx + 1)]
-                if (score > bestScore) {
-                    bestScore = score
+        for (cy in 0 until gRows) {
+            for (cx in 0 until gCols) {
+                var sc = gCount[cy * gCols + cx]
+                if (cx + 1 < gCols) sc += gCount[cy * gCols + (cx + 1)]
+                if (cy + 1 < gRows) sc += gCount[(cy + 1) * gCols + cx]
+                if (cx + 1 < gCols && cy + 1 < gRows) sc += gCount[(cy + 1) * gCols + (cx + 1)]
+                if (sc > bestScore) {
+                    bestScore = sc
                     bestCx = cx
                     bestCy = cy
                 }
@@ -4621,43 +4623,256 @@ class BestiaryEngine(
         }
         if (bestScore < 6 || bestCx < 0) return null
 
-        var totalCnt = 0
-        var sumX = 0.0
-        var sumY = 0.0
-        for (dy in 0..1) {
-            for (dx in 0..1) {
-                val nx = bestCx + dx
-                val ny = bestCy + dy
-                if (nx < cols && ny < rows) {
-                    val idx = ny * cols + nx
-                    totalCnt += cellCount[idx]
-                    sumX += cellSumX[idx]
-                    sumY += cellSumY[idx]
+        // Refina as bordas direita e inferior exatas do botão 'X' ao redor do pico vermelho
+        val peakX = sx0 + ((bestCx + 1) * spanX) / gCols
+        val peakY = sy0 + ((bestCy + 1) * spanY) / gRows
+        val rad = (h * 0.045f).toInt().coerceAtLeast(12)
+        val rx0 = (peakX - rad).coerceIn(sx0, sx1 - 1)
+        val rx1 = (peakX + rad).coerceIn(rx0 + 1, sx1)
+        val ry0 = (peakY - rad).coerceIn(sy0, sy1 - 1)
+        val ry1 = (peakY + rad).coerceIn(ry0 + 1, sy1)
+
+        var rxMax = -1
+        var ryMax = -1
+        var redHits = 0
+        var yy = ry0
+        while (yy < ry1) {
+            var xx = rx0
+            while (xx < rx1) {
+                val p = frame.getPixel(xx, yy)
+                if (Color.red(p) >= 155 && Color.green(p) <= 75 && Color.blue(p) <= 75) {
+                    if (xx > rxMax) rxMax = xx
+                    if (yy > ryMax) ryMax = yy
+                    redHits++
+                }
+                xx += step
+            }
+            yy += step
+        }
+        if (redHits < 6 || rxMax <= w / 2) return null
+
+        val halfW = rxMax - (w / 2)
+        if (halfW < (h * 0.20f).toInt() || halfW > (w * 0.36f).toInt()) return null
+
+        val ax0 = ((w / 2) - halfW).coerceIn(0, w - 2)
+        val ax1 = ((w / 2) + halfW).coerceIn(ax0 + 20, w - 1)
+        val ay0 = (ryMax + (h * 0.032f).toInt()).coerceIn(0, h - 20)
+        val ay1 = (ay0 + (h * 0.410f).toInt()).coerceIn(ay0 + 20, h - 1)
+
+        // Confirma o azul da água na metade superior do aquário
+        val bx0 = ax0 + ((ax1 - ax0) * 0.15f).toInt()
+        val bx1 = ax0 + ((ax1 - ax0) * 0.85f).toInt()
+        val by0 = ay0 + ((ay1 - ay0) * 0.12f).toInt()
+        val by1 = ay0 + ((ay1 - ay0) * 0.55f).toInt()
+        val bStep = ((ax1 - ax0) / 14).coerceAtLeast(6)
+        var blueHits = 0
+        var total = 0
+        var by = by0
+        while (by < by1) {
+            var bx = bx0
+            while (bx < bx1) {
+                val p = frame.getPixel(bx, by)
+                val bVal = Color.blue(p)
+                if (bVal > Color.red(p) + 20 && bVal >= 100) blueHits++
+                total++
+                bx += bStep
+            }
+            by += bStep
+        }
+        if (total <= 0 || (blueHits.toFloat() / total.toFloat()) < 0.35f) return null
+
+        return FishBox(ax0, ay0, ax1, ay1)
+    }
+
+    /**
+     * v106: Rastreia o peixe nadando usando histórico circular de frames (elimina algas animadas em loop
+     * e peixes estáticos do fundo) e mascara o círculo branco + minhoca rosa para clicar sempre no PEIXE!
+     */
+    private fun trackSwimmingFish(frame: Bitmap, box: FishBox): PointF? {
+        val gw = 66
+        val gh = 40
+        val totalCells = gw * gh
+        val curr = IntArray(totalCells)
+
+        val spanX = (box.right - box.left).coerceAtLeast(1)
+        val spanY = (box.bottom - box.top).coerceAtLeast(1)
+
+        var whiteSumX = 0f
+        var whiteSumY = 0f
+        var whiteCnt = 0
+
+        for (gy in 0 until gh) {
+            val py = box.top + (gy * (spanY - 1)) / (gh - 1)
+            val rowOff = gy * gw
+            for (gx in 0 until gw) {
+                val px = box.left + (gx * (spanX - 1)) / (gw - 1)
+                val p = frame.getPixel(px, py)
+                curr[rowOff + gx] = p
+                if (Color.red(p) >= 215 && Color.green(p) >= 215 && Color.blue(p) >= 215) {
+                    whiteSumX += gx.toFloat()
+                    whiteSumY += gy.toFloat()
+                    whiteCnt++
                 }
             }
         }
-        if (totalCnt <= 0) return null
-        return PointF((sumX / totalCnt).toFloat(), (sumY / totalCnt).toFloat())
+
+        // Acumula os 3 primeiros frames antes de decidir (evita falso positivo no 1º instante)
+        if (fishRing.size < 3) {
+            fishRing.add(curr)
+            return null
+        }
+
+        val wormGx = if (whiteCnt >= 3) whiteSumX / whiteCnt.toFloat() else -1f
+        val wormGy = if (whiteCnt >= 3) whiteSumY / whiteCnt.toFloat() else -1f
+
+        val scores = FloatArray(totalCells)
+        val compareCount = (fishRing.size - 1).coerceAtLeast(1)
+
+        for (gy in 0 until gh) {
+            val rowOff = gy * gw
+            for (gx in 0 until gw) {
+                val idx = rowOff + gx
+                val p = curr[idx]
+                val r = Color.red(p)
+                val g = Color.green(p)
+                val b = Color.blue(p)
+
+                // Ignora algas verdes animadas nos cantos
+                if (g > r + 25 && g > b + 15) continue
+
+                // Ignora o círculo tracejado branco e a minhoca rosa
+                if (wormGx >= 0f) {
+                    val distW = hypot((gx.toFloat() - wormGx).toDouble(), (gy.toFloat() - wormGy).toDouble()).toFloat()
+                    if (distW <= 10.0f) {
+                        val isWhiteRing = (r >= 195 && g >= 195 && b >= 195) ||
+                            (distW >= 4.5f && r >= 165 && g >= 170 && b >= 170)
+                        val isPinkWorm = (distW <= 5.5f && r > b + 15 && r >= 130)
+                        if (isWhiteRing || isPinkWorm) continue
+                    }
+                }
+
+                // Menor diferença contra os frames anteriores do histórico:
+                // - Fundo estático ou algas que alternam em 2 frames batem com algum frame recente -> minDiff ~ 0
+                // - Peixe nadando ocupa posição nova -> minDiff alto!
+                var minDiff = 9999
+                for (k in 0 until compareCount) {
+                    val prevP = fishRing[k][idx]
+                    val d = abs(r - Color.red(prevP)) + abs(g - Color.green(prevP)) + abs(b - Color.blue(prevP))
+                    if (d < minDiff) minDiff = d
+                }
+
+                if (minDiff > 45) {
+                    scores[idx] = minDiff.toFloat()
+                }
+            }
+        }
+
+        // Atualiza o buffer circular (mantém até 7 frames ~ 1.8s de histórico)
+        fishRing.add(curr)
+        if (fishRing.size > 7) {
+            fishRing.removeAt(0)
+        }
+
+        // Encontra a janela 5x5 com maior concentração de movimento do peixe
+        var bestVal = 0f
+        var bestGx = -1
+        var bestGy = -1
+        for (cy in 2 until (gh - 2)) {
+            for (cx in 2 until (gw - 2)) {
+                var sum = 0f
+                for (dy in -2..2) {
+                    val ro = (cy + dy) * gw
+                    for (dx in -2..2) {
+                        sum += scores[ro + (cx + dx)]
+                    }
+                }
+                if (sum > bestVal) {
+                    bestVal = sum
+                    bestGx = cx
+                    bestGy = cy
+                }
+            }
+        }
+
+        if (bestVal < 180f || bestGx < 0) return null
+
+        // Centroide ponderado 7x7 ao redor do pico para precisão sub-célula
+        val ya = (bestGy - 3).coerceAtLeast(0)
+        val yb = (bestGy + 3).coerceAtMost(gh - 1)
+        val xa = (bestGx - 3).coerceAtLeast(0)
+        val xb = (bestGx + 3).coerceAtMost(gw - 1)
+        var wSum = 0f
+        var wxSum = 0f
+        var wySum = 0f
+        for (yy in ya..yb) {
+            val ro = yy * gw
+            for (xx in xa..xb) {
+                val sc = scores[ro + xx]
+                if (sc > 0f) {
+                    wSum += sc
+                    wxSum += xx.toFloat() * sc
+                    wySum += yy.toFloat() * sc
+                }
+            }
+        }
+        if (wSum <= 0f) return null
+
+        val cgx = wxSum / wSum
+        val cgy = wySum / wSum
+        val fx = box.left.toFloat() + (cgx / (gw - 1).toFloat()) * spanX.toFloat()
+        val fy = box.top.toFloat() + (cgy / (gh - 1).toFloat()) * spanY.toFloat()
+        return PointF(fx, fy)
     }
 
     private fun handleFishingStep(frame: Bitmap, now: Long): Boolean {
         val w = frame.width
         val h = frame.height
-        if (isFishingModalOpen(frame)) {
-            val target = detectSwimmingFishCenter(frame)
-            if (target != null && now - lastFishDragTime >= 160L) {
+        val box = detectFishingModalBox(frame)
+        if (box != null) {
+            if (lastFishBoxLeft >= 0 && abs(box.left - lastFishBoxLeft) > 8) {
+                fishRing.clear()
+            }
+            lastFishBoxLeft = box.left
+
+            val detected = trackSwimmingFish(frame, box)
+            var clickX = -1f
+            var clickY = -1f
+
+            if (detected != null) {
+                // Pequena antecipação de movimento (20%) para manter a minhoca centrada no peixe
+                if (lastFishTargetX > 0f && now - lastFishSeenTime < 900L) {
+                    val vx = (detected.x - lastFishTargetX).coerceIn(-60f, 60f)
+                    val vy = (detected.y - lastFishTargetY).coerceIn(-60f, 60f)
+                    clickX = (detected.x + vx * 0.20f).coerceIn((box.left + 8).toFloat(), (box.right - 8).toFloat())
+                    clickY = (detected.y + vy * 0.20f).coerceIn((box.top + 8).toFloat(), (box.bottom - 8).toFloat())
+                } else {
+                    clickX = detected.x
+                    clickY = detected.y
+                }
+                lastFishTargetX = detected.x
+                lastFishTargetY = detected.y
+                lastFishSeenTime = now
+            } else if (lastFishTargetX > 0f && now - lastFishSeenTime < 1500L) {
+                // Se o peixe pausou 1 frame, mantém o clique na última posição conhecida
+                clickX = lastFishTargetX
+                clickY = lastFishTargetY
+            }
+
+            if (clickX > 0f && now - lastFishDragTime >= 140L) {
                 lastFishDragTime = now
-                lastFishTargetX = target.x
-                lastFishTargetY = target.y
-                // v105: Clica diretamente em cima do peixe para centralizar a isca nele!
-                onTap(target.x, target.y, 45L)
-                onStatusChanged("🎣 Clicando no peixe (${target.x.toInt()},${target.y.toInt()})")
+                onTap(clickX, clickY, 40L)
+                onStatusChanged("🎣 Clicando no peixe (${clickX.toInt()},${clickY.toInt()})")
+            } else if (fishRing.size < 3) {
+                onStatusChanged("🎣 Localizando peixe...")
             }
             return true
         } else {
+            if (fishRing.isNotEmpty()) fishRing.clear()
+            lastFishBoxLeft = -1
             lastFishTargetX = -1f
             lastFishTargetY = -1f
-            if (now - lastFishCastTime >= 1200L) {
+            lastFishSeenTime = 0L
+            if (now - lastFishCastTime >= 1150L) {
                 lastFishCastTime = now
                 val wx = if (fishingWaterPoint.x > 0f) fishingWaterPoint.x else (w * 0.24f)
                 val wy = if (fishingWaterPoint.y > 0f) fishingWaterPoint.y else (h * 0.45f)
@@ -4667,5 +4882,4 @@ class BestiaryEngine(
             return true
         }
     }
-
 }

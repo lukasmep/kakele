@@ -716,7 +716,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v105"
+            text = "⠿ v107"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1981,6 +1981,28 @@ class BotService : AccessibilityService() {
         } else {
             huntNameEdit?.setText("")
         }
+        // v107: Limpa automaticamente Hunts antigas que tinham pontos corrompidos/duplicados (ex.: 229 pts -> ~12 pts)
+        if (draftWaypoints.size >= 3 && draftWaypoints.all { it.optBoolean("isGlobalCoord", false) }) {
+            val raw = draftWaypoints.map { intArrayOf(it.optInt("wx"), it.optInt("wy"), it.optInt("wz")) }
+            val clean = sanitizeGlobalCoords(raw)
+            if (clean.size >= 2 && clean.size < raw.size) {
+                draftWaypoints.clear()
+                for ((i, p) in clean.withIndex()) {
+                    draftWaypoints.add(JSONObject().apply {
+                        put("wx", p[0])
+                        put("wy", p[1])
+                        put("wz", p[2])
+                        put("hasCoords", true)
+                        put("isGlobalCoord", true)
+                        put("label", "WP #${i + 1}")
+                    })
+                }
+            }
+        }
+        wpStartManual = false
+        wpStartIndex = 0
+        wpStartDir = 1
+        updateStartWpLabel()
         renderWpPreview()
     }
 
@@ -2486,107 +2508,140 @@ class BotService : AccessibilityService() {
         }, delayMs)
     }
 
+    private fun repairAxisInt(v: Int, ref: Int, maxStep: Int = 6): Int {
+        if (kotlin.math.abs(v - ref) <= maxStep) return v
+        val rs = ref.toString()
+        val vs = v.toString()
+        if (vs.length < rs.length) {
+            val candHead = (rs.substring(0, rs.length - vs.length) + vs).toIntOrNull()
+            if (candHead != null && kotlin.math.abs(candHead - ref) <= maxStep) return candHead
+            val candTail = (vs + rs.substring(vs.length)).toIntOrNull()
+            if (candTail != null && kotlin.math.abs(candTail - ref) <= maxStep) return candTail
+        } else if (vs.length > rs.length) {
+            val cand = vs.substring(vs.length - rs.length).toIntOrNull()
+            if (cand != null && kotlin.math.abs(cand - ref) <= maxStep) return cand
+        }
+        return v
+    }
+
     /**
-     * Reconstrói a rota a partir das migalhas gravadas:
-     * 1) Corredores do Kakele são ortogonais: entre duas amostras em diagonal, insere a ESQUINA real
-     *    continuando no eixo do trecho anterior (a amostra com Hur cai depois da esquina, não nela).
-     * 2) Remove pontos colineares (só ficam início, esquinas e fim).
+     * v107 (portado da v2.1 do PC): Limpa a rota gravada ou carregada sem inventar SQMs e sem explodir para 200+ pts!
+     * 1) Repara dígitos perdidos do OCR (ex.: 101 -> 10) e descarta picos absurdos (> 14 tiles na mesma reta).
+     * 2) Remove piscadas de andar Z e pontos duplicados.
+     * 3) Comprime pontos estritamente colineares (mantém início, todas as curvas reais, escadas e fim).
      */
+    private fun sanitizeGlobalCoords(raw: List<IntArray>): List<IntArray> {
+        if (raw.size <= 1) return raw
+        val repaired = mutableListOf<IntArray>()
+        for (p in raw) {
+            var x = p[0]
+            var y = p[1]
+            val z = p[2]
+            if (repaired.isNotEmpty() && repaired.last()[2] == z) {
+                val prev = repaired.last()
+                x = repairAxisInt(x, prev[0], 6)
+                y = repairAxisInt(y, prev[1], 6)
+                // Descarta salto absurdo de OCR (ex.: (10,967) ou (46,967) no meio de uma rota em 100..118)
+                val jump = kotlin.math.max(kotlin.math.abs(x - prev[0]), kotlin.math.abs(y - prev[1]))
+                if (jump > 14) continue
+            }
+            repaired.add(intArrayOf(x, y, z))
+        }
+        if (repaired.size <= 1) return repaired
+
+        // Remove piscadas isoladas de andar Z
+        val floorClean = mutableListOf<IntArray>()
+        for (i in repaired.indices) {
+            val cur = repaired[i]
+            if (i > 0 && i < repaired.size - 1 && repaired[i - 1][2] == repaired[i + 1][2] && cur[2] != repaired[i - 1][2]) {
+                continue
+            }
+            floorClean.add(cur)
+        }
+
+        // Remove duplicados consecutivos
+        val dedup = mutableListOf<IntArray>()
+        for (p in floorClean) {
+            if (dedup.isEmpty() || dedup.last()[0] != p[0] || dedup.last()[1] != p[1] || dedup.last()[2] != p[2]) {
+                dedup.add(p)
+            }
+        }
+        if (dedup.size <= 2) return dedup
+
+        // Comprime apenas pontos estritamente colineares (NUNCA inventa esquinas artificiais nem subdivide em 1 SQM!)
+        val compressed = mutableListOf<IntArray>()
+        compressed.add(dedup[0])
+        for (i in 1 until dedup.size - 1) {
+            val a = compressed.last()
+            val b = dedup[i]
+            val c = dedup[i + 1]
+            if (a[2] == b[2] && b[2] == c[2]) {
+                val sameX = (a[0] == b[0] && b[0] == c[0]) && ((b[1] - a[1]) * (c[1] - b[1]) > 0)
+                val sameY = (a[1] == b[1] && b[1] == c[1]) && ((b[0] - a[0]) * (c[0] - b[0]) > 0)
+                if (sameX || sameY) continue
+            }
+            compressed.add(b)
+        }
+        compressed.add(dedup.last())
+
+        // Remove idas-e-voltas falsas de 1 ponto geradas por rotas antigas corrompidas (ex.: A -> B -> A)
+        val finalPts = mutableListOf<IntArray>()
+        for (p in compressed) {
+            if (finalPts.size >= 2) {
+                val prev2 = finalPts[finalPts.size - 2]
+                val prev1 = finalPts[finalPts.size - 1]
+                if (prev2[0] == p[0] && prev2[1] == p[1] && prev2[2] == p[2] && prev1[2] == p[2]) {
+                    val excursion = kotlin.math.max(kotlin.math.abs(prev1[0] - p[0]), kotlin.math.abs(prev1[1] - p[1]))
+                    if (excursion > 14) {
+                        finalPts.removeAt(finalPts.size - 1)
+                        continue
+                    }
+                }
+            }
+            finalPts.add(p)
+        }
+        return finalPts
+    }
+
     private fun rebuildRouteFromCrumbs() {
         try {
-            val crumbs: MutableList<FloatArray> = synchronized(recCrumbs) { recCrumbs.map { it.copyOf() }.toMutableList() }
+            val crumbs: MutableList<IntArray> = synchronized(recCrumbs) {
+                recCrumbs.map { intArrayOf(it[0].toInt(), it[1].toInt(), it[2].toInt()) }.toMutableList()
+            }
             if (crumbs.size < 2) return
             if (draftWaypoints.any { !it.optBoolean("isGlobalCoord", false) }) return
 
-            // Garante que o último ponto salvo (capturado ao parar) entre nas migalhas
             val lastDraft = draftWaypoints.lastOrNull()
             if (lastDraft != null) {
-                val lx = lastDraft.optInt("wx").toFloat()
-                val ly = lastDraft.optInt("wy").toFloat()
-                val lz = lastDraft.optInt("wz").toFloat()
+                val lx = lastDraft.optInt("wx")
+                val ly = lastDraft.optInt("wy")
+                val lz = lastDraft.optInt("wz")
                 val c = crumbs.last()
-                if (c[0] != lx || c[1] != ly || c[2] != lz) crumbs.add(floatArrayOf(lx, ly, lz))
+                if (c[0] != lx || c[1] != ly || c[2] != lz) crumbs.add(intArrayOf(lx, ly, lz))
             }
 
-            val out = mutableListOf<FloatArray>()
-            var axisX: Boolean? = null   // true = último trecho foi horizontal
-            for (c in crumbs) {
-                if (out.isEmpty()) { out.add(c); continue }
-                val a = out.last()
-                if (c[2] != a[2]) { out.add(c); axisX = null; continue }
-                val dx = c[0] - a[0]
-                val dy = c[1] - a[1]
-                if (dx == 0f && dy == 0f) continue
-                if (dx != 0f && dy != 0f) {
-                    val xFirst = axisX ?: (kotlin.math.abs(dx) >= kotlin.math.abs(dy))
-                    val corner = if (xFirst) floatArrayOf(c[0], a[1], a[2]) else floatArrayOf(a[0], c[1], a[2])
-                    out.add(corner)
-                    axisX = !xFirst
-                } else {
-                    axisX = (dy == 0f)
-                }
-                out.add(c)
-            }
-
-            // Remove colineares (mesmo eixo e mesmo sentido)
-            var changed = true
-            while (changed && out.size > 2) {
-                changed = false
-                var i = 1
-                while (i < out.size - 1) {
-                    val p = out[i - 1]; val q = out[i]; val r = out[i + 1]
-                    val sameFloor = p[2] == q[2] && q[2] == r[2]
-                    val collinear = sameFloor && (
-                        (p[0] == q[0] && q[0] == r[0] && (q[1] - p[1]) * (r[1] - q[1]) >= 0f) ||
-                        (p[1] == q[1] && q[1] == r[1] && (q[0] - p[0]) * (r[0] - q[0]) >= 0f)
-                    )
-                    if (collinear) { out.removeAt(i); changed = true } else i++
-                }
-            }
-
-            // Subdivide cada trecho reto ortogonal a cada 1 SQM mantendo todas as esquinas exatas
-            val dense = mutableListOf<FloatArray>()
-            for (i in out.indices) {
-                val curP = out[i]
-                if (dense.isEmpty()) {
-                    dense.add(curP)
-                    continue
-                }
-                val prevP = dense.last()
-                if (curP[2] != prevP[2]) {
-                    dense.add(curP)
-                    continue
-                }
-                val segDx = (curP[0] - prevP[0]).toInt()
-                val segDy = (curP[1] - prevP[1]).toInt()
-                val totalSteps = kotlin.math.max(kotlin.math.abs(segDx), kotlin.math.abs(segDy))
-                if (totalSteps > 1 && (segDx == 0 || segDy == 0)) {
-                    val stepX = if (segDx == 0) 0 else if (segDx > 0) 1 else -1
-                    val stepY = if (segDy == 0) 0 else if (segDy > 0) 1 else -1
-                    var s = 1
-                    while (s < totalSteps) {
-                        dense.add(floatArrayOf(prevP[0] + stepX * s, prevP[1] + stepY * s, curP[2]))
-                        s += 1
-                    }
-                }
-                dense.add(curP)
-            }
+            val clean = sanitizeGlobalCoords(crumbs)
+            if (clean.size < 2) return
 
             draftWaypoints.clear()
-            for ((i, p) in dense.withIndex()) {
+            for ((i, p) in clean.withIndex()) {
                 draftWaypoints.add(JSONObject().apply {
-                    put("wx", p[0].toInt())
-                    put("wy", p[1].toInt())
-                    put("wz", p[2].toInt())
+                    put("wx", p[0])
+                    put("wy", p[1])
+                    put("wz", p[2])
                     put("hasCoords", true)
                     put("isGlobalCoord", true)
                     put("label", "WP #${i + 1}")
                 })
             }
-            val endP = dense.last()
-            recPosX = endP[0]
-            recPosY = endP[1]
-        } catch (t: Throwable) {
+            wpStartManual = false
+            wpStartIndex = 0
+            wpStartDir = 1
+            updateStartWpLabel()
+            val endP = clean.last()
+            recPosX = endP[0].toFloat()
+            recPosY = endP[1].toFloat()
+        } catch (_: Throwable) {
             // Se algo falhar, mantém os pontos já salvos pelo gravador
         }
     }
@@ -2919,8 +2974,12 @@ class BotService : AccessibilityService() {
             return
         }
         val idx = wpStartIndex.coerceIn(0, total - 1)
+        val obj = draftWaypoints[idx]
+        val coordTxt = if (obj.optBoolean("isGlobalCoord", false)) {
+            " (${obj.optInt("wx")},${obj.optInt("wy")})"
+        } else ""
         val dirTxt = if (wpStartDir >= 0) "▶ Normal" else "◀ Inverso"
-        wpStartInfoTv?.text = "Início: WP #${idx + 1}/$total ($dirTxt)"
+        wpStartInfoTv?.text = "Início: WP #${idx + 1}/$total$coordTxt $dirTxt"
     }
 
     private fun stepManualStartWp(delta: Int) {
