@@ -10,6 +10,7 @@ import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import java.text.Normalizer
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -399,16 +400,10 @@ class BestiaryEngine(
         val topLum = avgLum(cy - radY, cy - (radY * 0.15f).toInt())
         val botLum = avgLum(cy + (radY * 0.30f).toInt(), cy + radY)
 
-        if (botLum > purpleBotPeakLum) {
-            purpleBotPeakLum = botLum
-        } else if (purpleBotPeakLum > 0f) {
-            // Decaimento levíssimo só para acompanhar mudança de bioma atrás da borda do botão
-            purpleBotPeakLum *= 0.9992f
-        }
-
-        val clearByPeak = purpleBotPeakLum <= 0f || botLum >= purpleBotPeakLum * 0.965f
-        val clearByRatio = topLum <= 1f || botLum >= topLum * 0.95f
-        return botLum >= 68f && clearByPeak && clearByRatio
+        // v126: Remove comparação de pico entre biomas (grama clara 90 vs pedra escura 85 travava o disparo por 5-10s!).
+        // A razão local instantânea botLum/topLum é >= 0.99 quando pronto e <= 0.87 em recarga em QUALQUER piso!
+        val clearByRatio = topLum <= 1f || botLum >= topLum * 0.955f
+        return botLum >= 70f && clearByRatio
     }
 
     fun markGlobalSpellCast(now: Long) {
@@ -444,6 +439,155 @@ class BestiaryEngine(
     private var lastApproachWalkTime = 0L
     private var noAnyTargetSince = 0L
     private var idleSwordBlockedUntil = 0L
+
+    // v126: Lista de criaturas ignoradas pelo nome no Auto Ataque (ex.: "Porco, Pombo") via Google ML Kit OCR
+    @Volatile
+    private var ignoredCreatureNames: List<String> = emptyList()
+    private var lastLockedNameCheckTime = 0L
+    private var lastLockedNameCheckX = 0f
+    private var lastLockedNameCheckY = 0f
+
+    fun setIgnoredCreatureNamesRaw(rawCsv: String) {
+        val list = rawCsv.split(",", ";", "\n")
+            .map { normalizeCreatureName(it) }
+            .filter { it.length >= 2 }
+            .distinct()
+        ignoredCreatureNames = list
+    }
+
+    fun hasIgnoredCreatures(): Boolean = ignoredCreatureNames.isNotEmpty()
+
+    private fun normalizeCreatureName(s: String): String {
+        val noAccent = Normalizer.normalize(s, Normalizer.Form.NFD)
+            .replace(Regex("""\p{InCombiningDiacriticalMarks}+"""), "")
+        return noAccent.lowercase()
+            .replace('0', 'o')
+            .replace('1', 'l')
+            .replace(Regex("""[^a-z\s]"""), " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+    }
+
+    private fun levenshteinDist(a: String, b: String): Int {
+        if (a == b) return 0
+        if (a.isEmpty()) return b.length
+        if (b.isEmpty()) return a.length
+        val prev = IntArray(b.length + 1) { it }
+        val cur = IntArray(b.length + 1)
+        for (i in a.indices) {
+            cur[0] = i + 1
+            for (j in b.indices) {
+                val cost = if (a[i] == b[j]) 0 else 1
+                cur[j + 1] = minOf(cur[j] + 1, prev[j + 1] + 1, prev[j] + cost)
+            }
+            for (j in cur.indices) prev[j] = cur[j]
+        }
+        return prev[b.length]
+    }
+
+    private fun isCreatureNameIgnored(rawOcr: String): Boolean {
+        val list = ignoredCreatureNames
+        if (list.isEmpty() || rawOcr.isBlank()) return false
+        val norm = normalizeCreatureName(rawOcr)
+        if (norm.length < 2) return false
+        val words = norm.split(" ").filter { it.length >= 3 }
+        for (ign in list) {
+            if (norm.contains(ign)) return true
+            if (ign.length >= 4 && norm.contains(ign.substring(0, ign.length - 1))) return true
+            if (ign.length >= 4 && norm.contains(ign.substring(1))) return true
+            val maxErr = if (ign.length >= 5) 2 else 1
+            for (w in words) {
+                if (abs(w.length - ign.length) <= 1 && levenshteinDist(w, ign) <= maxErr) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /**
+     * v126: Lê o nome da criatura logo acima da barra de HP (ou acima da mira vermelha) usando Google ML Kit.
+     * Só é chamado quando o usuário configurou criaturas para ignorar (ex.: "Porco, Pombo").
+     */
+    private fun readCreatureNameAboveBar(frame: Bitmap, barX: Float, barY: Float, tileSize: Float): String {
+        val w = frame.width
+        val h = frame.height
+        val halfW = (tileSize * 1.45f).toInt().coerceIn(28, 170)
+        val topH = (tileSize * 0.62f).toInt().coerceIn(14, 72)
+        val rx0 = (barX.toInt() - halfW).coerceIn(0, w - 12)
+        val rx1 = (barX.toInt() + halfW).coerceIn(rx0 + 10, w)
+        val ry0 = (barY.toInt() - topH).coerceIn(0, h - 10)
+        val ry1 = (barY.toInt() + 2).coerceIn(ry0 + 8, h)
+        val rw = rx1 - rx0
+        val rh = ry1 - ry0
+        if (rw < 10 || rh < 8) return ""
+
+        var crop: Bitmap? = null
+        var scaled: Bitmap? = null
+        var padded: Bitmap? = null
+        return try {
+            val pixels = IntArray(rw * rh)
+            frame.getPixels(pixels, 0, rw, rx0, ry0, rw, rh)
+            // Extrai letras claras (branco/amarelo/verde-claro) com contorno escuro típico dos nomes no Kakele
+            val isDark = BooleanArray(rw * rh)
+            for (i in pixels.indices) {
+                val p = pixels[i]
+                if (maxOf((p shr 16) and 0xFF, (p shr 8) and 0xFF, p and 0xFF) <= 88) isDark[i] = true
+            }
+            val mask = IntArray(rw * rh) { Color.WHITE }
+            var inkPx = 0
+            for (yy in 0 until rh) {
+                val off = yy * rw
+                for (xx in 0 until rw) {
+                    val p = pixels[off + xx]
+                    val r = (p shr 16) and 0xFF
+                    val g = (p shr 8) and 0xFF
+                    val b = p and 0xFF
+                    val maxC = maxOf(r, g, b)
+                    val luma = (r + g + b) / 3
+                    if (maxC >= 165 && luma >= 120) {
+                        var hasOutline = false
+                        val y0 = (yy - 2).coerceAtLeast(0)
+                        val y1 = (yy + 2).coerceAtMost(rh - 1)
+                        val x0 = (xx - 2).coerceAtLeast(0)
+                        val x1 = (xx + 2).coerceAtMost(rw - 1)
+                        outLoop@ for (ny in y0..y1) {
+                            val nOff = ny * rw
+                            for (nx in x0..x1) {
+                                if (isDark[nOff + nx]) {
+                                    hasOutline = true
+                                    break@outLoop
+                                }
+                            }
+                        }
+                        if (hasOutline) {
+                            mask[off + xx] = Color.BLACK
+                            inkPx++
+                        }
+                    }
+                }
+            }
+            if (inkPx < 10) return ""
+            crop = Bitmap.createBitmap(mask, rw, rh, Bitmap.Config.ARGB_8888)
+            val sw = rw * 3
+            val sh = rh * 3
+            scaled = Bitmap.createScaledBitmap(crop, sw, sh, true)
+            val pad = 16
+            padded = Bitmap.createBitmap(sw + pad * 2, sh + pad * 2, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(padded)
+            canvas.drawColor(Color.WHITE)
+            canvas.drawBitmap(scaled, pad.toFloat(), pad.toFloat(), null)
+            val input = InputImage.fromBitmap(padded, 0)
+            val res = Tasks.await(mlKitRecognizer.process(input), 220L, TimeUnit.MILLISECONDS)
+            res.text.replace("\n", " ").trim()
+        } catch (_: Throwable) {
+            ""
+        } finally {
+            runCatching { padded?.recycle() }
+            runCatching { scaled?.recycle() }
+            runCatching { crop?.recycle() }
+        }
+    }
 
     // Waypoints Híbridos v42: Odometria Visual de Tela (coordenadas em tiles) + Âncora do Minimapa Inteiro (12x12)
     private val activeWaypoints = mutableListOf<MinimapWaypoint>()
@@ -2529,6 +2673,39 @@ class BestiaryEngine(
             lastCombatTime = now
             noAnyTargetSince = 0L
 
+            // 0.5) v126: Se há lista de criaturas ignoradas (ex.: Porco, Pombo), verifica se o alvo travado é proibido!
+            if (ignoredCreatureNames.isNotEmpty()) {
+                val movedTarget = hypot((lockedTarget.x - lastLockedNameCheckX).toDouble(), (lockedTarget.y - lastLockedNameCheckY).toDouble()) > tileSize * 0.55
+                if (movedTarget || (now - lastLockedNameCheckTime) >= 750L) {
+                    lastLockedNameCheckTime = now
+                    lastLockedNameCheckX = lockedTarget.x
+                    lastLockedNameCheckY = lockedTarget.y
+                    val lockedBarY = (lockedTarget.y - tileSize * 0.52f).coerceAtLeast(8f)
+                    val lockedName = readCreatureNameAboveBar(frame, lockedTarget.x, lockedBarY, tileSize)
+                    if (isCreatureNameIgnored(lockedName)) {
+                        blacklistSpot(lockedTarget.x, lockedTarget.y, now + 4500L)
+                        hadAnyLockedTarget = false
+                        bestAnyDist = Float.MAX_VALUE
+                        val alt = findNearestCreatureByHpBar(frame, charX, charY, tileSize, allowBlocked = false)
+                        if (alt != null && canTap(now)) {
+                            tapMap(now, alt.x, alt.y, jitter = 3f)
+                            lastAutoAtkTapTime = now
+                            bestAnyDist = alt.dist
+                            onStatusChanged("🚫 Ignorando $lockedName → trocando alvo!")
+                        } else if (routeOn) {
+                            resumeRouteAfterCombat(now)
+                            onStatusChanged("🚫 Ignorando $lockedName → seguindo rota")
+                        } else if (canTap(now)) {
+                            // Destrava o alvo ignorado clicando no próprio tile do personagem
+                            tapMap(now, charX, charY, jitter = 2f)
+                            lastAutoAtkTapTime = now
+                            onStatusChanged("🚫 Ignorando $lockedName")
+                        }
+                        return
+                    }
+                }
+            }
+
             // 1) Se já está colado (melee), fica atacando e atualiza progresso
             if (lockedTarget.dist <= tileSize * 1.65f) {
                 lastAnyProgressTime = now
@@ -2712,7 +2889,7 @@ class BestiaryEngine(
         // ---------------------------------------------------------------- SEM CRIATURA: ROTA
         if (routeOn) {
             // Espada só de vez em quando (cobre bicho cuja barra não foi detectada) para não travar o caminhar
-            if (!offRouteLeash && now >= idleSwordBlockedUntil && now - lastAutoAtkTapTime >= idleSwordIntervalWpMs && canTap(now)) {
+            if (!offRouteLeash && ignoredCreatureNames.isEmpty() && now >= idleSwordBlockedUntil && now - lastAutoAtkTapTime >= idleSwordIntervalWpMs && canTap(now)) {
                 tapAttackTargetButton(frame, now)
                 lastAutoAtkTapTime = now
                 return
@@ -2722,7 +2899,7 @@ class BestiaryEngine(
         }
 
         // ---------------------------------------------------------------- SEM ROTA: espada puxa alvo próximo
-        if (now >= idleSwordBlockedUntil && now - lastAutoAtkTapTime >= idleSwordIntervalMs && canTap(now)) {
+        if (ignoredCreatureNames.isEmpty() && now >= idleSwordBlockedUntil && now - lastAutoAtkTapTime >= idleSwordIntervalMs && canTap(now)) {
             tapAttackTargetButton(frame, now)
             lastAutoAtkTapTime = now
             lastAnyProgressTime = now
@@ -2852,10 +3029,12 @@ class BestiaryEngine(
         val barStep = (halfBar / 4).coerceAtLeast(2)
         val outlineOff = (tileSize * 0.07f).toInt().coerceIn(2, 7)
 
-        var bestCloseOpen: AnyTarget? = null
-        var bestOpen: AnyTarget? = null
-        var bestBlocked: AnyTarget? = null
-        val closeCutoff = tileSize * 3.2f
+        // v126: Coleta candidatos deduplicados por barra de HP e filtra nomes ignorados (ex.: Porco, Pombo) por ordem de distância!
+        class CandBar(val tx: Float, val ty: Float, val barY: Float, val dist: Float, val behind: Boolean)
+        val openCands = mutableListOf<CandBar>()
+        val blockedCands = mutableListOf<CandBar>()
+        val clusterX = tileSize * 0.75f
+        val clusterY = tileSize * 0.65f
 
         var y = startY
         while (y < endY) {
@@ -2865,36 +3044,36 @@ class BestiaryEngine(
                     val p = bitmap.getPixel(x, y)
                     if (isMonsterHpBarPixel(p)) {
                         var barHits = 0
+                        var firstX = -1
+                        var lastX = -1
                         var dx = -halfBar
                         while (dx <= halfBar) {
                             val px = (x + dx).coerceIn(0, w - 1)
-                            if (isMonsterHpBarPixel(bitmap.getPixel(px, y))) barHits++
+                            if (isMonsterHpBarPixel(bitmap.getPixel(px, y))) {
+                                if (firstX < 0) firstX = px
+                                lastX = px
+                                barHits++
+                            }
                             dx += barStep
                         }
-                        if (barHits >= 3) {
-                            val topDark = isDarkOutline(bitmap.getPixel(x, (y - outlineOff).coerceAtLeast(0))) ||
-                                isDarkOutline(bitmap.getPixel(x, (y - 2).coerceAtLeast(0)))
-                            val botDark = isDarkOutline(bitmap.getPixel(x, (y + outlineOff).coerceAtMost(h - 1))) ||
-                                isDarkOutline(bitmap.getPixel(x, (y + 2).coerceAtMost(h - 1)))
+                        if (barHits >= 3 && firstX >= 0) {
+                            val midX = (firstX + lastX) / 2
+                            val topDark = isDarkOutline(bitmap.getPixel(midX, (y - outlineOff).coerceAtLeast(0))) ||
+                                isDarkOutline(bitmap.getPixel(midX, (y - 2).coerceAtLeast(0)))
+                            val botDark = isDarkOutline(bitmap.getPixel(midX, (y + outlineOff).coerceAtMost(h - 1))) ||
+                                isDarkOutline(bitmap.getPixel(midX, (y + 2).coerceAtMost(h - 1)))
                             if (topDark || botDark) {
-                                val tx = x.toFloat()
+                                val tx = midX.toFloat()
                                 val ty = (y + tileSize * 0.60f).coerceAtMost(h * 0.86f)
                                 val dist = hypot((tx - charX).toDouble(), (ty - charY).toDouble()).toFloat()
                                 val isPlayerBar = abs(tx - charX) < tileSize * 0.75f &&
                                     y < charY && y > charY - tileSize * 1.45f
                                 if (!isPlayerBar && dist >= tileSize * 0.55f && !isSpotBlacklisted(tx, ty, tileSize)) {
                                     val behind = hasFenceBetween(bitmap, charX, charY, tx, ty, tileSize)
-                                    if (!behind) {
-                                        if (dist <= closeCutoff && (bestCloseOpen == null || dist < bestCloseOpen.dist)) {
-                                            bestCloseOpen = AnyTarget(tx, ty, dist, isLocked = false)
-                                        }
-                                        if (bestOpen == null || dist < bestOpen.dist) {
-                                            bestOpen = AnyTarget(tx, ty, dist, isLocked = false)
-                                        }
-                                    } else {
-                                        if (bestBlocked == null || dist < bestBlocked.dist) {
-                                            bestBlocked = AnyTarget(tx, ty, dist, isLocked = false)
-                                        }
+                                    val list = if (!behind) openCands else blockedCands
+                                    val dup = list.any { abs(it.tx - tx) < clusterX && abs(it.ty - ty) < clusterY }
+                                    if (!dup) {
+                                        list.add(CandBar(tx, ty, y.toFloat(), dist, behind))
                                     }
                                 }
                             }
@@ -2905,8 +3084,30 @@ class BestiaryEngine(
             }
             y += stepY
         }
-        val chosenOpen = bestCloseOpen ?: bestOpen
-        return if (allowBlocked) chosenOpen ?: bestBlocked else chosenOpen
+
+        openCands.sortBy { it.dist }
+        blockedCands.sortBy { it.dist }
+
+        val checkNames = ignoredCreatureNames.isNotEmpty()
+        val nowMs = System.currentTimeMillis()
+        var ocrChecked = 0
+        fun pickFirstValid(cands: List<CandBar>): AnyTarget? {
+            for (c in cands) {
+                if (checkNames && ocrChecked < 4) {
+                    ocrChecked++
+                    val name = readCreatureNameAboveBar(bitmap, c.tx, c.barY, tileSize)
+                    if (isCreatureNameIgnored(name)) {
+                        blacklistSpot(c.tx, c.ty, nowMs + 3500L)
+                        continue
+                    }
+                }
+                return AnyTarget(c.tx, c.ty, c.dist, isLocked = false)
+            }
+            return null
+        }
+
+        val chosenOpen = pickFirstValid(openCands)
+        return if (allowBlocked) chosenOpen ?: pickFirstValid(blockedCands) else chosenOpen
     }
 
     private fun isMonsterHpBarPixel(pixel: Int): Boolean {
@@ -2988,7 +3189,7 @@ class BestiaryEngine(
         val halfBar = (tileSize * 0.22f).toInt().coerceIn(8, 28)
         val barStep = (halfBar / 4).coerceAtLeast(2)
         val maxBarH = (tileSize * 0.14f).toInt().coerceIn(4, 18)
-        val minSpan = (tileSize * 0.15f).toInt().coerceAtLeast(5)
+        val minSpan = (tileSize * 0.20f).toInt().coerceAtLeast(6)
 
         val centers = mutableListOf<PointF>()
         val minClusterX = tileSize * 0.68f
@@ -3062,9 +3263,9 @@ class BestiaryEngine(
                                 if (hasRealFrame) {
                                     val tx = midX.toFloat()
                                     val ty = y.toFloat()
-                                    // Barra do próprio jogador fica centralizada exatamente acima do personagem
-                                    val isPlayerBar = abs(tx - charX) < tileSize * 0.48f &&
-                                        y < (charY - tileSize * 0.35f) && y > (charY - tileSize * 1.25f)
+                                    // v126: Exclusão segura da barra do próprio jogador (cobre leve deslocamento andando!)
+                                    val isPlayerBar = abs(tx - charX) < tileSize * 0.62f &&
+                                        y < (charY - tileSize * 0.28f) && y > (charY - tileSize * 1.38f)
                                     // Converte barra de HP -> corpo do mob (~0.72 tile abaixo da barra)
                                     val mobDxTiles = abs(tx - charX) / tileSize
                                     val mobDyTiles = abs((ty + tileSize * 0.72f) - charY) / tileSize
@@ -3083,6 +3284,15 @@ class BestiaryEngine(
                 x += stepX
             }
             y += stepY
+        }
+        // v126: Se o usuário ignorou criaturas (ex.: Porco, Pombo), não conta elas para disparar Enfurecer Peq.!
+        if (ignoredCreatureNames.isNotEmpty() && centers.size >= 2) {
+            var validCount = 0
+            for (c in centers) {
+                val nm = readCreatureNameAboveBar(bitmap, c.x, c.y, tileSize)
+                if (!isCreatureNameIgnored(nm)) validCount++
+            }
+            return validCount
         }
         return centers.size
     }

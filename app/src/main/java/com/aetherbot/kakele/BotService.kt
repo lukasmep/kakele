@@ -6,6 +6,7 @@ import android.annotation.SuppressLint
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.content.res.Configuration
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -138,14 +139,15 @@ class BotService : AccessibilityService() {
         var intervalSec: Int = 30,
         var minMobs: Int = 0, // 0 = sempre no tempo | 2+/3+/4+/5+ = só dispara com X+ mobs na tela
         var point: PointF = PointF(0f, 0f),
-        var lastCastTime: Long = 0L
+        var lastCastTime: Long = 0L,
+        var inPreset: Boolean = false // v126: lembra se faz parte do seu kit para Ligar/Desligar Todas de uma vez!
     )
 
     private val spellSlots = listOf(
         SpellSlot("magia_1", "Peq. Adrenalina", "Peq. Adrenalina", false, false, 175),
         SpellSlot("magia_2", "Fúria Leve", "Fúria Leve", false, false, 175),
         SpellSlot("magia_3", "Sanguessuga", "Sanguessuga", false, false, 175),
-        SpellSlot("magia_4", "Enfurecer Peq.", "Enfurecer Peq.", false, false, 5, 2),
+        SpellSlot("magia_4", "Enfurecer Peq.", "Enfurecer Peq.", false, false, 3, 2),
         SpellSlot("magia_5", "Aceleração", "Aceleração", false, false, 30),
         SpellSlot("mdef_1", "Defesa 1", "Defesa 1", true, false, 30),
         SpellSlot("mdef_2", "Defesa 2", "Defesa 2", true, false, 60),
@@ -158,8 +160,13 @@ class BotService : AccessibilityService() {
     private var spellTitleTv: TextView? = null
     private var spellNameEdit: EditText? = null
     private var spellToggleBtn: TextView? = null
+    private var spellMasterAllBtn: TextView? = null
     private var spellCalibBtn: TextView? = null
     private var spellTimerEdit: EditText? = null
+    private var masterSetupBtn: TextView? = null
+    private var ignoreMobEdit: EditText? = null
+    private var ignoreMobInfoTv: TextView? = null
+    private var ignoredCreaturesRaw: String = ""
 
     private fun resolveSpellTapPoint(slot: SpellSlot, frame: Bitmap): PointF? {
         if (slot.point.x > 0f && slot.point.y > 0f) return slot.point
@@ -207,7 +214,7 @@ class BotService : AccessibilityService() {
             val intervalMs = slot.intervalSec.coerceAtLeast(1) * 1000L
             val isPurpleSlot = slot.key == "magia_4"
             val elapsed = if (slot.lastCastTime == 0L) Long.MAX_VALUE else (now - slot.lastCastTime)
-            val visualFastReady = isPurpleSlot && elapsed >= 2050L && engine.isPurpleSpellReady(frame, pt)
+            val visualFastReady = isPurpleSlot && elapsed >= 1900L && engine.isPurpleSpellReady(frame, pt)
             val timerReady = if (isPurpleSlot) {
                 visualFastReady || (elapsed >= intervalMs.coerceAtLeast(3500L))
             } else {
@@ -242,6 +249,7 @@ class BotService : AccessibilityService() {
         prefs.edit()
             .putString("spell_${slot.key}_name", slot.label)
             .putBoolean("spell_${slot.key}_en", slot.enabled)
+            .putBoolean("spell_${slot.key}_preset", slot.inPreset)
             .putInt("spell_${slot.key}_sec", slot.intervalSec)
             .putInt("spell_${slot.key}_mobs", slot.minMobs)
             .putFloat("spell_${slot.key}_x", slot.point.x)
@@ -571,6 +579,7 @@ class BotService : AccessibilityService() {
             val savedName = prefs.getString("spell_${slot.key}_name", null)?.trim()
             slot.label = if (!savedName.isNullOrEmpty()) savedName else slot.defaultLabel
             slot.enabled = prefs.getBoolean("spell_${slot.key}_en", false)
+            slot.inPreset = prefs.getBoolean("spell_${slot.key}_preset", slot.enabled)
             slot.intervalSec = prefs.getInt("spell_${slot.key}_sec", slot.intervalSec).coerceAtLeast(1)
             slot.minMobs = prefs.getInt("spell_${slot.key}_mobs", slot.minMobs).coerceIn(0, 8)
             slot.point = PointF(
@@ -579,6 +588,8 @@ class BotService : AccessibilityService() {
             )
             slot.lastCastTime = 0L
         }
+        ignoredCreaturesRaw = prefs.getString("ignored_creatures_csv", "") ?: ""
+        engine.setIgnoredCreatureNamesRaw(ignoredCreaturesRaw)
         syncComboPointsFromMagiaFallback()
         syncCustomSpellsToEngine()
     }
@@ -764,7 +775,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v125"
+            text = "⠿ v126"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1053,6 +1064,14 @@ class BotService : AccessibilityService() {
     private fun buildAtkPanel(ctx: Context): View {
         val col = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
 
+        // v126: Botão Mestre para ligar/desligar TODAS as configurações salvas de uma vez + salvar setup atual
+        val setupRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+        masterSetupBtn = makeActionBtn(ctx, "⚡ Ligar Meu Setup", "#0F766E") { toggleMasterSetupAction() }
+        val saveSetupBtn = makeActionBtn(ctx, "💾", "#1E3A8A") { saveCurrentSetupPresetAction() }
+        setupRow.addView(masterSetupBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
+        setupRow.addView(saveSetupBtn, LinearLayout.LayoutParams(dp(38), ViewGroup.LayoutParams.WRAP_CONTENT))
+        col.addView(setupRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) })
+
         val spellRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
         hurMainBtn = makeActionBtn(ctx, "Hur: OFF") { toggleHurAction() }
         atksMainBtn = makeActionBtn(ctx, "AtkS: OFF") { toggleAtkSAction() }
@@ -1068,6 +1087,53 @@ class BotService : AccessibilityService() {
 
         pauseMainBtn = makeActionBtn(ctx, "⏸ Pausar Bot") { togglePauseAction() }
         col.addView(pauseMainBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
+
+        // v126: Lista de Criaturas Ignoradas no Auto Ataque (ex.: Porco, Pombo)
+        val ignCard = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(6), dp(5), dp(6), dp(5))
+            background = makeBg(Color.argb(200, 30, 41, 59), 7, Color.argb(75, 248, 113, 113), 1)
+        }
+        val ignTitle = TextView(ctx).apply {
+            text = "🚫 IGNORAR NO AUTO ATK (vírgula):"
+            textSize = 9.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#FCA5A5"))
+        }
+        ignCard.addView(ignTitle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(3) })
+        val ignRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val ignEdit = EditText(ctx).apply {
+            hint = "Ex: Porco, Pombo"
+            setText(ignoredCreaturesRaw)
+            setHintTextColor(Color.parseColor("#64748B"))
+            setTextColor(Color.WHITE)
+            textSize = 10f
+            isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            setPadding(dp(6), dp(4), dp(6), dp(4))
+            background = makeBg(Color.argb(230, 15, 23, 42), 5, Color.argb(80, 148, 163, 184), 1)
+            setOnFocusChangeListener { _, hasFocus -> setHudFocusable(hasFocus) }
+            setOnClickListener { setHudFocusable(true); requestFocus() }
+        }
+        ignoreMobEdit = ignEdit
+        val ignSaveBtn = makeActionBtn(ctx, "✓", "#15803D") {
+            val raw = ignoreMobEdit?.text?.toString()?.trim().orEmpty()
+            applyIgnoredCreaturesRaw(raw, savePrefs = true)
+            setHudFocusable(false)
+            ignoreMobEdit?.clearFocus()
+            setStatusText(if (raw.isEmpty()) "Lista de ignorados limpa!" else "🚫 Ignorando: $raw")
+        }
+        ignRow.addView(ignEdit, LinearLayout.LayoutParams(0, dp(29), 1f).apply { marginEnd = dp(4) })
+        ignRow.addView(ignSaveBtn, LinearLayout.LayoutParams(dp(34), dp(29)))
+        ignCard.addView(ignRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(2) })
+        val ignInfo = TextView(ctx).apply {
+            textSize = 9f
+            setTextColor(Color.parseColor("#CBD5E1"))
+        }
+        ignoreMobInfoTv = ignInfo
+        ignCard.addView(ignInfo)
+        refreshIgnoredCreaturesUi()
+        col.addView(ignCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
 
         // Card Bestiário: Porco
         val card = LinearLayout(ctx).apply {
@@ -1245,6 +1311,10 @@ class BotService : AccessibilityService() {
         }
         col.addView(title, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(3) })
 
+        // v126: Botão mestre para ativar ou desativar TODAS as suas magias salvas de uma vez!
+        spellMasterAllBtn = makeActionBtn(ctx, "⚡ Todas Magias: OFF", "#1E293B") { toggleAllSpellsMasterAction() }
+        col.addView(spellMasterAllBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(4) })
+
         spellSubTabBtns.clear()
 
         // Grade compacta de sub-abas: 3 colunas x 3 linhas (Magia 1..5 + M. Def 1..4)
@@ -1327,6 +1397,7 @@ class BotService : AccessibilityService() {
                 return@makeActionBtn
             }
             slot.enabled = !slot.enabled
+            slot.inPreset = slot.enabled
             if (slot.enabled) slot.lastCastTime = 0L
             saveSpellSlot(slot)
             syncCustomSpellsToEngine()
@@ -1507,14 +1578,248 @@ class BotService : AccessibilityService() {
                 1
             )
         }
+        val activeCnt = spellSlots.count { it.enabled }
+        val presetCnt = spellSlots.count { it.inPreset && ((it.point.x > 0f && it.point.y > 0f) || it.key == "magia_4") }
+        spellMasterAllBtn?.text = if (activeCnt > 0) {
+            "⚡ Todas Magias: ON ($activeCnt ativas)"
+        } else if (presetCnt > 0) {
+            "⚡ Ativar Todas Salvas ($presetCnt)"
+        } else {
+            "⚡ Todas Magias: OFF"
+        }
+        spellMasterAllBtn?.background = if (activeCnt > 0) {
+            makeBg(Color.parseColor("#15803D"), 6, Color.parseColor("#4ADE80"), 1)
+        } else {
+            makeBg(Color.parseColor("#1E293B"), 6, Color.argb(80, 148, 163, 184), 1)
+        }
+        refreshMasterSetupButtonUi()
+    }
+
+    private fun toggleAllSpellsMasterAction() {
+        val anyOn = spellSlots.any { it.enabled }
+        if (anyOn) {
+            // Salva as que estavam ligadas no preset antes de desligar todas!
+            for (s in spellSlots) {
+                if (s.enabled) s.inPreset = true
+                s.enabled = false
+                saveSpellSlot(s)
+            }
+            syncCustomSpellsToEngine()
+            stopLoopIfIdle()
+            refreshMagiaPanelUi()
+            setStatusText("⚡ Todas as magias desligadas (perfil mantido!)")
+        } else {
+            // Liga todas do preset; se ainda não houver preset marcado, liga todas que já estiverem calibradas!
+            val presetTargets = spellSlots.filter { it.inPreset && ((it.point.x > 0f && it.point.y > 0f) || it.key == "magia_4") }
+            val targets = if (presetTargets.isNotEmpty()) {
+                presetTargets
+            } else {
+                spellSlots.filter { (it.point.x > 0f && it.point.y > 0f) || it.key == "magia_4" }
+            }
+            if (targets.isEmpty()) {
+                setStatusText("Calibre ao menos 1 magia antes!")
+                return
+            }
+            for (s in targets) {
+                s.enabled = true
+                s.inPreset = true
+                s.lastCastTime = 0L
+                saveSpellSlot(s)
+            }
+            syncCustomSpellsToEngine()
+            autoUnpauseIfNeeded()
+            ensureLoopRunning(forceRestart = true)
+            refreshMagiaPanelUi()
+            setStatusText("⚡ ${targets.size} magia(s) ativadas de uma vez!")
+        }
+    }
+
+    private fun applyIgnoredCreaturesRaw(raw: String, savePrefs: Boolean) {
+        ignoredCreaturesRaw = raw.trim()
+        engine.setIgnoredCreatureNamesRaw(ignoredCreaturesRaw)
+        if (savePrefs) {
+            val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().putString("ignored_creatures_csv", ignoredCreaturesRaw).apply()
+        }
+        if (ignoreMobEdit?.hasFocus() != true) {
+            ignoreMobEdit?.setText(ignoredCreaturesRaw)
+        }
+        refreshIgnoredCreaturesUi()
+    }
+
+    private fun refreshIgnoredCreaturesUi() {
+        ignoreMobInfoTv?.text = if (ignoredCreaturesRaw.isBlank()) {
+            "Atacando todas as criaturas (nenhuma ignorada)"
+        } else {
+            "Ativo: ignorando $ignoredCreaturesRaw"
+        }
+    }
+
+    private fun saveCurrentSetupPresetAction() {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        for (s in spellSlots) {
+            s.inPreset = s.enabled
+            saveSpellSlot(s)
+        }
+        prefs.edit()
+            .putBoolean("setup_saved", true)
+            .putBoolean("setup_auto_atk", engine.isAutoAtkEnabled)
+            .putBoolean("setup_combo_atk", engine.isComboAtkEnabled)
+            .putBoolean("setup_hur", engine.isAutoHurEnabled)
+            .putBoolean("setup_atks", engine.isAutoAtkSEnabled)
+            .putBoolean("setup_heal_spell", engine.isHealSpellEnabled)
+            .putBoolean("setup_hp_pot", engine.isHpPotEnabled)
+            .putBoolean("setup_mp_pot", engine.isMpPotEnabled)
+            .putBoolean("setup_low_hp", engine.isLowHpAlertEnabled)
+            .putString("ignored_creatures_csv", ignoredCreaturesRaw)
+            .apply()
+        refreshMagiaPanelUi()
+        refreshMasterSetupButtonUi()
+        setStatusText("💾 Meu Setup salvo (Magias, Heal, Combo e Auto Atk)!")
+    }
+
+    private fun refreshMasterSetupButtonUi() {
+        val runningNow = !engine.isPaused && (
+            engine.isAutoAtkEnabled || engine.isComboAtkEnabled ||
+                engine.isAutoHurEnabled || engine.isAutoAtkSEnabled ||
+                engine.isHealingActive() || spellSlots.any { it.enabled }
+            )
+        masterSetupBtn?.text = if (runningNow) "⏹ Desligar Tudo" else "⚡ Ligar Meu Setup"
+        masterSetupBtn?.background = if (runningNow) {
+            makeBg(Color.parseColor("#B91C1C"), 6, Color.parseColor("#F87171"), 1)
+        } else {
+            makeBg(Color.parseColor("#0F766E"), 6, Color.parseColor("#2DD4BF"), 1)
+        }
+    }
+
+    private fun toggleMasterSetupAction() {
+        val runningNow = !engine.isPaused && (
+            engine.isAutoAtkEnabled || engine.isComboAtkEnabled ||
+                engine.isAutoHurEnabled || engine.isAutoAtkSEnabled ||
+                engine.isHealingActive() || spellSlots.any { it.enabled }
+            )
+        if (runningNow) {
+            // Desliga todas as funções preservando o preset salvo!
+            if (engine.isAutoAtkEnabled) toggleAutoAtkAction()
+            if (engine.isComboAtkEnabled) toggleComboAtkAction()
+            if (engine.isAutoHurEnabled) toggleHurAction()
+            if (engine.isAutoAtkSEnabled) toggleAtkSAction()
+            if (engine.isWaypointsEnabled) toggleWaypointsAction()
+            for (s in spellSlots) {
+                if (s.enabled) s.inPreset = true
+                s.enabled = false
+                saveSpellSlot(s)
+            }
+            syncCustomSpellsToEngine()
+            engine.isHealSpellEnabled = false
+            engine.isHpPotEnabled = false
+            engine.isMpPotEnabled = false
+            healSpellCheck?.isChecked = false
+            hpPotCheck?.isChecked = false
+            mpPotCheck?.isChecked = false
+            stopLoopIfIdle()
+            refreshMagiaPanelUi()
+            refreshMasterSetupButtonUi()
+            setStatusText("⏹ Tudo desligado! Toque ⚡ Ligar Meu Setup para retomar.")
+            return
+        }
+
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val hasSetup = prefs.getBoolean("setup_saved", false)
+        autoUnpauseIfNeeded()
+
+        // 1) Ativa magias do perfil salvo (ou calibradas)
+        val presetSpells = spellSlots.filter { it.inPreset && ((it.point.x > 0f && it.point.y > 0f) || it.key == "magia_4") }
+        val toEnableSpells = if (presetSpells.isNotEmpty()) presetSpells else spellSlots.filter { it.point.x > 0f && it.point.y > 0f }
+        for (s in toEnableSpells) {
+            s.enabled = true
+            s.inPreset = true
+            s.lastCastTime = 0L
+            saveSpellSlot(s)
+        }
+        syncCustomSpellsToEngine()
+
+        // 2) Restaura Heal salvo
+        val wantHeal = prefs.getBoolean("setup_heal_spell", prefs.getBoolean("heal_spell_on", false))
+        val wantHp = prefs.getBoolean("setup_hp_pot", prefs.getBoolean("hp_pot_on", false))
+        val wantMp = prefs.getBoolean("setup_mp_pot", prefs.getBoolean("mp_pot_on", false))
+        val wantAlert = prefs.getBoolean("setup_low_hp", prefs.getBoolean("low_hp_alert_on", false))
+        engine.isHealSpellEnabled = wantHeal; healSpellCheck?.isChecked = wantHeal
+        engine.isHpPotEnabled = wantHp; hpPotCheck?.isChecked = wantHp
+        engine.isMpPotEnabled = wantMp; mpPotCheck?.isChecked = wantMp
+        engine.isLowHpAlertEnabled = wantAlert; lowHpAlertCheck?.isChecked = wantAlert
+
+        // 3) Restaura Combo / Hur / AtkS / Auto Atk
+        if (prefs.getBoolean("setup_combo_atk", false) && !engine.isComboAtkEnabled) toggleComboAtkAction()
+        if (prefs.getBoolean("setup_hur", false) && !engine.isAutoHurEnabled) toggleHurAction()
+        if (prefs.getBoolean("setup_atks", false) && !engine.isAutoAtkSEnabled) toggleAtkSAction()
+        if ((!hasSetup || prefs.getBoolean("setup_auto_atk", true)) && !engine.isAutoAtkEnabled) toggleAutoAtkAction()
+
+        ensureLoopRunning(forceRestart = true)
+        refreshMagiaPanelUi()
+        refreshMasterSetupButtonUi()
+        setStatusText("⚡ Meu Setup ATIVADO (${toEnableSpells.size} magias)!")
+    }
+
+    private fun buildFullBackupJsonObject(): JSONObject {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val root = JSONObject()
+        root.put("__aether_backup__", 126)
+        root.put("hunts", JSONObject(savedHunts.toString()))
+
+        val spellsArr = JSONArray()
+        for (s in spellSlots) {
+            spellsArr.put(JSONObject().apply {
+                put("key", s.key)
+                put("label", s.label)
+                put("enabled", s.enabled)
+                put("inPreset", s.inPreset || s.enabled)
+                put("sec", s.intervalSec)
+                put("mobs", s.minMobs)
+                put("x", s.point.x.toDouble())
+                put("y", s.point.y.toDouble())
+            })
+        }
+        root.put("spells", spellsArr)
+
+        val calibsObj = JSONObject()
+        for (k in calibBaseLabels.keys) {
+            val x = prefs.getFloat("${k}_x", 0f)
+            val y = prefs.getFloat("${k}_y", 0f)
+            if (x > 0f && y > 0f) {
+                calibsObj.put(k, JSONObject().put("x", x.toDouble()).put("y", y.toDouble()))
+            }
+        }
+        root.put("calibs", calibsObj)
+
+        root.put("heal", JSONObject().apply {
+            put("healOn", engine.isHealSpellEnabled); put("healThr", engine.healSpellThreshold)
+            put("hpOn", engine.isHpPotEnabled); put("hpThr", engine.hpPotThreshold)
+            put("mpOn", engine.isMpPotEnabled); put("mpThr", engine.mpPotThreshold)
+            put("alertOn", engine.isLowHpAlertEnabled); put("alertThr", engine.lowHpAlertThreshold)
+        })
+        root.put("ignoredCreatures", ignoredCreaturesRaw)
+        root.put("setup", JSONObject().apply {
+            put("autoAtk", engine.isAutoAtkEnabled || prefs.getBoolean("setup_auto_atk", true))
+            put("comboAtk", engine.isComboAtkEnabled || prefs.getBoolean("setup_combo_atk", false))
+            put("hur", engine.isAutoHurEnabled || prefs.getBoolean("setup_hur", false))
+            put("atks", engine.isAutoAtkSEnabled || prefs.getBoolean("setup_atks", false))
+        })
+        return root
     }
 
     private fun parseValidHuntsJson(text: String?): JSONObject? {
         if (text.isNullOrBlank()) return null
         val trimmed = text.trim()
-        if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null
+        val startIdx = trimmed.indexOf('{')
+        val endIdx = trimmed.lastIndexOf('}')
+        if (startIdx < 0 || endIdx <= startIdx) return null
+        val sub = trimmed.substring(startIdx, endIdx + 1)
         return try {
-            val obj = JSONObject(trimmed)
+            val obj = JSONObject(sub)
+            if (obj.has("__aether_backup__")) {
+                return obj
+            }
             var validCount = 0
             val it = obj.keys()
             while (it.hasNext()) {
@@ -1533,15 +1838,33 @@ class BotService : AccessibilityService() {
         }
     }
 
+    private fun shareBackupJsonAction() {
+        if (savedHunts.length() == 0 && draftWaypoints.isNotEmpty()) {
+            saveCurrentHuntAction()
+        }
+        val jsonText = buildFullBackupJsonObject().toString()
+        runCatching {
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "Backup AetherBot Kakele (Rotas + Magias + Config)")
+                putExtra(Intent.EXTRA_TEXT, jsonText)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val chooser = Intent.createChooser(sendIntent, "Salvar/Enviar Backup (WhatsApp, Notas...)").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(chooser)
+            setStatusText("📤 Envie o texto pro seu WhatsApp/Notas para restaurar sempre!")
+        }.onFailure {
+            setStatusText("Não foi possível abrir compartilhamento: ${it.message}")
+        }
+    }
+
     private fun exportHuntsToPhoneAction() {
         if (savedHunts.length() == 0 && draftWaypoints.isNotEmpty()) {
             saveCurrentHuntAction()
         }
-        if (savedHunts.length() == 0) {
-            setStatusText("Nenhuma Hunt salva para exportar!")
-            return
-        }
-        val jsonText = savedHunts.toString(2)
+        val jsonText = buildFullBackupJsonObject().toString(2)
         val fileName = "KakeleBot_Hunts.json"
         var savedWhere = ""
         try {
@@ -1610,26 +1933,122 @@ class BotService : AccessibilityService() {
     }
 
     private fun applyImportedHuntsObject(imported: JSONObject, loadedFrom: String): Boolean {
+        val isFullBackup = imported.has("__aether_backup__")
+        val huntsObj = if (isFullBackup) imported.optJSONObject("hunts") ?: JSONObject() else imported
+
         var count = 0
         var lastKey = ""
-        val keys = imported.keys()
+        val keys = huntsObj.keys()
         while (keys.hasNext()) {
             val k = keys.next()
-            val arr = imported.optJSONArray(k) ?: continue
+            val arr = huntsObj.optJSONArray(k) ?: continue
             savedHunts.put(k, arr)
             lastKey = k
             count++
         }
-        if (count == 0) {
-            setStatusText("Nenhuma Hunt válida no JSON!")
+        var restoredConfig = false
+        if (isFullBackup) {
+            // Restaura calibrações
+            imported.optJSONObject("calibs")?.let { calibs ->
+                val cKeys = calibs.keys()
+                while (cKeys.hasNext()) {
+                    val ck = cKeys.next()
+                    val cObj = calibs.optJSONObject(ck) ?: continue
+                    val pt = PointF(cObj.optDouble("x", 0.0).toFloat(), cObj.optDouble("y", 0.0).toFloat())
+                    if (pt.x > 0f && pt.y > 0f) {
+                        when (ck) {
+                            "attackBtn" -> engine.attackButton = pt
+                            "chaseBtn" -> engine.chaseButton = pt
+                            "hurBtn" -> engine.hurButton = pt
+                            "atkSBtn" -> engine.atkSButton = pt
+                            "comboAtkSpeedBtn" -> engine.comboAtkSpeedButton = pt
+                            "comboDmgBtn" -> engine.comboDmgButton = pt
+                            "comboLeechBtn" -> engine.comboLeechButton = pt
+                            "healSpellBtn" -> engine.healSpellButton = pt
+                            "hpPotBtn" -> engine.hpPotButton = pt
+                            "mpPotBtn" -> engine.mpPotButton = pt
+                            "touchpadCenter" -> engine.touchpadCenter = pt
+                            "minimapCenter" -> engine.minimapCenter = pt
+                        }
+                        saveCalibration(ck, pt)
+                        restoredConfig = true
+                    }
+                }
+            }
+            // Restaura magias da aba Magia
+            imported.optJSONArray("spells")?.let { sArr ->
+                for (i in 0 until sArr.length()) {
+                    val sObj = sArr.optJSONObject(i) ?: continue
+                    val sKey = sObj.optString("key", "")
+                    val slot = spellSlots.firstOrNull { it.key == sKey } ?: continue
+                    val lbl = sObj.optString("label", "").trim()
+                    if (lbl.isNotEmpty()) slot.label = lbl
+                    slot.enabled = sObj.optBoolean("enabled", false)
+                    slot.inPreset = sObj.optBoolean("inPreset", slot.enabled)
+                    slot.intervalSec = sObj.optInt("sec", slot.intervalSec).coerceAtLeast(1)
+                    slot.minMobs = sObj.optInt("mobs", slot.minMobs).coerceIn(0, 8)
+                    val sx = sObj.optDouble("x", 0.0).toFloat()
+                    val sy = sObj.optDouble("y", 0.0).toFloat()
+                    if (sx > 0f && sy > 0f) slot.point = PointF(sx, sy)
+                    slot.lastCastTime = 0L
+                    saveSpellSlot(slot)
+                    restoredConfig = true
+                }
+            }
+            // Restaura Heal
+            imported.optJSONObject("heal")?.let { hObj ->
+                engine.isHealSpellEnabled = hObj.optBoolean("healOn", engine.isHealSpellEnabled)
+                engine.healSpellThreshold = hObj.optInt("healThr", engine.healSpellThreshold)
+                engine.isHpPotEnabled = hObj.optBoolean("hpOn", engine.isHpPotEnabled)
+                engine.hpPotThreshold = hObj.optInt("hpThr", engine.hpPotThreshold)
+                engine.isMpPotEnabled = hObj.optBoolean("mpOn", engine.isMpPotEnabled)
+                engine.mpPotThreshold = hObj.optInt("mpThr", engine.mpPotThreshold)
+                engine.isLowHpAlertEnabled = hObj.optBoolean("alertOn", engine.isLowHpAlertEnabled)
+                engine.lowHpAlertThreshold = hObj.optInt("alertThr", engine.lowHpAlertThreshold)
+                healSpellCheck?.isChecked = engine.isHealSpellEnabled
+                hpPotCheck?.isChecked = engine.isHpPotEnabled
+                mpPotCheck?.isChecked = engine.isMpPotEnabled
+                lowHpAlertCheck?.isChecked = engine.isLowHpAlertEnabled
+                healSpellValTv?.text = "${engine.healSpellThreshold}%"
+                hpPotValTv?.text = "${engine.hpPotThreshold}%"
+                mpPotValTv?.text = "${engine.mpPotThreshold}%"
+                lowHpValTv?.text = "${engine.lowHpAlertThreshold}%"
+                saveAndSyncHealing()
+                restoredConfig = true
+            }
+            if (imported.has("ignoredCreatures")) {
+                applyIgnoredCreaturesRaw(imported.optString("ignoredCreatures", ""), savePrefs = true)
+                restoredConfig = true
+            }
+            imported.optJSONObject("setup")?.let { st ->
+                val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                prefs.edit()
+                    .putBoolean("setup_saved", true)
+                    .putBoolean("setup_auto_atk", st.optBoolean("autoAtk", true))
+                    .putBoolean("setup_combo_atk", st.optBoolean("comboAtk", false))
+                    .putBoolean("setup_hur", st.optBoolean("hur", false))
+                    .putBoolean("setup_atks", st.optBoolean("atks", false))
+                    .apply()
+            }
+            syncComboPointsFromMagiaFallback()
+            syncCustomSpellsToEngine()
+            refreshCalibButtonsUi()
+            refreshMagiaPanelUi()
+        }
+
+        if (count == 0 && !restoredConfig) {
+            setStatusText("Nenhuma Hunt ou configuração válida no JSON!")
             return false
         }
-        persistHunts()
-        refreshHuntsSpinner(lastKey, loadIntoDraft = true)
+        if (count > 0) {
+            persistHunts()
+            refreshHuntsSpinner(lastKey, loadIntoDraft = true)
+        }
         pasteJsonBox?.visibility = View.GONE
         pasteJsonEdit?.setText("")
         setHudFocusable(false)
-        setStatusText("📂 $count Hunt(s) carregadas ($loadedFrom) — $lastKey pronta!")
+        val cfgTxt = if (restoredConfig) " + Magias/Config" else ""
+        setStatusText("📂 $count Hunt(s)$cfgTxt carregadas ($loadedFrom)!")
         return true
     }
 
@@ -1832,10 +2251,12 @@ class BotService : AccessibilityService() {
         col.addView(btnRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) })
 
         val fileRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
-        val exportBtn = makeActionBtn(ctx, "💾 Salvar Celular", "#0F766E") { exportHuntsToPhoneAction() }
+        val exportBtn = makeActionBtn(ctx, "💾 Salvar Tudo", "#0F766E") { exportHuntsToPhoneAction() }
         val importBtn = makeActionBtn(ctx, "📂 Carregar", "#4338CA") { importHuntsFromPhoneAction() }
-        fileRow.addView(exportBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
-        fileRow.addView(importBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val shareBtn = makeActionBtn(ctx, "📤", "#0369A1") { shareBackupJsonAction() }
+        fileRow.addView(exportBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(3) })
+        fileRow.addView(importBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(3) })
+        fileRow.addView(shareBtn, LinearLayout.LayoutParams(dp(36), ViewGroup.LayoutParams.WRAP_CONTENT))
         col.addView(fileRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) })
 
         // v116: Caixa inline "📋 Colar Rota JSON" (abre automaticamente se o Android 15 bloquear arquivo antigo)
@@ -1965,6 +2386,7 @@ class BotService : AccessibilityService() {
 
     private fun switchTab(tabName: String) {
         currentTab = tabName
+        pasteJsonBox?.visibility = View.GONE
         setHudFocusable(false)
         for ((key, panel) in tabPanels) {
             panel.visibility = if (key == tabName) View.VISIBLE else View.GONE
@@ -2094,6 +2516,7 @@ class BotService : AccessibilityService() {
         else makeBg(Color.parseColor("#1E293B"), 6, Color.argb(80, 148, 163, 184), 1)
         autoAtkBtn?.text = if (next) "⚔ Auto Atk: ON" else "⚔ Auto Atk: OFF"
         if (next) ensureLoopRunning(forceRestart = true) else stopLoopIfIdle()
+        refreshMasterSetupButtonUi()
     }
 
     private fun syncPauseUi(paused: Boolean) {
@@ -2816,48 +3239,9 @@ class BotService : AccessibilityService() {
      */
     private fun sanitizeGlobalCoords(raw: List<IntArray>): List<IntArray> {
         if (raw.size <= 1) return raw
-        // v125: Pré-cura cluster inicial corrompido na dezena (ex.: 146,408..152,405 quando a rota é 102..106)!
+        // v126: Removido o pré-passo por mediana global (ele distorcia rotas largas de 40+ tiles como 144 -> 101!).
+        // Mantém 100% da caminhada real intacta e descarta/repara apenas picos isolados entre vizinhos imediatos!
         val workRaw = raw.map { intArrayOf(it[0], it[1], it[2]) }
-        if (workRaw.size >= 5) {
-            val byZ = workRaw.groupBy { it[2] }
-            for ((z, pts) in byZ) {
-                val xs = pts.map { it[0] }.sorted()
-                val ys = pts.map { it[1] }.sorted()
-                val medX = xs[xs.size / 2]
-                val medY = ys[ys.size / 2]
-                val smX = medX.toString()
-                val smY = medY.toString()
-                for (p in workRaw) {
-                    if (p[2] != z) continue
-                    if (kotlin.math.abs(p[1] - medY) <= 25 && kotlin.math.abs(p[0] - medX) in 18..65) {
-                        val sx = p[0].toString()
-                        if (sx.length == smX.length && sx.length >= 3 &&
-                            sx.substring(0, sx.length - 2) == smX.substring(0, smX.length - 2)
-                        ) {
-                            val tx = sx[sx.length - 2].digitToIntOrNull()
-                            val tm = smX[smX.length - 2].digitToIntOrNull()
-                            if (tx != null && tm != null && kotlin.math.abs(tx - tm) >= 2) {
-                                val cand = (medX / 10) * 10 + (p[0] % 10)
-                                if (kotlin.math.abs(cand - medX) <= 10) p[0] = cand
-                            }
-                        }
-                    }
-                    if (kotlin.math.abs(p[0] - medX) <= 25 && kotlin.math.abs(p[1] - medY) in 18..65) {
-                        val sy = p[1].toString()
-                        if (sy.length == smY.length && sy.length >= 3 &&
-                            sy.substring(0, sy.length - 2) == smY.substring(0, smY.length - 2)
-                        ) {
-                            val ty = sy[sy.length - 2].digitToIntOrNull()
-                            val tm = smY[smY.length - 2].digitToIntOrNull()
-                            if (ty != null && tm != null && kotlin.math.abs(ty - tm) >= 2) {
-                                val cand = (medY / 10) * 10 + (p[1] % 10)
-                                if (kotlin.math.abs(cand - medY) <= 10) p[1] = cand
-                            }
-                        }
-                    }
-                }
-            }
-        }
 
         val repaired = mutableListOf<IntArray>()
         for (idx in workRaw.indices) {
@@ -2874,8 +3258,8 @@ class BotService : AccessibilityService() {
                 val jump = kotlin.math.max(kotlin.math.abs(x - prev[0]), kotlin.math.abs(y - prev[1]))
                 if (jump > 14) {
                     val singleAxisGlitch =
-                        (kotlin.math.abs(y - prev[1]) <= 4 && kotlin.math.abs(x - prev[0]) in 15..65) ||
-                        (kotlin.math.abs(x - prev[0]) <= 4 && kotlin.math.abs(y - prev[1]) in 15..65)
+                        (kotlin.math.abs(y - prev[1]) <= 6 && kotlin.math.abs(x - prev[0]) in 15..65) ||
+                        (kotlin.math.abs(x - prev[0]) <= 6 && kotlin.math.abs(y - prev[1]) in 15..65)
                     if (singleAxisGlitch) continue
                     // v125: Teleporte real exige >= 2 pontos seguintes na nova região (ou 1 se no fim da rota)
                     var conf = 0
