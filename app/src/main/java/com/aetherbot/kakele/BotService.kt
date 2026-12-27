@@ -79,8 +79,15 @@ class BotService : AccessibilityService() {
     private var mapGuideView: View? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val workerExecutor = Executors.newSingleThreadExecutor()
+    @Volatile
+    private var workerExecutor = Executors.newSingleThreadExecutor()
     private val isProcessingFrame = AtomicBoolean(false)
+    @Volatile
+    private var frameLockStartedAt = 0L
+    @Volatile
+    private var workerExecStartedAt = 0L
+    @Volatile
+    private var lastFrameDoneAt = 0L
     private val tapToken = Any()
 
     @Volatile
@@ -102,6 +109,7 @@ class BotService : AccessibilityService() {
     // Migalhas de pão: toda posição nova lida durante a gravação (x, y, z). A rota final é reconstruída a partir delas.
     private val recCrumbs: MutableList<FloatArray> = java.util.Collections.synchronizedList(mutableListOf<FloatArray>())
     private var isLoopActive = false
+    @Volatile
     private var nextAvailableTapTime = 0L
     private var captureIntervalMs = 260L
     private var fishingCaptureIntervalMs = 110L
@@ -168,30 +176,49 @@ class BotService : AccessibilityService() {
     private fun processCustomSpells(frame: Bitmap, now: Long, monsterCount: Int): Boolean {
         if (isCalibrating || isRecordingRoute) return false
 
-        // Prioriza magias de mobs (ex.: magia roxa) com cooldown rápido (900ms) para não atrasar atrás do Hur/Combo
-        val ordered = spellSlots.sortedByDescending { it.minMobs }
-        for (slot in ordered) {
-            if (!slot.enabled) continue
+        // v124: Verifica primeiro se há algum buff de tempo (Combo Ataque ou aba Magia minMobs == 0) vencido!
+        // Assim o Enfurecer Peq. (2s) NUNCA rouba o cooldown global dos buffs de 3 minutos (Peq. Adrenalina / Fúria / Sanguessuga)!
+        val comboBuffPending = engine.isComboBuffDue(now)
+        var timedBuffPending = false
+        for (slot in spellSlots) {
+            if (!slot.enabled || slot.minMobs > 0) continue
+            if (engine.isComboAtkEnabled && (slot.key == "magia_1" || slot.key == "magia_2" || slot.key == "magia_3")) continue
+            val pt = resolveSpellTapPoint(slot, frame) ?: continue
+            val intervalMs = slot.intervalSec.coerceAtLeast(1) * 1000L
+            val elapsed = if (slot.lastCastTime == 0L) Long.MAX_VALUE else (now - slot.lastCastTime)
+            if (elapsed >= intervalMs) {
+                timedBuffPending = true
+                if (engine.canCastGlobalSpell(now)) {
+                    slot.lastCastTime = now
+                    engine.castExternalUiSpell(now, pt.x, pt.y)
+                    setStatusText("✨ ${slot.label} renovada (${slot.intervalSec}s)")
+                    return true
+                }
+            }
+        }
+
+        // Se algum buff do Combo ou da aba Magia está na fila esperando o CD global de 1.5s, segura a magia de mobs!
+        if (comboBuffPending || timedBuffPending) return false
+
+        // Agora dispara magias de mobs (ex.: Enfurecer Peq. com 2+ mobs colados)
+        for (slot in spellSlots) {
+            if (!slot.enabled || slot.minMobs <= 0) continue
             val pt = resolveSpellTapPoint(slot, frame) ?: continue
             val intervalMs = slot.intervalSec.coerceAtLeast(1) * 1000L
             val isPurpleSlot = slot.key == "magia_4"
             val elapsed = if (slot.lastCastTime == 0L) Long.MAX_VALUE else (now - slot.lastCastTime)
-            // v122: Dispara no instante exato em que a cortina escura de cooldown limpa (elapsed >= 1.1s),
-            // sem clicar cedo ("Você está exausto.") e sem esperar o timer de 5s quando já está pronta!
             val visualFastReady = isPurpleSlot && elapsed >= 1100L && engine.isPurpleSpellReady(frame, pt)
             val timerReady = if (isPurpleSlot) {
                 visualFastReady || (elapsed >= intervalMs.coerceAtLeast(3500L))
             } else {
                 elapsed >= intervalMs
             }
-            val mobReady = slot.minMobs == 0 || (monsterCount >= slot.minMobs)
-            val cdOk = if (slot.minMobs > 0) engine.canCastMobSpell(now) else engine.canCastGlobalSpell(now)
-            if (timerReady && mobReady && cdOk) {
+            val mobReady = monsterCount >= slot.minMobs
+            if (timerReady && mobReady && engine.canCastMobSpell(now)) {
                 slot.lastCastTime = now
                 engine.castExternalUiSpell(now, pt.x, pt.y)
-                val tag = if (slot.minMobs > 0) " ($monsterCount mobs)" else ""
                 val modeTag = if (visualFastReady && elapsed < intervalMs) "pronta" else "${slot.intervalSec}s"
-                setStatusText("✨ ${slot.label}$tag ativada ($modeTag)")
+                setStatusText("✨ ${slot.label} ($monsterCount mobs) ativada ($modeTag)")
                 return true
             }
         }
@@ -364,6 +391,36 @@ class BotService : AccessibilityService() {
         }
     }
 
+    // v123: Watchdog anti-travamento (Android 14/15 & HyperOS):
+    // Se takeScreenshot() perder callback ou travar por > 4.5s (ou nenhum frame completar em > 6s),
+    // destrava automaticamente isProcessingFrame e reinicia o loop sem precisar fechar o bot!
+    private val loopWatchdog: Runnable = object : Runnable {
+        override fun run() {
+            if (!isLoopActive || isCalibrating || isRecordingRoute || engine.isPaused || !isAnyFeatureActive()) {
+                return
+            }
+            val now = System.currentTimeMillis()
+            val lockedTooLong = isProcessingFrame.get() && frameLockStartedAt > 0L && (now - frameLockStartedAt) > 4500L
+            val idleTooLong = lastFrameDoneAt > 0L && (now - lastFrameDoneAt) > 6000L
+            val workerHung = workerExecStartedAt > 0L && (now - workerExecStartedAt) > 9000L
+
+            if (lockedTooLong || idleTooLong || workerHung) {
+                if (workerHung) {
+                    runCatching { workerExecutor.shutdownNow() }
+                    workerExecutor = Executors.newSingleThreadExecutor()
+                    workerExecStartedAt = 0L
+                }
+                isProcessingFrame.set(false)
+                frameLockStartedAt = 0L
+                nextAvailableTapTime = 0L
+                lastFrameDoneAt = now
+                mainHandler.removeCallbacks(frameLoop)
+                mainHandler.post(frameLoop)
+            }
+            mainHandler.postDelayed(this, 3000L)
+        }
+    }
+
     private fun isAnyFeatureActive(): Boolean {
         return !engine.isPaused && (
             engine.isRunning ||
@@ -420,7 +477,8 @@ class BotService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
-        stopAllInternal()
+        // v123: NÃO chama stopAllInternal() aqui! No Xiaomi HyperOS, interrupções passageiras do sistema
+        // disparavam onInterrupt() e desligavam todas as funções do bot por baixo dos panos mantendo o HUD "ON"!
     }
 
     override fun onDestroy() {
@@ -452,7 +510,11 @@ class BotService : AccessibilityService() {
     }
 
     private fun setStatusText(msg: String) {
-        statusFooterTv?.text = msg
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            statusFooterTv?.text = msg
+        } else {
+            mainHandler.post { statusFooterTv?.text = msg }
+        }
     }
 
     private fun saveCalibration(pointName: String, pt: PointF) {
@@ -486,6 +548,9 @@ class BotService : AccessibilityService() {
         engine.hpPotThreshold = prefs.getInt("hp_pot_thr", 50)
         engine.mpPotThreshold = prefs.getInt("mp_pot_thr", 45)
         engine.lowHpAlertThreshold = prefs.getInt("low_hp_alert_thr", 30)
+        engine.isHealSpellEnabled = prefs.getBoolean("heal_spell_on", false)
+        engine.isHpPotEnabled = prefs.getBoolean("hp_pot_on", false)
+        engine.isMpPotEnabled = prefs.getBoolean("mp_pot_on", false)
         engine.isLowHpAlertEnabled = prefs.getBoolean("low_hp_alert_on", false)
         engine.waypointPingPong = prefs.getBoolean("wp_ping_pong", true)
         wpReverse = prefs.getBoolean("wp_reverse", false)
@@ -514,6 +579,7 @@ class BotService : AccessibilityService() {
             )
             slot.lastCastTime = 0L
         }
+        syncComboPointsFromMagiaFallback()
         syncCustomSpellsToEngine()
     }
 
@@ -548,7 +614,11 @@ class BotService : AccessibilityService() {
         mainHandler.removeCallbacks(recordLoop)
         isLoopActive = false
         nextAvailableTapTime = 0L
+        isProcessingFrame.set(false)
+        frameLockStartedAt = 0L
+        workerExecStartedAt = 0L
         mainHandler.removeCallbacks(frameLoop)
+        mainHandler.removeCallbacks(loopWatchdog)
         mainHandler.removeCallbacksAndMessages(tapToken)
         engine.stop()
         syncCustomSpellsToEngine()
@@ -571,11 +641,19 @@ class BotService : AccessibilityService() {
 
     private fun ensureLoopRunning(forceRestart: Boolean = false) {
         if (engine.isPaused || isCalibrating || isRecordingRoute) return
+        val now = System.currentTimeMillis()
+        if (isProcessingFrame.get() && frameLockStartedAt > 0L && (now - frameLockStartedAt) > 2500L) {
+            isProcessingFrame.set(false)
+            frameLockStartedAt = 0L
+        }
         if (!isLoopActive || forceRestart) {
             captureIntervalMs = 260L
+            lastFrameDoneAt = now
             isLoopActive = true
             mainHandler.removeCallbacks(frameLoop)
+            mainHandler.removeCallbacks(loopWatchdog)
             mainHandler.post(frameLoop)
+            mainHandler.postDelayed(loopWatchdog, 3000L)
         }
     }
 
@@ -583,6 +661,7 @@ class BotService : AccessibilityService() {
         if (!isAnyFeatureActive()) {
             isLoopActive = false
             mainHandler.removeCallbacks(frameLoop)
+            mainHandler.removeCallbacks(loopWatchdog)
         }
     }
 
@@ -685,7 +764,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v122"
+            text = "⠿ v124"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -914,7 +993,7 @@ class BotService : AccessibilityService() {
         val initW = dp(285).coerceAtMost((dm.widthPixels * 0.58f).toInt())
         val initH = dp(268).coerceAtMost((dm.heightPixels * 0.78f).toInt())
         expandedHeightPx = initH
-        val startX = (dm.widthPixels * 0.24f).toInt().coerceAtMost((dm.widthPixels - initW).coerceAtLeast(0))
+        val startX = (dm.widthPixels * 0.29f).toInt().coerceAtMost((dm.widthPixels - initW).coerceAtLeast(0))
 
         val params = WindowManager.LayoutParams(
             initW,
@@ -1142,6 +1221,9 @@ class BotService : AccessibilityService() {
             .putInt("hp_pot_thr", engine.hpPotThreshold)
             .putInt("mp_pot_thr", engine.mpPotThreshold)
             .putInt("low_hp_alert_thr", engine.lowHpAlertThreshold)
+            .putBoolean("heal_spell_on", engine.isHealSpellEnabled)
+            .putBoolean("hp_pot_on", engine.isHpPotEnabled)
+            .putBoolean("mp_pot_on", engine.isMpPotEnabled)
             .putBoolean("low_hp_alert_on", engine.isLowHpAlertEnabled)
             .apply()
         if (engine.isHealingActive()) {
@@ -1969,14 +2051,30 @@ class BotService : AccessibilityService() {
         if (next) ensureLoopRunning(forceRestart = true) else stopLoopIfIdle()
     }
 
+    private fun syncComboPointsFromMagiaFallback() {
+        val sAs = spellSlots.firstOrNull { it.key == "magia_1" }?.point
+        val sDmg = spellSlots.firstOrNull { it.key == "magia_2" }?.point
+        val sLeech = spellSlots.firstOrNull { it.key == "magia_3" }?.point
+        if (engine.comboAtkSpeedButton.x <= 0f && sAs != null && sAs.x > 0f && sAs.y > 0f) {
+            engine.comboAtkSpeedButton = PointF(sAs.x, sAs.y)
+        }
+        if (engine.comboDmgButton.x <= 0f && sDmg != null && sDmg.x > 0f && sDmg.y > 0f) {
+            engine.comboDmgButton = PointF(sDmg.x, sDmg.y)
+        }
+        if (engine.comboLeechButton.x <= 0f && sLeech != null && sLeech.x > 0f && sLeech.y > 0f) {
+            engine.comboLeechButton = PointF(sLeech.x, sLeech.y)
+        }
+    }
+
     private fun toggleComboAtkAction() {
         val next = !engine.isComboAtkEnabled
         if (next) {
+            syncComboPointsFromMagiaFallback()
             val hasAs = engine.comboAtkSpeedButton.x > 0f && engine.comboAtkSpeedButton.y > 0f
             val hasDmg = engine.comboDmgButton.x > 0f && engine.comboDmgButton.y > 0f
             val hasLeech = engine.comboLeechButton.x > 0f && engine.comboLeechButton.y > 0f
             if (!hasAs && !hasDmg && !hasLeech) {
-                setStatusText("Calibre Adrenalina, Fúria Leve ou Sanguessuga na aba Calib!")
+                setStatusText("Calibre Adrenalina, Fúria Leve ou Sanguessuga na aba Calib ou Magia!")
                 return
             }
             autoUnpauseIfNeeded()
@@ -2017,7 +2115,10 @@ class BotService : AccessibilityService() {
         if (next) {
             isLoopActive = false
             nextAvailableTapTime = 0L
+            isProcessingFrame.set(false)
+            frameLockStartedAt = 0L
             mainHandler.removeCallbacks(frameLoop)
+            mainHandler.removeCallbacks(loopWatchdog)
             mainHandler.removeCallbacksAndMessages(tapToken)
             setStatusText("Bot Pausado")
         } else if (isAnyFeatureActive()) {
@@ -3021,6 +3122,8 @@ class BotService : AccessibilityService() {
                         if (pointName.startsWith("spell_")) {
                             val sKey = pointName.removePrefix("spell_")
                             val slot = spellSlots.firstOrNull { it.key == sKey }
+                            syncComboPointsFromMagiaFallback()
+                            refreshCalibButtonsUi()
                             syncCustomSpellsToEngine()
                             refreshMagiaPanelUi()
                             setStatusText("${slot?.label ?: "Magia"} calibrada ✓")
@@ -3121,42 +3224,79 @@ class BotService : AccessibilityService() {
         return out
     }
 
+    private fun scheduleNextFrame(delayMs: Long) {
+        if (isLoopActive && !isCalibrating && !isRecordingRoute && !engine.isPaused && isAnyFeatureActive()) {
+            mainHandler.removeCallbacks(frameLoop)
+            mainHandler.postDelayed(frameLoop, delayMs.coerceAtLeast(80L))
+        }
+    }
+
     private fun captureAndProcess() {
         if (isCalibrating || isRecordingRoute || engine.isPaused) return
         // v120: Atualiza a posição/tamanho real do HUD antes de cada captura (zero falso positivo com HUD aberto!)
         syncHudBoundsToEngine()
+        val nowLock = System.currentTimeMillis()
         if (!isProcessingFrame.compareAndSet(false, true)) {
-            if (isLoopActive && isAnyFeatureActive()) {
-                mainHandler.postDelayed(frameLoop, 150L)
+            // v123: Se o lock ficou preso > 4.5s (callback perdido pelo Android/HyperOS), libera automaticamente!
+            if (frameLockStartedAt > 0L && (nowLock - frameLockStartedAt) > 4500L) {
+                isProcessingFrame.set(false)
+                frameLockStartedAt = 0L
+                if (!isProcessingFrame.compareAndSet(false, true)) {
+                    scheduleNextFrame(200L)
+                    return
+                }
+            } else {
+                scheduleNextFrame(150L)
+                return
             }
-            return
         }
+        frameLockStartedAt = nowLock
 
-        takeScreenshot(
-            Display.DEFAULT_DISPLAY,
-            mainExecutor,
-            object : TakeScreenshotCallback {
-                override fun onSuccess(screenshot: ScreenshotResult) {
-                    val hwBitmap = Bitmap.wrapHardwareBuffer(
-                        screenshot.hardwareBuffer,
-                        screenshot.colorSpace
-                    )
-                    screenshot.hardwareBuffer.close()
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        var hwBitmap: Bitmap? = null
+                        var swBitmap: Bitmap? = null
+                        try {
+                            hwBitmap = try {
+                                Bitmap.wrapHardwareBuffer(
+                                    screenshot.hardwareBuffer,
+                                    screenshot.colorSpace
+                                )
+                            } finally {
+                                runCatching { screenshot.hardwareBuffer.close() }
+                            }
+                            if (hwBitmap != null) {
+                                swBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                            }
+                        } catch (_: Throwable) {
+                            runCatching { swBitmap?.recycle() }
+                            swBitmap = null
+                        } finally {
+                            runCatching { hwBitmap?.recycle() }
+                        }
 
-                    if (hwBitmap != null) {
-                        val swBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
-                        hwBitmap.recycle()
-                        if (swBitmap != null) {
-                            workerExecutor.execute {
-                                try {
-                                    if (!engine.isPaused && !isCalibrating && !isRecordingRoute) {
-                                        engine.processFrame(swBitmap)
-                                    }
-                                } finally {
-                                    swBitmap.recycle()
-                                    isProcessingFrame.set(false)
-                                    mainHandler.post {
-                                        if (isLoopActive && !isCalibrating && !engine.isPaused && isAnyFeatureActive()) {
+                        val readyBitmap = swBitmap
+                        if (readyBitmap != null) {
+                            try {
+                                workerExecutor.execute {
+                                    workerExecStartedAt = System.currentTimeMillis()
+                                    try {
+                                        if (!engine.isPaused && !isCalibrating && !isRecordingRoute) {
+                                            engine.processFrame(readyBitmap)
+                                        }
+                                    } catch (_: Throwable) {
+                                        // Nunca deixa uma exceção de 1 frame derrubar o loop do bot!
+                                    } finally {
+                                        runCatching { readyBitmap.recycle() }
+                                        workerExecStartedAt = 0L
+                                        frameLockStartedAt = 0L
+                                        lastFrameDoneAt = System.currentTimeMillis()
+                                        isProcessingFrame.set(false)
+                                        mainHandler.post {
                                             val delayMs = if (engine.isFishingEnabled && engine.isFishingModalActive) {
                                                 fishingOkStreak++
                                                 if (fishingOkStreak >= 4 && fishingCaptureIntervalMs > 110L) {
@@ -3183,37 +3323,40 @@ class BotService : AccessibilityService() {
                                             } else {
                                                 captureIntervalMs
                                             }
-                                            mainHandler.postDelayed(frameLoop, delayMs)
+                                            scheduleNextFrame(delayMs)
                                         }
                                     }
                                 }
+                                return
+                            } catch (_: Throwable) {
+                                runCatching { readyBitmap.recycle() }
                             }
-                            return
                         }
-                    }
-                    isProcessingFrame.set(false)
-                    if (isLoopActive && !isCalibrating && !engine.isPaused && isAnyFeatureActive()) {
-                        mainHandler.postDelayed(frameLoop, captureIntervalMs)
-                    }
-                }
 
-                override fun onFailure(errorCode: Int) {
-                    isProcessingFrame.set(false)
-                    if (errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
-                        if (engine.isFishingEnabled) {
-                            fishingOkStreak = 0
-                            fishingCaptureIntervalMs = (fishingCaptureIntervalMs + 45L).coerceAtMost(600L)
-                        } else if (engine.isWaypointsEnabled) {
-                            waypointOkStreak = 0
-                            waypointCaptureIntervalMs = (waypointCaptureIntervalMs + 40L).coerceAtMost(520L)
-                        } else if (engine.hasMobSpellEnabled || engine.isAutoAtkEnabled) {
-                            combatOkStreak = 0
-                            combatCaptureIntervalMs = (combatCaptureIntervalMs + 35L).coerceAtMost(450L)
-                        } else {
-                            captureIntervalMs = (captureIntervalMs + 100L).coerceAtMost(1050L)
-                        }
+                        frameLockStartedAt = 0L
+                        lastFrameDoneAt = System.currentTimeMillis()
+                        isProcessingFrame.set(false)
+                        scheduleNextFrame(captureIntervalMs)
                     }
-                    if (isLoopActive && !isCalibrating && !engine.isPaused && isAnyFeatureActive()) {
+
+                    override fun onFailure(errorCode: Int) {
+                        frameLockStartedAt = 0L
+                        lastFrameDoneAt = System.currentTimeMillis()
+                        isProcessingFrame.set(false)
+                        if (errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+                            if (engine.isFishingEnabled) {
+                                fishingOkStreak = 0
+                                fishingCaptureIntervalMs = (fishingCaptureIntervalMs + 45L).coerceAtMost(600L)
+                            } else if (engine.isWaypointsEnabled) {
+                                waypointOkStreak = 0
+                                waypointCaptureIntervalMs = (waypointCaptureIntervalMs + 40L).coerceAtMost(520L)
+                            } else if (engine.hasMobSpellEnabled || engine.isAutoAtkEnabled) {
+                                combatOkStreak = 0
+                                combatCaptureIntervalMs = (combatCaptureIntervalMs + 35L).coerceAtMost(450L)
+                            } else {
+                                captureIntervalMs = (captureIntervalMs + 100L).coerceAtMost(1050L)
+                            }
+                        }
                         val retryMs = if (engine.isFishingEnabled) {
                             fishingCaptureIntervalMs.coerceAtLeast(220L)
                         } else if (engine.isWaypointsEnabled) {
@@ -3223,26 +3366,40 @@ class BotService : AccessibilityService() {
                         } else {
                             captureIntervalMs.coerceAtLeast(450L)
                         }
-                        mainHandler.postDelayed(frameLoop, retryMs)
+                        scheduleNextFrame(retryMs)
                     }
                 }
-            }
-        )
+            )
+        } catch (_: Throwable) {
+            frameLockStartedAt = 0L
+            isProcessingFrame.set(false)
+            scheduleNextFrame(350L)
+        }
     }
 
     private fun performTap(x: Float, y: Float, durationMs: Long = 60L) {
         if (engine.isPaused || isCalibrating) return
+        if (!x.isFinite() || !y.isFinite()) return
+        val dm = resources.displayMetrics
+        val cx = x.coerceIn(1f, (dm.widthPixels - 2).coerceAtLeast(2).toFloat())
+        val cy = y.coerceIn(1f, (dm.heightPixels - 2).coerceAtLeast(2).toFloat())
+        val dur = durationMs.coerceIn(15L, 2500L)
         val now = System.currentTimeMillis()
-        val delay = (nextAvailableTapTime - now).coerceAtLeast(0L)
-        val gap = if (durationMs <= 35L) 20L else 45L
-        nextAvailableTapTime = maxOf(now, nextAvailableTapTime) + durationMs + gap
+        if (nextAvailableTapTime - now > 2500L) {
+            nextAvailableTapTime = now
+        }
+        val delay = (nextAvailableTapTime - now).coerceIn(0L, 1200L)
+        val gap = if (dur <= 35L) 20L else 45L
+        nextAvailableTapTime = maxOf(now, nextAvailableTapTime) + dur + gap
 
         mainHandler.postAtTime({
             if (engine.isPaused || isCalibrating) return@postAtTime
-            val path = Path().apply { moveTo(x, y) }
-            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
-            val gesture = GestureDescription.Builder().addStroke(stroke).build()
-            dispatchGesture(gesture, null, null)
+            runCatching {
+                val path = Path().apply { moveTo(cx, cy) }
+                val stroke = GestureDescription.StrokeDescription(path, 0L, dur)
+                val gesture = GestureDescription.Builder().addStroke(stroke).build()
+                dispatchGesture(gesture, null, null)
+            }
         }, tapToken, SystemClock.uptimeMillis() + delay)
     }
 
@@ -3317,26 +3474,41 @@ class BotService : AccessibilityService() {
 
     private fun performDrag(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 175L) {
         if (engine.isPaused || isCalibrating) return
+        if (!x1.isFinite() || !y1.isFinite() || !x2.isFinite() || !y2.isFinite()) return
+        val dm = resources.displayMetrics
+        val maxX = (dm.widthPixels - 2).coerceAtLeast(2).toFloat()
+        val maxY = (dm.heightPixels - 2).coerceAtLeast(2).toFloat()
+        val sx = x1.coerceIn(1f, maxX)
+        val sy = y1.coerceIn(1f, maxY)
+        val ex = x2.coerceIn(1f, maxX)
+        val ey = y2.coerceIn(1f, maxY)
+        val dur = durationMs.coerceIn(25L, 2500L)
         val now = System.currentTimeMillis()
-        val delay = (nextAvailableTapTime - now).coerceAtLeast(0L)
-        nextAvailableTapTime = maxOf(now, nextAvailableTapTime) + durationMs + 25L
+        if (nextAvailableTapTime - now > 2500L) {
+            nextAvailableTapTime = now
+        }
+        val delay = (nextAvailableTapTime - now).coerceIn(0L, 1200L)
+        nextAvailableTapTime = maxOf(now, nextAvailableTapTime) + dur + 25L
 
         mainHandler.postAtTime({
             if (engine.isPaused || isCalibrating) return@postAtTime
-            val path = Path().apply {
-                moveTo(x1, y1)
-                lineTo(x2, y2)
+            runCatching {
+                val path = Path().apply {
+                    moveTo(sx, sy)
+                    lineTo(ex, ey)
+                }
+                val stroke = GestureDescription.StrokeDescription(path, 0L, dur)
+                val gesture = GestureDescription.Builder().addStroke(stroke).build()
+                dispatchGesture(gesture, null, null)
             }
-            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
-            val gesture = GestureDescription.Builder().addStroke(stroke).build()
-            dispatchGesture(gesture, null, null)
         }, tapToken, SystemClock.uptimeMillis() + delay)
     }
 
     private fun playAlertBeep() {
         try {
-            ToneGenerator(AudioManager.STREAM_ALARM, 90)
-                .startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 600)
-        } catch (_: Exception) {}
+            val tg = ToneGenerator(AudioManager.STREAM_ALARM, 90)
+            tg.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 600)
+            mainHandler.postDelayed({ runCatching { tg.release() } }, 750L)
+        } catch (_: Throwable) {}
     }
 }

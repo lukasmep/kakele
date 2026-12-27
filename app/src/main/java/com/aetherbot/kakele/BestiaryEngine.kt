@@ -187,7 +187,9 @@ class BestiaryEngine(
 
     // Cooldown global entre magias (evita "Você está exausto.")
     private var lastAnySpellCastTime = 0L
-    private val spellGlobalCooldownMs = 2300L
+    // v124: CD global real de buffs no Kakele (1.5s) para o Enfurecer Peq. (2s) NUNCA travar os buffs de 3m!
+    private val spellGlobalCooldownMs = 1500L
+    private var lastHudCoverWarnTime = 0L
 
     // v119: Combo Ataque (Pequena Adrenalina + Fúria Leve + Sanguessuga de Saúde)
     // Todas duram 3 minutos (180s) e renovam quando faltam 5s (175s) para nunca acabar mesmo com CD global!
@@ -256,7 +258,7 @@ class BestiaryEngine(
             return false
         }
 
-        if (!canTap(now)) return false
+        if ((now - lastTapTime) < 100L) return false
 
         // Renova na ordem: Pequena Adrenalina -> Fúria Leve -> Sanguessuga de Saúde (2.3s entre cada uma)
         if (needAs) {
@@ -290,8 +292,21 @@ class BestiaryEngine(
     var hasMobSpellEnabled: Boolean = false
     var onProcessCustomSpells: ((frame: Bitmap, now: Long, monsterCount: Int) -> Boolean)? = null
 
+    // v124: Retorna TRUE se algum buff do Combo Ataque já está vencido/aguardando renovação
+    fun isComboBuffDue(now: Long): Boolean {
+        if (!isComboAtkEnabled) return false
+        val hasAs = comboAtkSpeedButton.x > 0f && comboAtkSpeedButton.y > 0f
+        val hasDmg = comboDmgButton.x > 0f && comboDmgButton.y > 0f
+        val hasLeech = comboLeechButton.x > 0f && comboLeechButton.y > 0f
+        val needAs = hasAs && (lastComboAtkSpeedTime == 0L || (now - lastComboAtkSpeedTime) >= comboBuffRenewMs)
+        val needDmg = hasDmg && (lastComboDmgTime == 0L || (now - lastComboDmgTime) >= comboBuffRenewMs)
+        val needLeech = hasLeech && (lastComboLeechTime == 0L || (now - lastComboLeechTime) >= comboBuffRenewMs)
+        return needAs || needDmg || needLeech
+    }
+
+    // v124: Buffs de tempo não ficam bloqueados por toques rápidos de alvo/andar (só exigem 100ms desde o último toque)
     fun canCastGlobalSpell(now: Long): Boolean =
-        (now - lastAnySpellCastTime) >= spellGlobalCooldownMs && canTap(now)
+        (now - lastAnySpellCastTime) >= spellGlobalCooldownMs && (now - lastTapTime) >= 100L
 
     private var purpleBotPeakLum: Float = 0f
     private var purplePeakAnchorX: Float = -1f
@@ -1540,7 +1555,7 @@ class BestiaryEngine(
                 val input = InputImage.fromBitmap(bmp, 0)
                 val result = Tasks.await(mlKitRecognizer.process(input), 900L, TimeUnit.MILLISECONDS)
                 result.text.replace("\n", " ").trim()
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 ""
             }
         }
@@ -2265,7 +2280,19 @@ class BestiaryEngine(
      * Lê a porcentagem real das barras de Vida (vermelha) e Mana (azul) no canto superior esquerdo
      * e executa Poção de Vida, Magia de Cura, Poção de Mana e Alarme de HP Crítico.
      */
+    private fun isHudCoveringVitals(w: Int, h: Int): Boolean {
+        if (hudRight <= hudLeft || hudBottom <= hudTop) return false
+        return hudLeft < w * 0.255f && hudRight > w * 0.120f && hudTop < h * 0.105f && hudBottom > h * 0.012f
+    }
+
     private fun processHealing(frame: Bitmap, now: Long): Boolean {
+        if (isHudCoveringVitals(frame.width, frame.height)) {
+            if (now - lastHudCoverWarnTime >= 6000L) {
+                lastHudCoverWarnTime = now
+                onStatusChanged("⚠ Arraste o HUD p/ direita (tampando HP/MP)!")
+            }
+            return false
+        }
         val hpPct = readBarPercent(frame, isHp = true)
         val mpPct = readBarPercent(frame, isHp = false)
 
@@ -2285,7 +2312,7 @@ class BestiaryEngine(
 
         // 1) Prioridade de emergência: Poção de Vida (acha pela imagem mesmo se mover na tela)
         if (isHpPotEnabled && hpPct in 1..hpPotThreshold && (hpPotButton.x > 0f || hasButtonTemplate("hpPotBtn"))) {
-            if (now - lastHpPotTime >= potionCooldownMs && canTap(now)) {
+            if (now - lastHpPotTime >= potionCooldownMs && (now - lastTapTime) >= 100L) {
                 val pt = resolveButtonPosition(frame, "hpPotBtn", now)
                 if (pt.x > 0f && pt.y > 0f) {
                     tapUiButton(now, pt.x, pt.y)
@@ -2312,7 +2339,7 @@ class BestiaryEngine(
 
         // 3) Poção de Mana (acha pela imagem mesmo se mover na tela)
         if (isMpPotEnabled && mpPct in 1..mpPotThreshold && (mpPotButton.x > 0f || hasButtonTemplate("mpPotBtn"))) {
-            if (now - lastMpPotTime >= potionCooldownMs && canTap(now)) {
+            if (now - lastMpPotTime >= potionCooldownMs && (now - lastTapTime) >= 100L) {
                 val pt = resolveButtonPosition(frame, "mpPotBtn", now)
                 if (pt.x > 0f && pt.y > 0f) {
                     tapUiButton(now, pt.x, pt.y)
@@ -2336,20 +2363,24 @@ class BestiaryEngine(
 
         // Faixa horizontal das barras de status no Kakele (canto superior esquerdo)
         val xStart = (w * 0.112f).toInt().coerceIn(0, w - 1)
-        val xEnd = (w * 0.262f).toInt().coerceIn(xStart + 10, w - 1)
+        val xEnd = (w * 0.264f).toInt().coerceIn(xStart + 10, w - 1)
 
-        // Faixa vertical real na tela do celular: HP em ~1.2%..5.5%, Mana em ~5.8%..10.5%
-        val yStart = (h * if (isHp) 0.012f else 0.058f).toInt().coerceIn(0, h - 1)
-        val yEnd = (h * if (isHp) 0.055f else 0.105f).toInt().coerceIn(yStart + 2, h - 1)
+        // Faixa vertical real na tela do celular: HP em ~1.0%..5.2%, Mana em ~5.6%..10.2%
+        val yStart = (h * if (isHp) 0.010f else 0.056f).toInt().coerceIn(0, h - 1)
+        val yEnd = (h * if (isHp) 0.052f else 0.102f).toInt().coerceIn(yStart + 2, h - 1)
 
         var bestRowY = -1
         var bestRowScore = 0
+        var bestEmptyRowY = -1
+        var bestEmptyCount = 0
 
         for (y in yStart..yEnd step 2) {
             var filled = 0
             var emptyDark = 0
+            var totalSamples = 0
             for (x in xStart..xEnd step 4) {
                 val p = frame.getPixel(x, y)
+                totalSamples++
                 if (isHp && isHpBarFilled(p)) filled++
                 else if (!isHp && isMpBarBlue(p)) filled++
                 else if (isBarEmptyDark(p)) emptyDark++
@@ -2359,9 +2390,16 @@ class BestiaryEngine(
                 bestRowScore = score
                 bestRowY = y
             }
+            // v124: Reconhece barra VAZIA/CRÍTICA (0-8% de Mana/HP onde há < 3 pixels azuis/verdes!)
+            if (totalSamples >= 10 && emptyDark >= (totalSamples * 0.45f).toInt() && emptyDark > bestEmptyCount) {
+                bestEmptyCount = emptyDark
+                bestEmptyRowY = y
+            }
         }
 
-        if (bestRowY == -1) return -1
+        if (bestRowY == -1) {
+            return if (bestEmptyRowY != -1) 1 else -1
+        }
 
         var barLeft = -1
         var barRight = -1
@@ -2408,7 +2446,7 @@ class BestiaryEngine(
         val r = Color.red(pixel)
         val g = Color.green(pixel)
         val b = Color.blue(pixel)
-        return r in 10..65 && g in 10..65 && b in 10..70 && abs(r - g) < 20
+        return r in 8..65 && g in 8..65 && b in 8..70 && abs(r - g) < 20
     }
 
     /**
@@ -2561,9 +2599,42 @@ class BestiaryEngine(
         }
 
         // ---------------------------------------------------------------- PROCURA ALVO
-        // Com rota ligada só briga com quem dá pra alcançar (criatura atrás de cerca não prende o bot)
-        val nearby = findNearestCreatureByHpBar(frame, charX, charY, tileSize, allowBlocked = !routeOn)
-        if (nearby != null) {
+        // v124: Coleira de Rota no Auto Atk!
+        // - Com Waypoints ligados, limita o raio de busca para 3.3x2.8 tiles (evita sair puxando mob longe da trilha!)
+        // - Se já se afastou > 4.5 tiles da rota gravada, só ataca mobs colados (<= 1.95 tiles) e volta pra rota!
+        var offRouteLeash = false
+        if (routeOn) {
+            val lc = lastValidCoord
+            if (lc != null && (now - lastValidCoordTime) < 15000L) {
+                var minRouteD = Float.MAX_VALUE
+                for (w in activeWaypoints) {
+                    if (w.isGlobalCoord && (w.wz == 0 || w.wz == lc.z)) {
+                        val d = hypot((w.wx - lc.x).toDouble(), (w.wy - lc.y).toDouble()).toFloat()
+                        if (d < minRouteD) minRouteD = d
+                    }
+                }
+                if (minRouteD < Float.MAX_VALUE && minRouteD > 4.5f) {
+                    offRouteLeash = true
+                }
+            }
+        }
+        val maxSearchTilesX = when {
+            offRouteLeash -> 1.9f
+            routeOn -> 3.3f
+            else -> 4.5f
+        }
+        val maxSearchTilesY = when {
+            offRouteLeash -> 1.8f
+            routeOn -> 2.8f
+            else -> 3.6f
+        }
+        val nearby = findNearestCreatureByHpBar(
+            frame, charX, charY, tileSize,
+            allowBlocked = !routeOn,
+            maxTilesX = maxSearchTilesX,
+            maxTilesY = maxSearchTilesY
+        )
+        if (nearby != null && (!offRouteLeash || nearby.dist <= tileSize * 1.95f)) {
             if (canTap(now)) {
                 tapMap(now, nearby.x, nearby.y, jitter = 3f)
                 lastAutoAtkTapTime = now
@@ -2588,7 +2659,7 @@ class BestiaryEngine(
         // ---------------------------------------------------------------- SEM CRIATURA: ROTA
         if (routeOn) {
             // Espada só de vez em quando (cobre bicho cuja barra não foi detectada) para não travar o caminhar
-            if (now - lastAutoAtkTapTime >= idleSwordIntervalWpMs && canTap(now)) {
+            if (!offRouteLeash && now - lastAutoAtkTapTime >= idleSwordIntervalWpMs && canTap(now)) {
                 tapAttackTargetButton(frame, now)
                 lastAutoAtkTapTime = now
                 return
@@ -2707,13 +2778,15 @@ class BestiaryEngine(
         charX: Float,
         charY: Float,
         tileSize: Float,
-        allowBlocked: Boolean = true
+        allowBlocked: Boolean = true,
+        maxTilesX: Float = 4.5f,
+        maxTilesY: Float = 3.6f
     ): AnyTarget? {
         val w = bitmap.width
         val h = bitmap.height
-        // v119: Raio focado perto do personagem (4.5 x 3.6 tiles) com prioridade para <= 3.2 tiles!
-        val radiusX = (tileSize * 4.5f).toInt()
-        val radiusY = (tileSize * 3.6f).toInt()
+        // v124: Raio adaptativo (mais justo com rota ativa para nunca puxar o personagem para fora da trilha!)
+        val radiusX = (tileSize * maxTilesX).toInt()
+        val radiusY = (tileSize * maxTilesY).toInt()
 
         val startX = (charX.toInt() - radiusX).coerceAtLeast((w * 0.08f).toInt())
         val endX = (charX.toInt() + radiusX).coerceAtMost((w * 0.90f).toInt())
