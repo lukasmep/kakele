@@ -2721,24 +2721,29 @@ class BestiaryEngine(
         val r = Color.red(pixel)
         val g = Color.green(pixel)
         val b = Color.blue(pixel)
-        val brightHpGreen = g >= 158 && r <= 72 && b <= 72 && (g - r) >= 98 && (g - b) >= 98
-        val brightHpRed = r >= 182 && g <= 62 && b <= 62 && (r - g) >= 120
-        val brightHpYellow = r >= 192 && g >= 165 && b <= 66 && (r - b) >= 125
-        val brightHpOrange = r >= 185 && g in 75..175 && b <= 62 && (r - b) >= 120 && (r - g) >= 30
-        return brightHpGreen || brightHpRed || brightHpYellow || brightHpOrange
+        // v121: Cores puras e saturadas da barra de HP do Kakele (rejeita girassóis 187,139,45, madeira, tochas e botões do HUD!)
+        val brightHpGreen = g >= 158 && r <= 60 && b <= 60 && (g - r) >= 108 && (g - b) >= 108
+        val brightHpYellow = r >= 210 && g >= 190 && b <= 48 && (r - b) >= 165 && abs(r - g) <= 45
+        val brightHpOrange = r >= 215 && g in 85..160 && b <= 42 && (r - b) >= 175 && (r - g) >= 55
+        val brightHpRed = r >= 198 && g <= 45 && b <= 45 && (r - g) >= 155 && (r - b) >= 155
+        return brightHpGreen || brightHpYellow || brightHpOrange || brightHpRed
     }
 
     private fun isDarkBarFrame(bitmap: Bitmap, x: Int, y: Int, w: Int, h: Int): Boolean {
         val px = x.coerceIn(0, w - 1)
         val py = y.coerceIn(0, h - 1)
         val p = bitmap.getPixel(px, py)
-        return (Color.red(p) + Color.green(p) + Color.blue(p)) / 3 < 78
+        val r = Color.red(p)
+        val g = Color.green(p)
+        val b = Color.blue(p)
+        return r < 72 && g < 85 && b < 72 && (r + g + b) < 195
     }
 
     /**
-     * v119: Conta quantos mobs distintos estão perto do personagem (raio 3.6 x 3.0 tiles):
-     * - Funciona com mobs feridos (barHits >= 3) e aglomerados (topDark || botDark)
-     * - Agrupamento fino (0.72 x 0.55 tile) para não fundir mobs lado a lado!
+     * v121: Conta apenas barras de HP reais de monstros perto do personagem (zero falso positivo em flores,
+     * botões de poção/buff ou no próprio HUD aberto!):
+     * - Exige faixa horizontal fina (altura <= 0.14*tile, largura >= 1.4*altura)
+     * - Exige borda escura em cima E embaixo distribuída ao longo da barra (esquerda/meio/direita)
      */
     fun countNearbyMonstersByHpBar(
         bitmap: Bitmap,
@@ -2748,19 +2753,20 @@ class BestiaryEngine(
     ): Int {
         val w = bitmap.width
         val h = bitmap.height
-        val radiusX = (tileSize * 3.6f).toInt()
-        val radiusY = (tileSize * 3.0f).toInt()
+        val radiusX = (tileSize * 3.5f).toInt()
+        val radiusY = (tileSize * 2.8f).toInt()
 
         val startX = (charX.toInt() - radiusX).coerceAtLeast((w * 0.08f).toInt())
         val endX = (charX.toInt() + radiusX).coerceAtMost((w * 0.90f).toInt())
         val startY = (charY.toInt() - radiusY).coerceAtLeast((h * 0.10f).toInt())
-        val endY = (charY.toInt() + radiusY).coerceAtMost((h * 0.85f).toInt())
+        val endY = (charY.toInt() + radiusY).coerceAtMost((h * 0.76f).toInt())
 
-        val stepY = (tileSize * 0.06f).toInt().coerceIn(2, 5)
+        val stepY = (tileSize * 0.05f).toInt().coerceIn(2, 5)
         val stepX = (tileSize * 0.08f).toInt().coerceIn(3, 8)
-        val halfBar = (tileSize * 0.22f).toInt().coerceIn(8, 24)
+        val halfBar = (tileSize * 0.22f).toInt().coerceIn(8, 28)
         val barStep = (halfBar / 4).coerceAtLeast(2)
-        val outlineOff = (tileSize * 0.07f).toInt().coerceIn(2, 6)
+        val maxBarH = (tileSize * 0.14f).toInt().coerceIn(4, 18)
+        val minSpan = (tileSize * 0.16f).toInt().coerceAtLeast(5)
 
         val centers = mutableListOf<PointF>()
         val minClusterX = tileSize * 0.72f
@@ -2779,32 +2785,67 @@ class BestiaryEngine(
                     val p = bitmap.getPixel(x, y)
                     if (isMonsterHpBarPixel(p)) {
                         var barHits = 0
+                        var firstX = -1
+                        var lastX = -1
                         var dx = -halfBar
                         while (dx <= halfBar) {
                             val px = (x + dx).coerceIn(0, w - 1)
-                            if (isMonsterHpBarPixel(bitmap.getPixel(px, y))) barHits++
+                            if (isMonsterHpBarPixel(bitmap.getPixel(px, y))) {
+                                if (firstX < 0) firstX = px
+                                lastX = px
+                                barHits++
+                            }
                             dx += barStep
                         }
-                        if (barHits >= 3) {
-                            val topDark = isDarkBarFrame(bitmap, x, y - outlineOff, w, h) ||
-                                isDarkBarFrame(bitmap, x, y - 3, w, h) ||
-                                isDarkBarFrame(bitmap, x, y - 2, w, h)
-                            val botDark = isDarkBarFrame(bitmap, x, y + outlineOff, w, h) ||
-                                isDarkBarFrame(bitmap, x, y + 3, w, h) ||
-                                isDarkBarFrame(bitmap, x, y + 2, w, h)
-                            // v120: Barra de HP real é fina (não é um botão/emoji alto colorido em cima E embaixo)
-                            val solidAbove = isMonsterHpBarPixel(bitmap.getPixel(x, (y - outlineOff - 2).coerceAtLeast(0)))
-                            val solidBelow = isMonsterHpBarPixel(bitmap.getPixel(x, (y + outlineOff + 2).coerceAtMost(h - 1)))
-                            if ((topDark || botDark) && !(solidAbove && solidBelow)) {
-                                val tx = x.toFloat()
-                                val ty = y.toFloat()
-                                val isPlayerBar = abs(tx - charX) < tileSize * 0.75f &&
-                                    y < charY && y > charY - tileSize * 1.45f
-                                val alreadyCounted = centers.any {
-                                    abs(it.x - tx) < minClusterX && abs(it.y - ty) < minClusterY
+                        val span = if (firstX >= 0) (lastX - firstX) else 0
+                        if (barHits >= 3 && span >= minSpan) {
+                            val midX = (firstX + lastX) / 2
+                            // Verifica altura vertical fina da barra (HP bar real termina em <= maxBarH px acima e abaixo)
+                            var upEnd = -1
+                            for (d in 1..maxBarH) {
+                                val py = y - d
+                                if (py < 0) break
+                                if (!isMonsterHpBarPixel(bitmap.getPixel(midX, py))) {
+                                    upEnd = py
+                                    break
                                 }
-                                if (!isPlayerBar && !alreadyCounted) {
-                                    centers.add(PointF(tx, ty))
+                            }
+                            var dnEnd = -1
+                            for (d in 1..maxBarH) {
+                                val py = y + d
+                                if (py >= h) break
+                                if (!isMonsterHpBarPixel(bitmap.getPixel(midX, py))) {
+                                    dnEnd = py
+                                    break
+                                }
+                            }
+                            val barH = if (upEnd >= 0 && dnEnd >= 0) (dnEnd - upEnd - 1) else 999
+                            if (barH in 1..maxBarH && span.toFloat() >= barH.toFloat() * 1.4f) {
+                                // Borda escura real de barra de HP: confere esquerda, meio e direita em cima E embaixo
+                                var topDarkCols = 0
+                                var botDarkCols = 0
+                                val cols = intArrayOf(firstX, midX, lastX)
+                                for (cx in cols) {
+                                    if (isDarkBarFrame(bitmap, cx, upEnd, w, h) ||
+                                        isDarkBarFrame(bitmap, cx, upEnd - 1, w, h)
+                                    ) topDarkCols++
+                                    if (isDarkBarFrame(bitmap, cx, dnEnd, w, h) ||
+                                        isDarkBarFrame(bitmap, cx, dnEnd + 1, w, h)
+                                    ) botDarkCols++
+                                }
+                                val hasRealFrame = (topDarkCols >= 2 && botDarkCols >= 1) ||
+                                    (botDarkCols >= 2 && topDarkCols >= 1)
+                                if (hasRealFrame) {
+                                    val tx = midX.toFloat()
+                                    val ty = y.toFloat()
+                                    val isPlayerBar = abs(tx - charX) < tileSize * 0.85f &&
+                                        y < charY && y > charY - tileSize * 1.55f
+                                    val alreadyCounted = centers.any {
+                                        abs(it.x - tx) < minClusterX && abs(it.y - ty) < minClusterY
+                                    }
+                                    if (!isPlayerBar && !alreadyCounted) {
+                                        centers.add(PointF(tx, ty))
+                                    }
                                 }
                             }
                         }
@@ -4561,7 +4602,7 @@ class BestiaryEngine(
         if (x < w * 0.24f && y > h * 0.62f) return true
         if (x > w * 0.88f && y < h * 0.25f) return true
         if (x > w * 0.78f && y > h * 0.56f) return true
-        if (y > h * 0.80f && x > w * 0.45f && x < w * 0.76f) return true
+        if (y > h * 0.75f && x > w * 0.24f && x < w * 0.78f) return true
         return false
     }
 
