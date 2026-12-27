@@ -207,7 +207,7 @@ class BotService : AccessibilityService() {
             val intervalMs = slot.intervalSec.coerceAtLeast(1) * 1000L
             val isPurpleSlot = slot.key == "magia_4"
             val elapsed = if (slot.lastCastTime == 0L) Long.MAX_VALUE else (now - slot.lastCastTime)
-            val visualFastReady = isPurpleSlot && elapsed >= 1100L && engine.isPurpleSpellReady(frame, pt)
+            val visualFastReady = isPurpleSlot && elapsed >= 2050L && engine.isPurpleSpellReady(frame, pt)
             val timerReady = if (isPurpleSlot) {
                 visualFastReady || (elapsed >= intervalMs.coerceAtLeast(3500L))
             } else {
@@ -764,7 +764,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v124"
+            text = "⠿ v125"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -2257,6 +2257,7 @@ class BotService : AccessibilityService() {
         wpStartManual = false
         wpStartIndex = 0
         wpStartDir = 1
+        pasteJsonBox?.visibility = View.GONE
         updateStartWpLabel()
         renderWpPreview()
     }
@@ -2533,6 +2534,7 @@ class BotService : AccessibilityService() {
         engine.setKnownStartPosition(0f, 0f, false)
         recordLoopIntervalMs = 260L
         removeMapGuideOverlay()
+        pasteJsonBox?.visibility = View.GONE
         isRecordingRoute = true
 
         recordRouteBtn?.text = "⏹ Parar (0)"
@@ -2781,6 +2783,27 @@ class BotService : AccessibilityService() {
         } else if (vs.length > rs.length) {
             val cand = vs.substring(vs.length - rs.length).toIntOrNull()
             if (cand != null && kotlin.math.abs(cand - ref) <= maxStep) return cand
+        } else if (vs.length == rs.length && vs.length >= 3 && kotlin.math.abs(v - ref) >= 15) {
+            // v125: Repara erro isolado de dezena no OCR (ex.: 106 -> 146/156, 421 -> 442)
+            if (vs.substring(0, vs.length - 2) == rs.substring(0, rs.length - 2)) {
+                val tv = vs[vs.length - 2].digitToIntOrNull()
+                val tr = rs[rs.length - 2].digitToIntOrNull()
+                val uv = vs[vs.length - 1].digitToIntOrNull()
+                if (tv != null && tr != null && uv != null && kotlin.math.abs(tv - tr) >= 2) {
+                    val refTens = ref / 10
+                    var bestC = v
+                    var bestD = Int.MAX_VALUE
+                    for (dt in -1..1) {
+                        val cand = (refTens + dt) * 10 + uv
+                        val d = kotlin.math.abs(cand - ref)
+                        if (cand >= 0 && d <= 5 && d < bestD) {
+                            bestD = d
+                            bestC = cand
+                        }
+                    }
+                    if (bestD <= 5) return bestC
+                }
+            }
         }
         return v
     }
@@ -2793,33 +2816,81 @@ class BotService : AccessibilityService() {
      */
     private fun sanitizeGlobalCoords(raw: List<IntArray>): List<IntArray> {
         if (raw.size <= 1) return raw
+        // v125: Pré-cura cluster inicial corrompido na dezena (ex.: 146,408..152,405 quando a rota é 102..106)!
+        val workRaw = raw.map { intArrayOf(it[0], it[1], it[2]) }
+        if (workRaw.size >= 5) {
+            val byZ = workRaw.groupBy { it[2] }
+            for ((z, pts) in byZ) {
+                val xs = pts.map { it[0] }.sorted()
+                val ys = pts.map { it[1] }.sorted()
+                val medX = xs[xs.size / 2]
+                val medY = ys[ys.size / 2]
+                val smX = medX.toString()
+                val smY = medY.toString()
+                for (p in workRaw) {
+                    if (p[2] != z) continue
+                    if (kotlin.math.abs(p[1] - medY) <= 25 && kotlin.math.abs(p[0] - medX) in 18..65) {
+                        val sx = p[0].toString()
+                        if (sx.length == smX.length && sx.length >= 3 &&
+                            sx.substring(0, sx.length - 2) == smX.substring(0, smX.length - 2)
+                        ) {
+                            val tx = sx[sx.length - 2].digitToIntOrNull()
+                            val tm = smX[smX.length - 2].digitToIntOrNull()
+                            if (tx != null && tm != null && kotlin.math.abs(tx - tm) >= 2) {
+                                val cand = (medX / 10) * 10 + (p[0] % 10)
+                                if (kotlin.math.abs(cand - medX) <= 10) p[0] = cand
+                            }
+                        }
+                    }
+                    if (kotlin.math.abs(p[0] - medX) <= 25 && kotlin.math.abs(p[1] - medY) in 18..65) {
+                        val sy = p[1].toString()
+                        if (sy.length == smY.length && sy.length >= 3 &&
+                            sy.substring(0, sy.length - 2) == smY.substring(0, smY.length - 2)
+                        ) {
+                            val ty = sy[sy.length - 2].digitToIntOrNull()
+                            val tm = smY[smY.length - 2].digitToIntOrNull()
+                            if (ty != null && tm != null && kotlin.math.abs(ty - tm) >= 2) {
+                                val cand = (medY / 10) * 10 + (p[1] % 10)
+                                if (kotlin.math.abs(cand - medY) <= 10) p[1] = cand
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         val repaired = mutableListOf<IntArray>()
-        for (idx in raw.indices) {
-            val p = raw[idx]
+        for (idx in workRaw.indices) {
+            val p = workRaw[idx]
             var x = p[0]
             var y = p[1]
             val z = p[2]
             if (repaired.isNotEmpty() && repaired.last()[2] == z) {
                 val prev = repaired.last()
-                x = repairAxisInt(x, prev[0], 6)
-                y = repairAxisInt(y, prev[1], 6)
+                val origX = x
+                val origY = y
+                if (kotlin.math.abs(origY - prev[1]) <= 8) x = repairAxisInt(origX, prev[0], 6)
+                if (kotlin.math.abs(origX - prev[0]) <= 8) y = repairAxisInt(origY, prev[1], 6)
                 val jump = kotlin.math.max(kotlin.math.abs(x - prev[0]), kotlin.math.abs(y - prev[1]))
                 if (jump > 14) {
-                    // v118: Diferencia erro isolado de OCR de TELEPORTE REAL (portal azul no mesmo andar Z)!
-                    // Se o ponto seguinte (idx+1 ou idx+2) também está na nova região (<= 14 tiles), MANTÉM o teleporte!
-                    var confirmedTeleport = false
+                    val singleAxisGlitch =
+                        (kotlin.math.abs(y - prev[1]) <= 4 && kotlin.math.abs(x - prev[0]) in 15..65) ||
+                        (kotlin.math.abs(x - prev[0]) <= 4 && kotlin.math.abs(y - prev[1]) in 15..65)
+                    if (singleAxisGlitch) continue
+                    // v125: Teleporte real exige >= 2 pontos seguintes na nova região (ou 1 se no fim da rota)
+                    var conf = 0
                     for (la in 1..2) {
-                        if (idx + la < raw.size) {
-                            val nxt = raw[idx + la]
+                        if (idx + la < workRaw.size) {
+                            val nxt = workRaw[idx + la]
                             if (nxt[2] == z &&
                                 kotlin.math.max(kotlin.math.abs(nxt[0] - x), kotlin.math.abs(nxt[1] - y)) <= 14
                             ) {
-                                confirmedTeleport = true
-                                break
+                                conf++
                             }
                         }
                     }
-                    if (!confirmedTeleport) continue
+                    val needConf = if (idx + 2 < workRaw.size) 2 else 1
+                    if (conf < needConf) continue
                 }
             }
             repaired.add(intArrayOf(x, y, z))
@@ -3122,13 +3193,42 @@ class BotService : AccessibilityService() {
                         if (pointName.startsWith("spell_")) {
                             val sKey = pointName.removePrefix("spell_")
                             val slot = spellSlots.firstOrNull { it.key == sKey }
-                            syncComboPointsFromMagiaFallback()
+                            // v125: Sempre sobrescreve e salva a NOVA posição calibrada da aba Magia no Combo Ataque!
+                            when (sKey) {
+                                "magia_1" -> {
+                                    engine.comboAtkSpeedButton = PointF(pt.x, pt.y)
+                                    saveCalibration("comboAtkSpeedBtn", pt)
+                                }
+                                "magia_2" -> {
+                                    engine.comboDmgButton = PointF(pt.x, pt.y)
+                                    saveCalibration("comboDmgBtn", pt)
+                                }
+                                "magia_3" -> {
+                                    engine.comboLeechButton = PointF(pt.x, pt.y)
+                                    saveCalibration("comboLeechBtn", pt)
+                                }
+                            }
                             refreshCalibButtonsUi()
                             syncCustomSpellsToEngine()
                             refreshMagiaPanelUi()
                             setStatusText("${slot?.label ?: "Magia"} calibrada ✓")
                             finishCalibrationAndResume()
                         } else if (pointName == "touchpadCenter" || pointName == "minimapCenter" || pointName == "chaseBtn" || pointName == "fishingWater" || pointName.startsWith("combo")) {
+                            // v125: Se calibrou pelo Combo na aba Calib, espelha também na aba Magia!
+                            val mirrorKey = when (pointName) {
+                                "comboAtkSpeedBtn" -> "magia_1"
+                                "comboDmgBtn" -> "magia_2"
+                                "comboLeechBtn" -> "magia_3"
+                                else -> null
+                            }
+                            if (mirrorKey != null) {
+                                spellSlots.firstOrNull { it.key == mirrorKey }?.let { sl ->
+                                    sl.point = PointF(pt.x, pt.y)
+                                    saveSpellSlot(sl)
+                                }
+                                syncCustomSpellsToEngine()
+                                refreshMagiaPanelUi()
+                            }
                             setStatusText("${calibBaseLabels[pointName] ?: pointName} salvo!")
                             finishCalibrationAndResume()
                         } else {
@@ -3150,7 +3250,13 @@ class BotService : AccessibilityService() {
 
             calibrationView = overlay
             windowManager.addView(overlay, params)
-            setStatusText("Toque em ${calibBaseLabels[pointName] ?: pointName} na tela!")
+            val friendlyCalibName = if (pointName.startsWith("spell_")) {
+                val sKey = pointName.removePrefix("spell_")
+                spellSlots.firstOrNull { it.key == sKey }?.label ?: pointName
+            } else {
+                calibBaseLabels[pointName] ?: pointName
+            }
+            setStatusText("Toque em $friendlyCalibName na tela!")
         }
     }
 

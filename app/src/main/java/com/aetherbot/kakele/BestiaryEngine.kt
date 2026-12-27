@@ -188,7 +188,7 @@ class BestiaryEngine(
     // Cooldown global entre magias (evita "Você está exausto.")
     private var lastAnySpellCastTime = 0L
     // v124: CD global real de buffs no Kakele (1.5s) para o Enfurecer Peq. (2s) NUNCA travar os buffs de 3m!
-    private val spellGlobalCooldownMs = 1500L
+    private val spellGlobalCooldownMs = 1850L
     private var lastHudCoverWarnTime = 0L
 
     // v119: Combo Ataque (Pequena Adrenalina + Fúria Leve + Sanguessuga de Saúde)
@@ -312,9 +312,9 @@ class BestiaryEngine(
     private var purplePeakAnchorX: Float = -1f
     private var purplePeakAnchorY: Float = -1f
 
-    // v122: magias com gatilho de mobs (ex.: Enfurecer Pequeno / roxa) disparam instantaneamente assim que o CD acaba
+    // v125: Respeita exaustão real do Kakele (1.65s após outro feitiço) para zerar "Você está exausto."!
     fun canCastMobSpell(now: Long): Boolean =
-        (now - lastAnySpellCastTime) >= 850L && (now - lastTapTime) >= 100L
+        (now - lastAnySpellCastTime) >= 1650L && (now - lastTapTime) >= 100L
 
     /**
      * v122: Detecta com precisão o fim da cortina escura de cooldown do Enfurecer Pequeno (que desce de cima para baixo):
@@ -406,9 +406,9 @@ class BestiaryEngine(
             purpleBotPeakLum *= 0.9992f
         }
 
-        val clearByPeak = purpleBotPeakLum <= 0f || botLum >= purpleBotPeakLum * 0.945f
-        val clearByRatio = topLum <= 1f || botLum >= topLum * 0.93f
-        return botLum >= 65f && clearByPeak && clearByRatio
+        val clearByPeak = purpleBotPeakLum <= 0f || botLum >= purpleBotPeakLum * 0.965f
+        val clearByRatio = topLum <= 1f || botLum >= topLum * 0.95f
+        return botLum >= 68f && clearByPeak && clearByRatio
     }
 
     fun markGlobalSpellCast(now: Long) {
@@ -443,6 +443,7 @@ class BestiaryEngine(
     private var lastAutoAtkTapTime = 0L
     private var lastApproachWalkTime = 0L
     private var noAnyTargetSince = 0L
+    private var idleSwordBlockedUntil = 0L
 
     // Waypoints Híbridos v42: Odometria Visual de Tela (coordenadas em tiles) + Âncora do Minimapa Inteiro (12x12)
     private val activeWaypoints = mutableListOf<MinimapWaypoint>()
@@ -1589,7 +1590,7 @@ class BestiaryEngine(
             }
         }
 
-        // Passada 0 (v116): Núcleo Branco Puro com escala NÍTIDA (filter=false) primeiro para não borrar "111,967,0"
+        // Passada 0 (v125): Núcleo Branco Puro com smooth=true PRIMEIRO (evita "0" pixelado virar "4" ou "5" como 106→146/156!)
         val pureWhiteMask = IntArray(rw * rh)
         for (i in 0 until rw * rh) {
             val p = pixels[i]
@@ -1600,17 +1601,28 @@ class BestiaryEngine(
             val maxC = maxOf(r, g, b)
             pureWhiteMask[i] = if (minC >= 232 && (maxC - minC) <= 20) Color.BLACK else Color.WHITE
         }
-        val raw0Crisp = runSmoothMask(pureWhiteMask, smooth = false)
-        if (raw0Crisp.isNotEmpty()) {
-            cleanText = raw0Crisp
-            parsed = parseWorldCoordMlKit(raw0Crisp)
+        val raw0 = runSmoothMask(pureWhiteMask, smooth = true)
+        if (raw0.isNotEmpty()) {
+            cleanText = raw0
+            parsed = parseWorldCoordMlKit(raw0)
         }
         if (parsed == null) {
-            val raw0 = runSmoothMask(pureWhiteMask, smooth = true)
-            if (raw0.isNotEmpty()) {
-                cleanText = raw0
-                parsed = parseWorldCoordMlKit(raw0)
+            val raw0Crisp = runSmoothMask(pureWhiteMask, smooth = false)
+            if (raw0Crisp.isNotEmpty()) {
+                cleanText = raw0Crisp
+                parsed = parseWorldCoordMlKit(raw0Crisp)
             }
+        }
+        // v125: Se saltou > 8 tiles (ou é a 1ª leitura da gravação), confirma com contorno escuro (Passada 1)
+        // para que pixels claros da água/areia nunca transformem "106" em "146" ou "156"!
+        val prevCheck = lastValidCoord
+        val suspiciousJump = parsed != null && (
+            prevCheck == null ||
+                (prevCheck.z == parsed!!.z && hypot((parsed!!.x - prevCheck.x).toDouble(), (parsed!!.y - prevCheck.y).toDouble()) > 8.0)
+            )
+        val parsedFromPass0 = parsed
+        if (suspiciousJump) {
+            parsed = null
         }
 
         // Passada 1 (v81): Texto branco COM contorno escuro do Kakele ao redor (raio 2px).
@@ -1656,6 +1668,18 @@ class BestiaryEngine(
             if (raw1.isNotEmpty()) {
                 cleanText = raw1
                 parsed = parseWorldCoordMlKit(raw1)
+            }
+        }
+
+        if (suspiciousJump) {
+            val p1 = parsed
+            val p0 = parsedFromPass0
+            if (p1 == null) {
+                parsed = p0
+            } else if (p0 != null && prevCheck != null && p0.z == prevCheck.z && p1.z == prevCheck.z) {
+                val d0 = hypot((p0.x - prevCheck.x).toDouble(), (p0.y - prevCheck.y).toDouble())
+                val d1 = hypot((p1.x - prevCheck.x).toDouble(), (p1.y - prevCheck.y).toDouble())
+                parsed = if (d1 <= d0) p1 else p0
             }
         }
 
@@ -1830,6 +1854,26 @@ class BestiaryEngine(
             } else if (vs.length > rs.length) {
                 val cand = vs.substring(vs.length - rs.length).toIntOrNull()
                 if (cand != null && abs(cand - ref) <= maxStep) return cand
+            } else if (vs.length == rs.length && vs.length >= 3 && abs(v - ref) >= 15) {
+                // v125: Repara erro clássico de 1 dígito na dezena (ex.: 106 lido como 146/156, 421 como 442)
+                if (vs.substring(0, vs.length - 2) == rs.substring(0, rs.length - 2)) {
+                    val tv = vs[vs.length - 2].digitToIntOrNull()
+                    val tr = rs[rs.length - 2].digitToIntOrNull()
+                    val uv = vs[vs.length - 1].digitToIntOrNull()
+                    if (tv != null && tr != null && uv != null && abs(tv - tr) >= 2) {
+                        val refTens = ref / 10
+                        var bestC = v
+                        var bestD = Int.MAX_VALUE
+                        for (dt in -1..1) {
+                            val cand = (refTens + dt) * 10 + uv
+                            if (cand >= 0 && abs(cand - ref) <= 5 && abs(cand - ref) < bestD) {
+                                bestD = abs(cand - ref)
+                                bestC = cand
+                            }
+                        }
+                        if (bestD <= 5) return bestC
+                    }
+                }
             }
             return v
         }
@@ -1849,8 +1893,14 @@ class BestiaryEngine(
             var fz = fixed.z
             val stepLim = if (prev != null && now - lastValidCoordTime < 10000L) 10 else 20
             if (fz == refForRepair.z) {
-                fx = repairAxisDigit(fx, refForRepair.x, stepLim)
-                fy = repairAxisDigit(fy, refForRepair.y, stepLim)
+                val origFx = fx
+                val origFy = fy
+                if (abs(origFy - refForRepair.y) <= 10 || abs(origFx - refForRepair.x) < 15) {
+                    fx = repairAxisDigit(origFx, refForRepair.x, stepLim)
+                }
+                if (abs(origFx - refForRepair.x) <= 10 || abs(origFy - refForRepair.y) < 15) {
+                    fy = repairAxisDigit(origFy, refForRepair.y, stepLim)
+                }
             } else if (applyTemporalFilter && activeWaypoints.isNotEmpty()) {
                 val zExistsInRoute = activeWaypoints.any { it.wz == fz }
                 if (!zExistsInRoute && abs(fx - refForRepair.x) <= 3 && abs(fy - refForRepair.y) <= 3) {
@@ -2523,10 +2573,11 @@ class BestiaryEngine(
             }
 
             val behindFence = hasFenceBetween(frame, charX, charY, lockedTarget.x, lockedTarget.y, tileSize)
-            val isVeryFar = lockedTarget.dist > tileSize * 3.5f
+            val isVeryFar = lockedTarget.dist > tileSize * 3.4f
+            val unreachableBanner = lockedTarget.dist > tileSize * 1.75f && hasUnreachableToast(frame)
 
-            // 3) Se o boneco não está chegando perto após 800ms (e alvo não está longe atrás de parede), anda até o lado dele
-            if (!behindFence && !isVeryFar && now - lastAnyProgressTime >= 800L && now - lastApproachWalkTime >= 900L && canTap(now)) {
+            // 3) Se o boneco não está chegando perto após 750ms (e não há parede/água/toast), anda até o lado dele
+            if (!behindFence && !isVeryFar && !unreachableBanner && now - lastAnyProgressTime >= 750L && now - lastApproachWalkTime >= 900L && canTap(now)) {
                 val walkPt = findAdjacentWalkTile(frame, charX, charY, lockedTarget.x, lockedTarget.y, tileSize)
                 if (walkPt != null) {
                     tapMap(now, walkPt.x, walkPt.y, jitter = 3f)
@@ -2536,15 +2587,18 @@ class BestiaryEngine(
                 }
             }
 
-            // 4) v119: Alvo longe ou bloqueado atrás de parede/casa: descarta rápido (1.4s) e prioriza quem está perto!
+            // 4) v125: Alvo dentro de casa / atrás de parede / água / "Não é possível chegar lá.":
+            //    descarta IMEDIATAMENTE (0.55s com toast ou 1.0s-1.7s), blacklist de 18s e silencia espada por 7s!
             val stuckLimit = when {
-                isVeryFar -> 1400L
-                behindFence -> 1700L
-                routeOn -> 2000L
-                else -> 2400L
+                unreachableBanner -> 550L
+                behindFence -> 1000L
+                isVeryFar -> 1200L
+                routeOn -> 1700L
+                else -> 2100L
             }
-            if (now - lastAnyProgressTime > stuckLimit && canTap(now)) {
-                blacklistSpot(lockedTarget.x, lockedTarget.y, now + 9000L)
+            if ((now - lastAnyProgressTime > stuckLimit || (unreachableBanner && now - lastAutoAtkTapTime > 550L)) && canTap(now)) {
+                blacklistSpot(lockedTarget.x, lockedTarget.y, now + 18000L)
+                idleSwordBlockedUntil = now + 7000L
                 hadAnyLockedTarget = false
                 lastAnyProgressTime = now
                 bestAnyDist = Float.MAX_VALUE
@@ -2553,14 +2607,13 @@ class BestiaryEngine(
                     tapMap(now, alt.x, alt.y, jitter = 3f)
                     lastAutoAtkTapTime = now
                     bestAnyDist = alt.dist
-                    onStatusChanged("Auto Atk: trocando para alvo mais perto!")
+                    onStatusChanged("Auto Atk: alvo atrás de parede → trocando!")
                 } else if (routeOn) {
                     resumeRouteAfterCombat(now)
-                    onStatusChanged("Auto Atk: alvo longe/bloqueado → seguindo rota")
+                    onStatusChanged("Auto Atk: alvo inacessível → seguindo rota")
                 } else {
-                    tapAttackTargetButton(frame, now)
                     lastAutoAtkTapTime = now
-                    onStatusChanged("Auto Atk: alvo bloqueado, trocando...")
+                    onStatusChanged("Auto Atk: alvo inacessível ignorado")
                 }
                 return
             }
@@ -2659,7 +2712,7 @@ class BestiaryEngine(
         // ---------------------------------------------------------------- SEM CRIATURA: ROTA
         if (routeOn) {
             // Espada só de vez em quando (cobre bicho cuja barra não foi detectada) para não travar o caminhar
-            if (!offRouteLeash && now - lastAutoAtkTapTime >= idleSwordIntervalWpMs && canTap(now)) {
+            if (!offRouteLeash && now >= idleSwordBlockedUntil && now - lastAutoAtkTapTime >= idleSwordIntervalWpMs && canTap(now)) {
                 tapAttackTargetButton(frame, now)
                 lastAutoAtkTapTime = now
                 return
@@ -2669,7 +2722,7 @@ class BestiaryEngine(
         }
 
         // ---------------------------------------------------------------- SEM ROTA: espada puxa alvo próximo
-        if (now - lastAutoAtkTapTime >= idleSwordIntervalMs && canTap(now)) {
+        if (now >= idleSwordBlockedUntil && now - lastAutoAtkTapTime >= idleSwordIntervalMs && canTap(now)) {
             tapAttackTargetButton(frame, now)
             lastAutoAtkTapTime = now
             lastAnyProgressTime = now
@@ -2885,6 +2938,34 @@ class BestiaryEngine(
      * - Só conta se |mobDx| <= 1.55 tiles E |mobDy| <= 1.55 tiles (os 8 SQMs colados no boneco!)
      * - Varredura vertical fina (stepY 1..3px) para nunca pular barras finas quando os mobs já estão colados!
      */
+    private fun isKakeleOptionsModalOpen(bitmap: Bitmap): Boolean {
+        val w = bitmap.width
+        val h = bitmap.height
+        val x0 = (w * 0.42f).toInt()
+        val x1 = (w * 0.58f).toInt()
+        val y0 = (h * 0.34f).toInt()
+        val y1 = (h * 0.54f).toInt()
+        val sx = (w / 140).coerceAtLeast(4)
+        val sy = (h / 120).coerceAtLeast(3)
+        var modalBlue = 0
+        var total = 0
+        var y = y0
+        while (y <= y1) {
+            var x = x0
+            while (x <= x1) {
+                val p = bitmap.getPixel(x, y)
+                val r = Color.red(p)
+                val g = Color.green(p)
+                val b = Color.blue(p)
+                if (b >= 175 && g in 85..155 && r <= 55 && (b - r) >= 130) modalBlue++
+                total++
+                x += sx
+            }
+            y += sy
+        }
+        return total > 20 && modalBlue >= (total * 0.24f).toInt()
+    }
+
     fun countNearbyMonstersByHpBar(
         bitmap: Bitmap,
         charX: Float,
@@ -2893,6 +2974,8 @@ class BestiaryEngine(
     ): Int {
         val w = bitmap.width
         val h = bitmap.height
+        // v125: Nunca dispara magia de mobs enquanto o menu "Opções" do Kakele estiver aberto!
+        if (isKakeleOptionsModalOpen(bitmap)) return 0
 
         // Caixa justa em volta do personagem (cobre mobs colados nos 8 SQMs adjacentes, ignora mobs a 2.5+ tiles!)
         val startX = (charX - tileSize * 1.85f).toInt().coerceAtLeast((w * 0.08f).toInt())
@@ -2937,7 +3020,9 @@ class BestiaryEngine(
                             dx += barStep
                         }
                         val span = if (firstX >= 0) (lastX - firstX) else 0
-                        if (barHits >= 3 && span >= minSpan) {
+                        val expectedSamples = if (span > 0) (span / barStep) + 1 else 999
+                        val isContiguousBar = barHits >= 3 && span >= minSpan && (barHits * 4 >= expectedSamples * 3)
+                        if (isContiguousBar) {
                             val midX = (firstX + lastX) / 2
                             // Verifica altura vertical fina da barra (HP bar real termina em <= maxBarH px acima e abaixo)
                             var upEnd = -1
@@ -3489,10 +3574,58 @@ class BestiaryEngine(
             wpStuckFrames++
         }
 
-        // v118: Travessia dedicada de PORTAL AZUL / TELEPORTE (destino > 14 tiles no mesmo andar Z)!
-        val isTeleportTarget = floorMatches && dist > 14.0f
-        if (isTeleportTarget) {
-            // 1) Se enxerga o portal azul adjacente ao personagem (U/D/L/R), pisa direto nele (1 passo curto, sem sprint!)
+        // v125: Só considera segmento de PORTAL se o salto entre o waypoint anterior e o atual for > 14 tiles!
+        val prevStepForPortal = if (n > 1) stepIndex(idx, -wpDirection) else Pair(idx, wpDirection)
+        val prevWpForPortal = activeWaypoints[prevStepForPortal.first]
+        val isRealPortalSegment = (prevStepForPortal.first != idx) && floorMatches && dist > 14.0f &&
+            hypot((wp.wx - prevWpForPortal.wx).toDouble(), (wp.wy - prevWpForPortal.wy).toDouble()) > 14.0
+
+        // v125: Verifica timeout ANTES do bloco de teleporte (impede ficar preso para sempre em "🌀 Entrando teleporte"!)
+        val stuckLimitMs = when {
+            !floorMatches -> 5500L
+            isRealPortalSegment -> 4500L
+            else -> 3800L
+        }
+        if ((now - wpStartedAt > stuckLimitMs || now - wpTotalStartedAt > 11000L) && n > 1) {
+            routeCleanLap = false
+            if (dist <= 2.4f && floorMatches) {
+                advanceWaypoint(now)
+                onStatusChanged("WP ${idx + 1}/$n ocupado → WP ${currentWpIndex + 1} (${dirTag()})")
+            } else {
+                var bestAheadIdx = -1
+                var bestAheadDir = wpDirection
+                var bestAheadD = Float.MAX_VALUE
+                var probeIdx = idx
+                var probeDir = wpDirection
+                val maxProbe = (n - 1).coerceAtMost(8)
+                for (stepNum in 1..maxProbe) {
+                    val nxt = stepIndex(probeIdx, probeDir)
+                    if (nxt.first == probeIdx) break
+                    probeIdx = nxt.first
+                    probeDir = nxt.second
+                    val w = activeWaypoints[probeIdx]
+                    if (hasMultiZ && w.wz != cur.z) continue
+                    val d = hypot((w.wx - cur.x).toDouble(), (w.wy - cur.y).toDouble()).toFloat()
+                    if (d <= 25f && d < bestAheadD) {
+                        bestAheadD = d
+                        bestAheadIdx = probeIdx
+                        bestAheadDir = probeDir
+                    }
+                }
+                if (bestAheadIdx >= 0 && (bestAheadD <= dist + 3.0f || dist > 20f)) {
+                    gotoWaypoint(bestAheadIdx, bestAheadDir, now)
+                    onStatusChanged("Avançando → WP ${bestAheadIdx + 1}/$n (${dirTag()})")
+                } else {
+                    advanceWaypoint(now)
+                    onStatusChanged("WP ${idx + 1}/$n sem progresso → WP ${currentWpIndex + 1} (${dirTag()})")
+                }
+            }
+            nextWpReadyTime = now + 110L
+            return
+        }
+
+        // v125: Travessia segura de PORTAL AZUL / TELEPORTE (com escape garantido pelo timeout acima!)
+        if (isRealPortalSegment) {
             val portalDir = detectNearbyBluePortalDir(frame)
             if (portalDir != null) {
                 val ptP = getTouchpadTarget(portalDir, frame.width, frame.height)
@@ -3503,73 +3636,32 @@ class BestiaryEngine(
                 onStatusChanged("🌀 Portal ($portalDir) → WP ${idx + 1}/$n (${wp.wx.toInt()},${wp.wy.toInt()})")
                 return
             }
-            // 2) Se ainda não chegou exatamente no tile de entrada do portal (prevWp no mesmo mapa), aproxima-se dele primeiro!
-            val pStep = stepIndex(idx, -wpDirection)
-            if (pStep.first in activeWaypoints.indices && pStep.first != idx) {
-                val entryWp = activeWaypoints[pStep.first]
-                val dEntry = hypot((entryWp.wx - cur.x).toDouble(), (entryWp.wy - cur.y).toDouble()).toFloat()
-                if (entryWp.wz == cur.z && dEntry in 0.8f..14.0f) {
-                    val edx = entryWp.wx - cur.x.toFloat()
-                    val edy = entryWp.wy - cur.y.toFloat()
-                    val eDir = if (abs(edx) >= abs(edy)) (if (edx >= 0f) "R" else "L") else (if (edy >= 0f) "D" else "U")
-                    val ptE = getTouchpadTarget(eDir, frame.width, frame.height)
-                    onTap(ptE.x, ptE.y, 95L)
-                    lastTapTime = now
-                    nextWpReadyTime = now + 230L
-                    onStatusChanged("🌀 Aproximando portal ($eDir) (${cur.x},${cur.y})→(${entryWp.wx.toInt()},${entryWp.wy.toInt()})")
-                    return
-                }
+            val dEntry = hypot((prevWpForPortal.wx - cur.x).toDouble(), (prevWpForPortal.wy - cur.y).toDouble()).toFloat()
+            if (prevWpForPortal.wz == cur.z && dEntry in 0.8f..14.0f) {
+                val edx = prevWpForPortal.wx - cur.x.toFloat()
+                val edy = prevWpForPortal.wy - cur.y.toFloat()
+                val eDir = if (abs(edx) >= abs(edy)) (if (edx >= 0f) "R" else "L") else (if (edy >= 0f) "D" else "U")
+                val ptE = getTouchpadTarget(eDir, frame.width, frame.height)
+                onTap(ptE.x, ptE.y, 95L)
+                lastTapTime = now
+                nextWpReadyTime = now + 230L
+                onStatusChanged("🌀 Aproximando portal ($eDir) (${cur.x},${cur.y})→(${prevWpForPortal.wx.toInt()},${prevWpForPortal.wy.toInt()})")
+                return
             }
-            // 3) Fallback para teleporte não-azul (buraco/tapete/escada no mesmo Z): passo curto (115ms) alternando direções!
-            val probeDirs = arrayOf("D", "U", "R", "L")
-            val fbDir = probeDirs[(sameCoordHits % 4).coerceIn(0, 3)]
-            sameCoordHits++
-            val ptF = getTouchpadTarget(fbDir, frame.width, frame.height)
-            onTap(ptF.x, ptF.y, 115L)
-            lastTapTime = now
-            nextWpReadyTime = now + 340L
-            onStatusChanged("🌀 Entrando teleporte ($fbDir) → WP ${idx + 1}/$n")
-            return
-        }
-
-        // v116: Re-sincronização somente PARA FRENTE no sentido atual (NUNCA volta para waypoints já percorridos!)
-        val stuckLimitMs = if (!floorMatches || isTeleportTarget) 5500L else 3800L
-        if ((now - wpStartedAt > stuckLimitMs || now - wpTotalStartedAt > 11000L) && n > 1) {
-            routeCleanLap = false
-            if (dist <= 2.4f && floorMatches) {
-                advanceWaypoint(now)
-                onStatusChanged("WP ${idx + 1}/$n ocupado → WP ${currentWpIndex + 1} (${dirTag()})")
-            } else {
-                // Procura apenas nos próximos waypoints à frente em wpDirection (até 5 passos adiante)
-                var bestAheadIdx = -1
-                var bestAheadDir = wpDirection
-                var bestAheadD = Float.MAX_VALUE
-                var probeIdx = idx
-                var probeDir = wpDirection
-                val maxProbe = (n - 1).coerceAtMost(5)
-                for (stepNum in 1..maxProbe) {
-                    val nxt = stepIndex(probeIdx, probeDir)
-                    if (nxt.first == probeIdx) break
-                    probeIdx = nxt.first
-                    probeDir = nxt.second
-                    val w = activeWaypoints[probeIdx]
-                    if (hasMultiZ && w.wz != cur.z) continue
-                    val d = hypot((w.wx - cur.x).toDouble(), (w.wy - cur.y).toDouble()).toFloat()
-                    if (d < bestAheadD) {
-                        bestAheadD = d
-                        bestAheadIdx = probeIdx
-                        bestAheadDir = probeDir
-                    }
-                }
-                if (bestAheadIdx >= 0 && bestAheadD <= dist + 3.0f) {
-                    gotoWaypoint(bestAheadIdx, bestAheadDir, now)
-                    onStatusChanged("Avançando → WP ${bestAheadIdx + 1}/$n (${dirTag()})")
-                } else {
-                    advanceWaypoint(now)
-                    onStatusChanged("WP ${idx + 1}/$n sem progresso → WP ${currentWpIndex + 1} (${dirTag()})")
-                }
+            if (dEntry <= 2.5f && sameCoordHits < 4) {
+                val probeDirs = arrayOf("D", "U", "R", "L")
+                val fbDir = probeDirs[(sameCoordHits % 4).coerceIn(0, 3)]
+                sameCoordHits++
+                val ptF = getTouchpadTarget(fbDir, frame.width, frame.height)
+                onTap(ptF.x, ptF.y, 115L)
+                lastTapTime = now
+                nextWpReadyTime = now + 340L
+                onStatusChanged("🌀 Entrando teleporte ($fbDir) → WP ${idx + 1}/$n")
+                return
             }
+            advanceWaypoint(now)
             nextWpReadyTime = now + 110L
+            onStatusChanged("Sem portal → avançando WP ${currentWpIndex + 1}/$n (${dirTag()})")
             return
         }
 
@@ -4585,7 +4677,7 @@ class BestiaryEngine(
     }
 
     private fun isSpotBlacklisted(x: Float, y: Float, tileSize: Float): Boolean {
-        val radius = tileSize * 0.9f
+        val radius = tileSize * 1.75f
         return ignoredSpots.any { hypot((it.x - x).toDouble(), (it.y - y).toDouble()) < radius }
     }
 
@@ -4718,20 +4810,76 @@ class BestiaryEngine(
 
         val steps = ((endDist - startDist) / 8f).toInt().coerceAtLeast(4)
         var fenceHits = 0
+        var waterHits = 0
+        var wallHits = 0
         for (i in 0..steps) {
             val d = startDist + (endDist - startDist) * (i.toFloat() / steps)
             val bx = x1 + (dx / dist) * d
             val by = y1 + (dy / dist) * d
+            var flatLightWallInSlice = 0
             for (off in laneOffsets) {
                 val sx = (bx + perpX * off).toInt().coerceIn(0, w - 1)
                 val sy = (by + perpY * off).toInt().coerceIn(0, h - 1)
-                if (isWoodenFence(bitmap.getPixel(sx, sy))) {
+                val p = bitmap.getPixel(sx, sy)
+                if (isWoodenFence(p)) {
                     fenceHits++
                     if (fenceHits >= 6) return true
+                } else if (isWater(p) || isPureVoidBlack(p)) {
+                    waterHits++
+                    if (waterHits >= 5) return true
+                } else {
+                    // v125: Parede lisa cinza-claro de casa no Kakele (RGB ~152..198 muito uniforme, diferente do calçamento!)
+                    val r = Color.red(p)
+                    val g = Color.green(p)
+                    val b = Color.blue(p)
+                    if (r in 152..198 && g in 152..198 && b in 152..204 &&
+                        abs(r - g) <= 10 && abs(g - b) <= 12
+                    ) {
+                        flatLightWallInSlice++
+                    }
                 }
+            }
+            if (flatLightWallInSlice == laneOffsets.size) {
+                wallHits++
+                if (wallHits >= 3) return true
             }
         }
         return false
+    }
+
+    /**
+     * v125: Detecta a faixa escura de aviso no rodapé central do Kakele ("Não é possível chegar lá.")
+     * para descartar instantaneamente monstros presos dentro de casas ou atrás de paredes.
+     */
+    private fun hasUnreachableToast(bitmap: Bitmap): Boolean {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w < 300 || h < 200) return false
+        val x0 = (w * 0.42f).toInt()
+        val x1 = (w * 0.58f).toInt()
+        val y0 = (h * 0.895f).toInt()
+        val y1 = (h * 0.945f).toInt()
+        val stepX = (w / 180).coerceAtLeast(3)
+        val stepY = (h / 160).coerceAtLeast(2)
+        var darkBg = 0
+        var whiteTxt = 0
+        var total = 0
+        var y = y0
+        while (y <= y1) {
+            var x = x0
+            while (x <= x1) {
+                val p = bitmap.getPixel(x, y)
+                val r = Color.red(p)
+                val g = Color.green(p)
+                val b = Color.blue(p)
+                if (r <= 48 && g <= 48 && b <= 54) darkBg++
+                else if (r >= 210 && g >= 210 && b >= 210 && abs(r - b) <= 20) whiteTxt++
+                total++
+                x += stepX
+            }
+            y += stepY
+        }
+        return total > 20 && darkBg >= (total * 0.42f).toInt() && whiteTxt >= 4
     }
 
     private fun isInsideUiExclusion(x: Float, y: Float, w: Int, h: Int): Boolean {
