@@ -108,6 +108,8 @@ class BotService : AccessibilityService() {
     private var fishingOkStreak = 0
     private var waypointCaptureIntervalMs = 200L
     private var waypointOkStreak = 0
+    private var combatCaptureIntervalMs = 190L
+    private var combatOkStreak = 0
 
     private var isMinimized = false
     private var isTranslucent = false
@@ -174,9 +176,14 @@ class BotService : AccessibilityService() {
             val intervalMs = slot.intervalSec.coerceAtLeast(1) * 1000L
             val isPurpleSlot = slot.key == "magia_4"
             val elapsed = if (slot.lastCastTime == 0L) Long.MAX_VALUE else (now - slot.lastCastTime)
-            // v119: NUNCA trava a Magia Roxa (Enfurecer Pequeno) quando o tempo configurado já venceu!
-            val visualFastReady = isPurpleSlot && elapsed >= 1600L && engine.isPurpleSpellReady(frame, pt)
-            val timerReady = (elapsed >= intervalMs) || visualFastReady
+            // v122: Dispara no instante exato em que a cortina escura de cooldown limpa (elapsed >= 1.1s),
+            // sem clicar cedo ("Você está exausto.") e sem esperar o timer de 5s quando já está pronta!
+            val visualFastReady = isPurpleSlot && elapsed >= 1100L && engine.isPurpleSpellReady(frame, pt)
+            val timerReady = if (isPurpleSlot) {
+                visualFastReady || (elapsed >= intervalMs.coerceAtLeast(3500L))
+            } else {
+                elapsed >= intervalMs
+            }
             val mobReady = slot.minMobs == 0 || (monsterCount >= slot.minMobs)
             val cdOk = if (slot.minMobs > 0) engine.canCastMobSpell(now) else engine.canCastGlobalSpell(now)
             if (timerReady && mobReady && cdOk) {
@@ -678,7 +685,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v121"
+            text = "⠿ v122"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -3166,6 +3173,13 @@ class BotService : AccessibilityService() {
                                                     waypointOkStreak = 0
                                                 }
                                                 waypointCaptureIntervalMs
+                                            } else if (engine.hasMobSpellEnabled || engine.isAutoAtkEnabled) {
+                                                combatOkStreak++
+                                                if (combatOkStreak >= 6 && combatCaptureIntervalMs > 180L) {
+                                                    combatCaptureIntervalMs = (combatCaptureIntervalMs - 15L).coerceAtLeast(180L)
+                                                    combatOkStreak = 0
+                                                }
+                                                combatCaptureIntervalMs
                                             } else {
                                                 captureIntervalMs
                                             }
@@ -3192,6 +3206,9 @@ class BotService : AccessibilityService() {
                         } else if (engine.isWaypointsEnabled) {
                             waypointOkStreak = 0
                             waypointCaptureIntervalMs = (waypointCaptureIntervalMs + 40L).coerceAtMost(520L)
+                        } else if (engine.hasMobSpellEnabled || engine.isAutoAtkEnabled) {
+                            combatOkStreak = 0
+                            combatCaptureIntervalMs = (combatCaptureIntervalMs + 35L).coerceAtMost(450L)
                         } else {
                             captureIntervalMs = (captureIntervalMs + 100L).coerceAtMost(1050L)
                         }
@@ -3201,6 +3218,8 @@ class BotService : AccessibilityService() {
                             fishingCaptureIntervalMs.coerceAtLeast(220L)
                         } else if (engine.isWaypointsEnabled) {
                             waypointCaptureIntervalMs.coerceAtLeast(240L)
+                        } else if (engine.hasMobSpellEnabled || engine.isAutoAtkEnabled) {
+                            combatCaptureIntervalMs.coerceAtLeast(220L)
                         } else {
                             captureIntervalMs.coerceAtLeast(450L)
                         }

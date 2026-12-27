@@ -293,41 +293,107 @@ class BestiaryEngine(
     fun canCastGlobalSpell(now: Long): Boolean =
         (now - lastAnySpellCastTime) >= spellGlobalCooldownMs && canTap(now)
 
-    // v119: magias com gatilho de mobs (ex.: Enfurecer Pequeno / roxa) não ficam bloqueadas por toques rápidos de alvo
+    private var purpleBotPeakLum: Float = 0f
+    private var purplePeakAnchorX: Float = -1f
+    private var purplePeakAnchorY: Float = -1f
+
+    // v122: magias com gatilho de mobs (ex.: Enfurecer Pequeno / roxa) disparam instantaneamente assim que o CD acaba
     fun canCastMobSpell(now: Long): Boolean =
-        (now - lastAnySpellCastTime) >= 900L && (now - lastTapTime) >= 120L
+        (now - lastAnySpellCastTime) >= 850L && (now - lastTapTime) >= 100L
 
     /**
-     * v119: Detecta se o botão da magia roxa (Enfurecer Pequeno) está PRONTO (incluindo tons lilás/lavanda).
+     * v122: Detecta com precisão o fim da cortina escura de cooldown do Enfurecer Pequeno (que desce de cima para baixo):
+     * - Auto-centraliza no ícone roxo (tolera calibração levemente deslocada)
+     * - Memoriza o brilho máximo da faixa inferior do botão pronto (purpleBotPeakLum)
+     * - Só retorna TRUE quando a faixa inferior clareia >= 94.5% do pico (evita clique cedo / "Você está exausto."!)
      */
     fun isPurpleSpellReady(frame: Bitmap, pt: PointF): Boolean {
         val w = frame.width
         val h = frame.height
-        val cx = pt.x.toInt().coerceIn(0, w - 1)
-        val cy = pt.y.toInt().coerceIn(0, h - 1)
-        val rad = (h * 0.032f).toInt().coerceIn(10, 28)
-        var purpleHits = 0
-        var total = 0
-        var y = (cy - rad).coerceAtLeast(0)
-        val yEnd = (cy + rad).coerceAtMost(h - 1)
-        val xStart = (cx - rad).coerceAtLeast(0)
-        val xEnd = (cx + rad).coerceAtMost(w - 1)
-        while (y <= yEnd) {
-            var x = xStart
-            while (x <= xEnd) {
-                val p = frame.getPixel(x, y)
+        if (w < 200 || h < 200) return false
+
+        // Reseta o pico aprendido se o usuário recalibrou o botão para outra posição
+        if (purplePeakAnchorX < 0f || abs(pt.x - purplePeakAnchorX) > 25f || abs(pt.y - purplePeakAnchorY) > 25f) {
+            purpleBotPeakLum = 0f
+            purplePeakAnchorX = pt.x
+            purplePeakAnchorY = pt.y
+        }
+
+        val baseCx = pt.x.toInt().coerceIn(0, w - 1)
+        val baseCy = pt.y.toInt().coerceIn(0, h - 1)
+        val findRad = (h * 0.045f).toInt().coerceIn(12, 42)
+        val findStep = (h / 240).coerceIn(2, 5)
+
+        // 1) Auto-centraliza nos pixels roxos do ícone dentro da área calibrada
+        var pSumX = 0L
+        var pSumY = 0L
+        var pHits = 0
+        var pTotal = 0
+        var sy = (baseCy - findRad).coerceAtLeast(0)
+        val syEnd = (baseCy + findRad).coerceAtMost(h - 1)
+        val sxStart = (baseCx - findRad).coerceAtLeast(0)
+        val sxEnd = (baseCx + findRad).coerceAtMost(w - 1)
+        while (sy <= syEnd) {
+            var sx = sxStart
+            while (sx <= sxEnd) {
+                val p = frame.getPixel(sx, sy)
                 val r = Color.red(p)
                 val g = Color.green(p)
                 val b = Color.blue(p)
                 if (r >= 75 && b >= 95 && (b - g) >= 22 && (r - g) >= 15) {
-                    purpleHits++
+                    pSumX += sx
+                    pSumY += sy
+                    pHits++
                 }
-                total++
-                x += 3
+                pTotal++
+                sx += findStep
             }
-            y += 3
+            sy += findStep
         }
-        return total > 0 && (purpleHits.toFloat() / total.toFloat()) >= 0.05f
+        if (pTotal == 0 || (pHits.toFloat() / pTotal.toFloat()) < 0.04f) return false
+
+        val cx = if (pHits >= 6) (pSumX / pHits).toInt().coerceIn(0, w - 1) else baseCx
+        val cy = if (pHits >= 6) (pSumY / pHits).toInt().coerceIn(0, h - 1) else baseCy
+
+        // 2) Mede a luminosidade da faixa SUPERIOR e INFERIOR dentro do botão (a cortina de cooldown limpa por último embaixo!)
+        val radX = (h * 0.036f).toInt().coerceIn(8, 30)
+        val radY = (h * 0.044f).toInt().coerceIn(10, 38)
+        val step = (h / 260).coerceIn(2, 4)
+
+        fun avgLum(y0: Int, y1: Int): Float {
+            val ya = y0.coerceIn(0, h - 1)
+            val yb = y1.coerceIn(ya, h - 1)
+            val xa = (cx - radX).coerceAtLeast(0)
+            val xb = (cx + radX).coerceAtMost(w - 1)
+            var sum = 0L
+            var cnt = 0
+            var yy = ya
+            while (yy <= yb) {
+                var xx = xa
+                while (xx <= xb) {
+                    val p = frame.getPixel(xx, yy)
+                    sum += (Color.red(p) + Color.green(p) + Color.blue(p))
+                    cnt += 3
+                    xx += step
+                }
+                yy += step
+            }
+            return if (cnt > 0) sum.toFloat() / cnt.toFloat() else 0f
+        }
+
+        val topLum = avgLum(cy - radY, cy - (radY * 0.15f).toInt())
+        val botLum = avgLum(cy + (radY * 0.30f).toInt(), cy + radY)
+
+        if (botLum > purpleBotPeakLum) {
+            purpleBotPeakLum = botLum
+        } else if (purpleBotPeakLum > 0f) {
+            // Decaimento levíssimo só para acompanhar mudança de bioma atrás da borda do botão
+            purpleBotPeakLum *= 0.9992f
+        }
+
+        val clearByPeak = purpleBotPeakLum <= 0f || botLum >= purpleBotPeakLum * 0.945f
+        val clearByRatio = topLum <= 1f || botLum >= topLum * 0.93f
+        return botLum >= 65f && clearByPeak && clearByRatio
     }
 
     fun markGlobalSpellCast(now: Long) {
@@ -2721,11 +2787,12 @@ class BestiaryEngine(
         val r = Color.red(pixel)
         val g = Color.green(pixel)
         val b = Color.blue(pixel)
-        // v121: Cores puras e saturadas da barra de HP do Kakele (rejeita girassóis 187,139,45, madeira, tochas e botões do HUD!)
-        val brightHpGreen = g >= 158 && r <= 60 && b <= 60 && (g - r) >= 108 && (g - b) >= 108
+        // v122: Inclui verde real do Kakele ~(41,198,66) (b<=80) e vermelho de vida baixa (r>=180),
+        // mantendo rejeição total de girassóis (187,139,45), grama, madeira e botões do HUD!
+        val brightHpGreen = g >= 162 && r <= 68 && b <= 80 && (g - r) >= 115 && (g - b) >= 110
         val brightHpYellow = r >= 210 && g >= 190 && b <= 48 && (r - b) >= 165 && abs(r - g) <= 45
         val brightHpOrange = r >= 215 && g in 85..160 && b <= 42 && (r - b) >= 175 && (r - g) >= 55
-        val brightHpRed = r >= 198 && g <= 45 && b <= 45 && (r - g) >= 155 && (r - b) >= 155
+        val brightHpRed = r >= 180 && g <= 48 && b <= 48 && (r - g) >= 140 && (r - b) >= 140
         return brightHpGreen || brightHpYellow || brightHpOrange || brightHpRed
     }
 
@@ -2740,10 +2807,10 @@ class BestiaryEngine(
     }
 
     /**
-     * v121: Conta apenas barras de HP reais de monstros perto do personagem (zero falso positivo em flores,
-     * botões de poção/buff ou no próprio HUD aberto!):
-     * - Exige faixa horizontal fina (altura <= 0.14*tile, largura >= 1.4*altura)
-     * - Exige borda escura em cima E embaixo distribuída ao longo da barra (esquerda/meio/direita)
+     * v122: Conta SOMENTE mobs COLADOS ao redor do personagem (alcance corpo-a-corpo da magia em área):
+     * - Converte a posição da barra de HP para o centro do corpo do mob (y + 0.72 * tile)
+     * - Só conta se |mobDx| <= 1.55 tiles E |mobDy| <= 1.55 tiles (os 8 SQMs colados no boneco!)
+     * - Varredura vertical fina (stepY 1..3px) para nunca pular barras finas quando os mobs já estão colados!
      */
     fun countNearbyMonstersByHpBar(
         bitmap: Bitmap,
@@ -2753,24 +2820,23 @@ class BestiaryEngine(
     ): Int {
         val w = bitmap.width
         val h = bitmap.height
-        val radiusX = (tileSize * 3.5f).toInt()
-        val radiusY = (tileSize * 2.8f).toInt()
 
-        val startX = (charX.toInt() - radiusX).coerceAtLeast((w * 0.08f).toInt())
-        val endX = (charX.toInt() + radiusX).coerceAtMost((w * 0.90f).toInt())
-        val startY = (charY.toInt() - radiusY).coerceAtLeast((h * 0.10f).toInt())
-        val endY = (charY.toInt() + radiusY).coerceAtMost((h * 0.76f).toInt())
+        // Caixa justa em volta do personagem (cobre mobs colados nos 8 SQMs adjacentes, ignora mobs a 2.5+ tiles!)
+        val startX = (charX - tileSize * 1.85f).toInt().coerceAtLeast((w * 0.08f).toInt())
+        val endX = (charX + tileSize * 1.85f).toInt().coerceAtMost((w * 0.90f).toInt())
+        val startY = (charY - tileSize * 2.45f).toInt().coerceAtLeast((h * 0.10f).toInt())
+        val endY = (charY + tileSize * 1.15f).toInt().coerceAtMost((h * 0.76f).toInt())
 
-        val stepY = (tileSize * 0.05f).toInt().coerceIn(2, 5)
-        val stepX = (tileSize * 0.08f).toInt().coerceIn(3, 8)
+        val stepY = (tileSize * 0.03f).toInt().coerceIn(1, 3)
+        val stepX = (tileSize * 0.06f).toInt().coerceIn(2, 6)
         val halfBar = (tileSize * 0.22f).toInt().coerceIn(8, 28)
         val barStep = (halfBar / 4).coerceAtLeast(2)
         val maxBarH = (tileSize * 0.14f).toInt().coerceIn(4, 18)
-        val minSpan = (tileSize * 0.16f).toInt().coerceAtLeast(5)
+        val minSpan = (tileSize * 0.15f).toInt().coerceAtLeast(5)
 
         val centers = mutableListOf<PointF>()
-        val minClusterX = tileSize * 0.72f
-        val minClusterY = tileSize * 0.55f
+        val minClusterX = tileSize * 0.68f
+        val minClusterY = tileSize * 0.50f
 
         var y = startY
         while (y < endY) {
@@ -2820,7 +2886,7 @@ class BestiaryEngine(
                                 }
                             }
                             val barH = if (upEnd >= 0 && dnEnd >= 0) (dnEnd - upEnd - 1) else 999
-                            if (barH in 1..maxBarH && span.toFloat() >= barH.toFloat() * 1.4f) {
+                            if (barH in 1..maxBarH && span.toFloat() >= barH.toFloat() * 1.35f) {
                                 // Borda escura real de barra de HP: confere esquerda, meio e direita em cima E embaixo
                                 var topDarkCols = 0
                                 var botDarkCols = 0
@@ -2838,12 +2904,17 @@ class BestiaryEngine(
                                 if (hasRealFrame) {
                                     val tx = midX.toFloat()
                                     val ty = y.toFloat()
-                                    val isPlayerBar = abs(tx - charX) < tileSize * 0.85f &&
-                                        y < charY && y > charY - tileSize * 1.55f
+                                    // Barra do próprio jogador fica centralizada exatamente acima do personagem
+                                    val isPlayerBar = abs(tx - charX) < tileSize * 0.48f &&
+                                        y < (charY - tileSize * 0.35f) && y > (charY - tileSize * 1.25f)
+                                    // Converte barra de HP -> corpo do mob (~0.72 tile abaixo da barra)
+                                    val mobDxTiles = abs(tx - charX) / tileSize
+                                    val mobDyTiles = abs((ty + tileSize * 0.72f) - charY) / tileSize
+                                    val isMeleeAdjacent = mobDxTiles <= 1.55f && mobDyTiles <= 1.55f
                                     val alreadyCounted = centers.any {
                                         abs(it.x - tx) < minClusterX && abs(it.y - ty) < minClusterY
                                     }
-                                    if (!isPlayerBar && !alreadyCounted) {
+                                    if (!isPlayerBar && isMeleeAdjacent && !alreadyCounted) {
                                         centers.add(PointF(tx, ty))
                                     }
                                 }
