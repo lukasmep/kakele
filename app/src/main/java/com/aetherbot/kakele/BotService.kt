@@ -620,13 +620,24 @@ class BotService : AccessibilityService() {
             engine.setHudRect(0f, 0f, 0f, 0f)
             return
         }
-        val pad = dp(8).toFloat()
+        // v120: Margem segura de 14dp e uso imediato do maior tamanho entre root e LayoutParams
+        // (evita que o corpo do HUD aberto fique fora da área de exclusão enquanto o WindowManager termina o layout!)
+        val pad = dp(14).toFloat()
         val loc = IntArray(2)
         root.getLocationOnScreen(loc)
-        val left = if (loc[0] > 0 || loc[1] > 0) loc[0].toFloat() else p.x.toFloat()
-        val top = if (loc[0] > 0 || loc[1] > 0) loc[1].toFloat() else p.y.toFloat()
-        val w = if (root.width > 0) root.width.toFloat() else p.width.toFloat()
-        val h = if (root.height > 0) root.height.toFloat() else p.height.toFloat()
+        val hasLoc = root.isAttachedToWindow && (loc[0] > 0 || loc[1] > 0)
+        val left = if (hasLoc) loc[0].toFloat() else p.x.toFloat()
+        val top = if (hasLoc) loc[1].toFloat() else p.y.toFloat()
+        val pw = if (p.width > 0) p.width.toFloat() else 0f
+        val ph = if (p.height > 0) p.height.toFloat() else 0f
+        val rw = if (root.width > 0) root.width.toFloat() else 0f
+        val rh = if (root.height > 0) root.height.toFloat() else 0f
+        val w = maxOf(pw, rw)
+        val h = if (isMinimized) {
+            if (ph > 0f) ph else rh
+        } else {
+            maxOf(ph, rh)
+        }
         engine.setHudRect(
             (left - pad).coerceAtLeast(0f),
             (top - pad).coerceAtLeast(0f),
@@ -667,7 +678,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v119"
+            text = "⠿ v120"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -915,6 +926,7 @@ class BotService : AccessibilityService() {
         hudRoot = root
         hudParams = params
         windowManager.addView(root, params)
+        root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> syncHudBoundsToEngine() }
         syncHudBoundsToEngine()
         root.post { syncHudBoundsToEngine() }
 
@@ -1911,6 +1923,8 @@ class BotService : AccessibilityService() {
         params.y = params.y.coerceIn(0, maxY)
         runCatching { windowManager.updateViewLayout(view, params) }
         syncHudBoundsToEngine()
+        view.post { syncHudBoundsToEngine() }
+        mainHandler.postDelayed({ syncHudBoundsToEngine() }, 120L)
     }
 
     private fun changeGoal(delta: Int) {
@@ -3099,6 +3113,8 @@ class BotService : AccessibilityService() {
 
     private fun captureAndProcess() {
         if (isCalibrating || isRecordingRoute || engine.isPaused) return
+        // v120: Atualiza a posição/tamanho real do HUD antes de cada captura (zero falso positivo com HUD aberto!)
+        syncHudBoundsToEngine()
         if (!isProcessingFrame.compareAndSet(false, true)) {
             if (isLoopActive && isAnyFeatureActive()) {
                 mainHandler.postDelayed(frameLoop, 150L)

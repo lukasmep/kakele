@@ -2770,7 +2770,12 @@ class BestiaryEngine(
         while (y < endY) {
             var x = startX
             while (x < endX) {
-                if (!isInsideUiExclusion(x.toFloat(), y.toFloat(), w, h)) {
+                val fx = x.toFloat()
+                val fy = y.toFloat()
+                if (!isInsideUiExclusion(fx, fy, w, h) &&
+                    !isInsideUiExclusion((x - halfBar).toFloat(), fy, w, h) &&
+                    !isInsideUiExclusion((x + halfBar).toFloat(), fy, w, h)
+                ) {
                     val p = bitmap.getPixel(x, y)
                     if (isMonsterHpBarPixel(p)) {
                         var barHits = 0
@@ -2787,7 +2792,10 @@ class BestiaryEngine(
                             val botDark = isDarkBarFrame(bitmap, x, y + outlineOff, w, h) ||
                                 isDarkBarFrame(bitmap, x, y + 3, w, h) ||
                                 isDarkBarFrame(bitmap, x, y + 2, w, h)
-                            if (topDark || botDark) {
+                            // v120: Barra de HP real é fina (não é um botão/emoji alto colorido em cima E embaixo)
+                            val solidAbove = isMonsterHpBarPixel(bitmap.getPixel(x, (y - outlineOff - 2).coerceAtLeast(0)))
+                            val solidBelow = isMonsterHpBarPixel(bitmap.getPixel(x, (y + outlineOff + 2).coerceAtMost(h - 1)))
+                            if ((topDark || botDark) && !(solidAbove && solidBelow)) {
                                 val tx = x.toFloat()
                                 val ty = y.toFloat()
                                 val isPlayerBar = abs(tx - charX) < tileSize * 0.75f &&
