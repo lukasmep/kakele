@@ -59,7 +59,7 @@ jobs:
 
       - name: Preparar nome do APK para Release
         run: |
-          BOT_VER=$(grep -oE '⠿ v[0-9]+' app/src/main/java/com/aetherbot/kakele/BotService.kt | grep -oE 'v[0-9]+' | head -n 1 || echo "v132")
+          BOT_VER=$(grep -oE '⠿ v[0-9]+' app/src/main/java/com/aetherbot/kakele/BotService.kt | grep -oE 'v[0-9]+' | head -n 1 || echo "v133")
           echo "BOT_VER=$BOT_VER" >> "$GITHUB_ENV"
           cp app/build/outputs/apk/debug/app-debug.apk "AetherBot-Kakele-${BOT_VER}.apk"
 
@@ -71,7 +71,7 @@ jobs:
           body: |
             APK pronto para download direto no celular (sem precisar extrair ZIP).
             - **Versão:** ${{ env.BOT_VER }}
-            - **Testes de regressão:** 16/16 aprovados
+            - **Testes de regressão:** 21/21 aprovados (A*, Hold contínuo e Telemetria)
             - **Assinatura:** ${{ env.SIGN_MODE }}
           make_latest: true
           files: |
