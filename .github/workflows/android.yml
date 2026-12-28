@@ -22,11 +22,19 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Configurar cache do Gradle
+      - name: Configurar Gradle e cache
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
 
-      - name: Dar permissão ao gradlew
-        run: chmod +x ./gradlew
+      - name: Detectar comando do Gradle
+        run: |
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            echo "GRADLE_CMD=./gradlew" >> "$GITHUB_ENV"
+          else
+            echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
+          fi
 
       - name: Preparar Assinatura Fixa (Keystore)
         env:
@@ -40,14 +48,14 @@ jobs:
           fi
 
       - name: Rodar Testes de Regressão (Anti-Bug)
-        run: ./gradlew testDebugUnitTest --stacktrace
+        run: ${{ env.GRADLE_CMD }} testDebugUnitTest --stacktrace
 
       - name: Compilar APK Assinado
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew assembleDebug
+        run: ${{ env.GRADLE_CMD }} assembleDebug
 
       - name: Preparar nome do APK para Release
         run: |
