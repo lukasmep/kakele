@@ -2620,9 +2620,11 @@ class BestiaryEngine(
      * Lê a porcentagem real das barras de Vida (vermelha) e Mana (azul) no canto superior esquerdo
      * e executa Poção de Vida, Magia de Cura, Poção de Mana e Alarme de HP Crítico.
      */
-    private fun isHudCoveringVitals(w: Int, h: Int): Boolean {
+    // v138: Só considera o HUD tampando HP/MP se invadir o núcleo da barra (x < 0.205w),
+    // evitando bloquear a Poção de Mana quando a barrinha minimizada fica logo ao lado (x ~ 0.24w)!
+    internal fun isHudCoveringVitals(w: Int, h: Int): Boolean {
         if (hudRight <= hudLeft || hudBottom <= hudTop) return false
-        return hudLeft < w * 0.255f && hudRight > w * 0.120f && hudTop < h * 0.105f && hudBottom > h * 0.012f
+        return hudLeft < w * 0.205f && hudRight > w * 0.130f && hudTop < h * 0.095f && hudBottom > h * 0.018f
     }
 
     private var lastNoManaToastCheckTime = 0L
@@ -2722,14 +2724,16 @@ class BestiaryEngine(
             }
         }
 
-        // 3) Poção de Mana (acha pela imagem mesmo se mover na tela)
-        if (isMpPotEnabled && mpPct in 1..mpPotThreshold && (mpPotButton.x > 0f || hasButtonTemplate("mpPotBtn"))) {
+        // 3) Poção de Mana (v138: dispara por leitura da barra OU pelo aviso "Você não tem mana o suficiente.")
+        val mpNeedsPot = (mpPct in 1..mpPotThreshold) || (mpPct <= 0 && hasNoManaToast(frame, now))
+        if (isMpPotEnabled && mpNeedsPot && (mpPotButton.x > 0f || hasButtonTemplate("mpPotBtn"))) {
             if (now - lastMpPotTime >= potionCooldownMs && (now - lastTapTime) >= 100L) {
                 val pt = resolveButtonPosition(frame, "mpPotBtn", now)
                 if (pt.x > 0f && pt.y > 0f) {
                     tapUiButton(now, pt.x, pt.y)
                     lastMpPotTime = now
-                    onStatusChanged("Usando Poção MP ($mpPct%)!")
+                    val tag = if (mpPct > 0) "$mpPct%" else "sem mana"
+                    onStatusChanged("Usando Poção MP ($tag)!")
                     return true
                 }
             }
@@ -4212,29 +4216,39 @@ class BestiaryEngine(
                     break
                 }
             }
-            // 2b) v137: Avanço Inteligente Pós-Combate (nunca volta para trás se já passou do WP!)
-            // Olha até 6 WPs à frente no mesmo sentido (sem cruzar virada 180°). Se algum WP à frente
-            // estiver mais perto do personagem (<= 8 SQMs) do que o WP atual, pula direto para ele!
-            if (skipped == 0 && n > 2) {
-                var scanIdx = currentWpIndex % n
-                var scanDir = wpDirection
-                var bestAheadIdx = -1
-                var bestAheadDist = dist - 1.2f
-                for (look in 1..6) {
-                    val nxt = stepIndex(scanIdx, scanDir)
-                    if (nxt.first == scanIdx || nxt.second != scanDir) break
-                    val cand = activeWaypoints[nxt.first]
-                    if (cand.wz != cur.z) break
-                    val dCand = hypot((cand.wx - cur.x).toDouble(), (cand.wy - cur.y).toDouble()).toFloat()
-                    if (dCand <= 8.0f && dCand < bestAheadDist) {
-                        bestAheadDist = dCand
-                        bestAheadIdx = nxt.first
+            // 2b) v138: Avanço Inteligente Pós-Combate por Projeção Vetorial (Dot Product)!
+            // Se o personagem já ULTRAPASSOU o WP atual no sentido do próximo WP (mesmo que o WP atual
+            // ainda esteja a 1-2 SQMs atrás dele), avança direto sem NUNCA voltar para trás!
+            if (n > 2) {
+                var guardSkip = 0
+                while (guardSkip++ < 8) {
+                    val cIdx = currentWpIndex % n
+                    val cWp = activeWaypoints[cIdx]
+                    val nxt = stepIndex(cIdx, wpDirection)
+                    if (nxt.first == cIdx || nxt.second != wpDirection) break
+                    val nWp = activeWaypoints[nxt.first]
+                    if (nWp.wz != cWp.wz || cWp.wz != cur.z) break
+                    val segDx = nWp.wx - cWp.wx
+                    val segDy = nWp.wy - cWp.wy
+                    val segLenSq = segDx * segDx + segDy * segDy
+                    if (segLenSq < 0.5f) break
+                    // Projeção t em [0..1+]: t > 0 significa que o boneco já passou de cWp em direção a nWp!
+                    val dot = (cur.x - cWp.wx) * segDx + (cur.y - cWp.wy) * segDy
+                    val t = dot / segLenSq
+                    val dToNext = hypot((nWp.wx - cur.x).toDouble(), (nWp.wy - cur.y).toDouble()).toFloat()
+                    val dToCur = hypot((cWp.wx - cur.x).toDouble(), (cWp.wy - cur.y).toDouble()).toFloat()
+                    // Distância perpendicular do boneco até a linha do segmento cWp -> nWp
+                    val segLen = kotlin.math.sqrt(segLenSq.toDouble()).toFloat()
+                    val perpDist = abs((cur.x - cWp.wx) * segDy - (cur.y - cWp.wy) * segDx) / segLen
+                    val alreadyPassed = (t >= 0.05f && perpDist <= 4.5f && dToNext <= segLen + 3.0f) ||
+                        (dToNext <= 6.0f && dToNext < dToCur - 0.5f)
+                    if (alreadyPassed) {
+                        gotoWaypoint(nxt.first, nxt.second, now, fromIdx = cIdx)
+                        if (!routeValidated) routeVisitedCount++
+                        skipped++
+                    } else {
+                        break
                     }
-                    scanIdx = nxt.first
-                }
-                if (bestAheadIdx >= 0 && bestAheadIdx != (currentWpIndex % n)) {
-                    gotoWaypoint(bestAheadIdx, wpDirection, now, fromIdx = currentWpIndex % n)
-                    skipped++
                 }
             }
 

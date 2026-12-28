@@ -266,9 +266,10 @@ class RouteNavigator {
                     !hasBox || (nx in (boxMinX - 1)..(boxMaxX + 1) && ny in (boxMinY - 1)..(boxMaxY + 1)) -> 16
                     else -> 38
                 }
-                // v137: Penalidade leve de curva (+2) evita zigue-zague (R,U,R,U) e agrupa retas limpas (R,R,R,U,U,U),
-                // multiplicando a velocidade real de deslocamento no Hold contínuo!
-                val turnPenalty = if (cur.dirIdx >= 0 && cur.dirIdx != i) 2 else 0
+                // v138: Penalidade firme de curva (+8) vence a escadinha do Bresenham (10 vs 16)
+                // e agrupa retas longas limpas (ex.: R x6 em vez de R x1, D x1, R x1),
+                // mantendo o boneco na velocidade real de corrida!
+                val turnPenalty = if (cur.dirIdx >= 0 && cur.dirIdx != i) 8 else 0
                 val tentativeG = cur.g + stepCost + turnPenalty
                 val prevG = gScore[nk]
                 if (prevG == null || tentativeG < prevG) {
