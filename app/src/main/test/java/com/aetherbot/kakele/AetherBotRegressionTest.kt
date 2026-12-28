@@ -536,10 +536,10 @@ class AetherBotRegressionTest {
     @Test
     fun test27_minimizedHudNextToVitalsDoesNotBlockManaPotion() {
         // HUD minimizado logo à direita da barra de HP/MP (x = 0.23w..0.52w) NÃO pode bloquear leitura!
-        engine.updateHudBounds(left = 184f, top = 8f, right = 416f, bottom = 30f) // em 800x360: left=0.23w
+        engine.setHudRect(left = 184f, top = 8f, right = 416f, bottom = 30f) // em 800x360: left=0.23w
         assertFalse("HUD minimizado ao lado do HP/MP (0.23w) NÃO deve bloquear Poção de Mana!", engine.isHudCoveringVitals(800, 360))
         // Mas se arrastar o HUD bem por cima da barra (x = 0.12w..0.40w), aí sim avisa
-        engine.updateHudBounds(left = 96f, top = 8f, right = 320f, bottom = 30f)
+        engine.setHudRect(left = 96f, top = 8f, right = 320f, bottom = 30f)
         assertTrue("HUD em cima do HP/MP (0.12w) DEVE ser detectado!", engine.isHudCoveringVitals(800, 360))
     }
 
@@ -557,5 +557,25 @@ class AetherBotRegressionTest {
         assertNotNull(step)
         assertEquals("Deve ir para esquerda (L)", "L", step!!.dir)
         assertTrue("Reta longa com desnível de 1 SQM deve agrupar >= 5 SQMs (e nunca L x1)!", step.straightSqms >= 5)
+    }
+
+    @Test
+    fun test29_potionButtonsKeepCalibratedPositionWithoutTemplateRelocation() {
+        val bmp = newFrame(800, 360)
+        val calibratedMp = PointF(310f, 320f)
+        val calibratedHp = PointF(260f, 320f)
+        engine.mpPotButton = calibratedMp
+        engine.hpPotButton = calibratedHp
+        // Mesmo com template diferente (contador mudou de 5133 para 5132), deve manter a posição exata!
+        engine.setButtonTemplate("mpPotBtn", IntArray(144) { Color.rgb(255, 0, 255) })
+        engine.setButtonTemplate("hpPotBtn", IntArray(144) { Color.rgb(255, 255, 0) })
+
+        val resolvedMp = engine.resolveButtonPosition(bmp, "mpPotBtn", 10_000L)
+        val resolvedHp = engine.resolveButtonPosition(bmp, "hpPotBtn", 10_000L)
+        assertEquals(calibratedMp.x, resolvedMp.x, 0.01f)
+        assertEquals(calibratedMp.y, resolvedMp.y, 0.01f)
+        assertEquals(calibratedHp.x, resolvedHp.x, 0.01f)
+        assertEquals(calibratedHp.y, resolvedHp.y, 0.01f)
+        bmp.recycle()
     }
 }
