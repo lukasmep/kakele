@@ -3145,9 +3145,10 @@ class BestiaryEngine(
         if (routeOn) {
             // Espada só de vez em quando (cobre bicho cuja barra não foi detectada) para não travar o caminhar
             if (!offRouteLeash && ignoredCreatureNames.isEmpty() && now >= idleSwordBlockedUntil && now - lastAutoAtkTapTime >= idleSwordIntervalWpMs && canTap(now)) {
-                tapAttackTargetButton(frame, now)
-                lastAutoAtkTapTime = now
-                return
+                if (tapAttackTargetButton(frame, now)) {
+                    lastAutoAtkTapTime = now
+                    return
+                }
             }
             handleWaypointStep(frame, now, cameraMoved)
             return
@@ -3155,12 +3156,13 @@ class BestiaryEngine(
 
         // ---------------------------------------------------------------- SEM ROTA: espada puxa alvo próximo
         if (ignoredCreatureNames.isEmpty() && now >= idleSwordBlockedUntil && now - lastAutoAtkTapTime >= idleSwordIntervalMs && canTap(now)) {
-            tapAttackTargetButton(frame, now)
-            lastAutoAtkTapTime = now
-            lastAnyProgressTime = now
-            lastApproachWalkTime = 0L
-            bestAnyDist = Float.MAX_VALUE
-            onStatusChanged("Auto Atk: buscando alvo...")
+            if (tapAttackTargetButton(frame, now)) {
+                lastAutoAtkTapTime = now
+                lastAnyProgressTime = now
+                lastApproachWalkTime = 0L
+                bestAnyDist = Float.MAX_VALUE
+                onStatusChanged("Auto Atk: buscando alvo...")
+            }
         }
     }
 
@@ -3760,10 +3762,14 @@ class BestiaryEngine(
         return Color.red(pixel) < 55 && Color.green(pixel) < 55 && Color.blue(pixel) < 55
     }
 
-    private fun tapAttackTargetButton(frame: Bitmap, now: Long) {
-        // Espada azul do lado direito (padrão 0.818w, 0.604h medido direto do Kakele)
+    private fun tapAttackTargetButton(frame: Bitmap, now: Long): Boolean {
+        // Espada azul do lado direito (padrão 0.818w, 0.637h medido direto do Kakele)
         val pt = resolveButtonPosition(frame, "attackBtn", now, 0.818f, 0.637f)
+        // v134: Se a janela "Mapa" estiver aberta cobrindo a espada azul, NUNCA clica ali
+        // (antes clicava na água/parede dentro do Mapa e disparava "Não é possível chegar lá."!)
+        if (isPointCoveredByOpenMapa(pt.x, pt.y, now)) return false
         tapUiButton(now, pt.x, pt.y)
+        return true
     }
 
     /**
@@ -5592,13 +5598,30 @@ class BestiaryEngine(
         return total > 20 && darkBg >= (total * 0.42f).toInt() && whiteTxt >= 4
     }
 
+    /**
+     * v134: Verifica se um ponto (espada azul, magia ou mob) está coberto pela janela "Mapa" aberta.
+     * Janela de 12s (mesmo TTL de mapVisible) evita que durante combates de 5-10s o bot volte a clicar
+     * dentro do Mapa e dispare "Não é possível chegar lá." em loop!
+     */
+    fun isPointCoveredByOpenMapa(x: Float, y: Float, now: Long = System.currentTimeMillis()): Boolean {
+        if (mapaWinRight <= mapaWinLeft || mapaWinBottom <= mapaWinTop) return false
+        if ((now - lastMapaSeenTime) >= 12_000L) return false
+        return x in mapaWinLeft..mapaWinRight && y in mapaWinTop..mapaWinBottom
+    }
+
+    internal fun setMapaBoundsForTest(left: Float, top: Float, right: Float, bottom: Float, seenAtMs: Long) {
+        mapaWinLeft = left
+        mapaWinTop = top
+        mapaWinRight = right
+        mapaWinBottom = bottom
+        lastMapaSeenTime = seenAtMs
+    }
+
     private fun isInsideUiExclusion(x: Float, y: Float, w: Int, h: Int): Boolean {
         if (hudRight > hudLeft && hudBottom > hudTop) {
             if (x in hudLeft..hudRight && y in hudTop..hudBottom) return true
         }
-        if (mapaWinRight > mapaWinLeft && mapaWinBottom > mapaWinTop && System.currentTimeMillis() - lastMapaSeenTime < 4000L) {
-            if (x in mapaWinLeft..mapaWinRight && y in mapaWinTop..mapaWinBottom) return true
-        }
+        if (isPointCoveredByOpenMapa(x, y, System.currentTimeMillis())) return true
         if (x < w * 0.28f && y < h * 0.20f) return true
         if (x < w * 0.11f && y < h * 0.44f) return true
         if (x < w * 0.24f && y > h * 0.62f) return true

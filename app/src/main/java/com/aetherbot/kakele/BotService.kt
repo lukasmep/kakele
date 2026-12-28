@@ -198,6 +198,7 @@ class BotService : AccessibilityService() {
                 timedBuffPending = true
                 if (engine.canCastGlobalSpell(now)) {
                     val safePt = if (slot.key == "magia_5") engine.safeHurTapPoint(frame, pt) else pt
+                    if (engine.isPointCoveredByOpenMapa(safePt.x, safePt.y, now)) continue
                     slot.lastCastTime = now
                     engine.castExternalUiSpell(now, safePt.x, safePt.y)
                     setStatusText("✨ ${slot.label} renovada (${slot.intervalSec}s)")
@@ -313,6 +314,8 @@ class BotService : AccessibilityService() {
     private var fishingWaterBtn: TextView? = null
     private var pasteJsonBox: LinearLayout? = null
     private var pasteJsonEdit: EditText? = null
+    private var telemetryBox: LinearLayout? = null
+    private var telemetrySummaryTv: TextView? = null
     private var wpModeBtn: TextView? = null
     private var mapGuideBtn: TextView? = null
 
@@ -800,7 +803,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v133"
+            text = "⠿ v134"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1897,19 +1900,88 @@ class BotService : AccessibilityService() {
     }
 
     /**
-     * v133: Copia e compartilha o CSV de Telemetria de Rota (velocidade SQM/s, desvios, holds)
-     * para análise detalhada da movimentação do CaveBot.
+     * v134: Abre/atualiza o painel inline de Telemetria dentro da aba Cave (sem abrir aba escondida atrás do HUD!).
      */
-    private fun shareTelemetryAction() {
+    private fun toggleTelemetryPanelAction() {
+        val box = telemetryBox ?: return
+        val summary = engine.routeNavigator.telemetrySummary()
+        telemetrySummaryTv?.text = summary
+        if (box.visibility == View.VISIBLE) {
+            box.visibility = View.GONE
+        } else {
+            box.visibility = View.VISIBLE
+        }
+        setStatusText("📊 $summary")
+    }
+
+    private fun copyTelemetryCsvAction() {
         if (engine.routeNavigator.telemetryCount() == 0) {
             setStatusText("📊 Sem telemetria ainda! Ligue Waypoints e ande alguns segundos.")
             return
         }
         val csv = engine.routeNavigator.exportTelemetryCsv()
         val summary = engine.routeNavigator.telemetrySummary()
+        telemetrySummaryTv?.text = summary
         runCatching {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             cm?.setPrimaryClip(ClipData.newPlainText("AetherBot Telemetria CSV", csv))
+        }
+        setStatusText("📋 CSV copiado! ($summary) — cole no chat para analisar.")
+    }
+
+    private fun saveTelemetryCsvToDownloadsAction() {
+        if (engine.routeNavigator.telemetryCount() == 0) {
+            setStatusText("📊 Sem telemetria ainda! Ligue Waypoints e ande alguns segundos.")
+            return
+        }
+        val csv = engine.routeNavigator.exportTelemetryCsv()
+        val fileName = "AetherBot_Telemetria.csv"
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val relPath = "${Environment.DIRECTORY_DOWNLOADS}/KakeleBot/"
+                val resolver = contentResolver
+                runCatching {
+                    resolver.delete(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                        "${MediaStore.Downloads.DISPLAY_NAME}=? AND ${MediaStore.Downloads.RELATIVE_PATH}=?",
+                        arrayOf(fileName, relPath)
+                    )
+                }
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, "text/csv")
+                    put(MediaStore.Downloads.RELATIVE_PATH, relPath)
+                }
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                if (uri != null) {
+                    resolver.openOutputStream(uri, "wt")?.use { it.write(csv.toByteArray(Charsets.UTF_8)) }
+                    setStatusText("💾 Salvo em Downloads/KakeleBot/$fileName (${engine.routeNavigator.telemetryCount()} passos)")
+                    return
+                }
+            }
+            val dir = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir, "KakeleBot")
+            dir.mkdirs()
+            val f = File(dir, fileName)
+            f.writeText(csv, Charsets.UTF_8)
+            setStatusText("💾 Salvo em ${f.absolutePath}")
+        } catch (e: Throwable) {
+            setStatusText("Erro ao salvar CSV: ${e.message}")
+        }
+    }
+
+    private fun shareTelemetryAction() {
+        if (engine.routeNavigator.telemetryCount() == 0) {
+            setStatusText("📊 Sem telemetria ainda! Ligue Waypoints e ande alguns segundos.")
+            return
+        }
+        val csv = engine.routeNavigator.exportTelemetryCsv()
+        runCatching {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("AetherBot Telemetria CSV", csv))
+        }
+        // Minimiza o HUD primeiro para a janela de compartilhamento aparecer limpa na frente!
+        if (isPanelExpanded) {
+            togglePanelExpanded()
         }
         runCatching {
             val send = Intent(Intent.ACTION_SEND).apply {
@@ -1923,7 +1995,7 @@ class BotService : AccessibilityService() {
             }
             startActivity(chooser)
         }
-        setStatusText("📊 $summary (CSV copiado!)")
+        setStatusText("📤 Compartilhando CSV (${engine.routeNavigator.telemetryCount()} passos)...")
     }
 
     private fun exportHuntsToPhoneAction() {
@@ -2331,9 +2403,9 @@ class BotService : AccessibilityService() {
         fileRow.addView(shareBtn, LinearLayout.LayoutParams(dp(36), ViewGroup.LayoutParams.WRAP_CONTENT))
         col.addView(fileRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) })
 
-        // v133: Botão de Telemetria de Rota (mostra SQM/s, desvio médio e compartilha CSV)
+        // v134: Painel inline de Telemetria de Rota (mostra resumo dentro do HUD + Copiar / Salvar CSV / Enviar)
         val telemRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
-        val telemBtn = makeActionBtn(ctx, "📊 Telemetria Rota (CSV)", "#1D4ED8") { shareTelemetryAction() }
+        val telemBtn = makeActionBtn(ctx, "📊 Telemetria Rota", "#1D4ED8") { toggleTelemetryPanelAction() }
         val resetSpdBtn = makeActionBtn(ctx, "↻ Vel", "#334155") {
             engine.routeNavigator.resetSpeedCalibration()
             setStatusText("⚡ Calibração de velocidade resetada (Hur/Normal)")
@@ -2341,6 +2413,30 @@ class BotService : AccessibilityService() {
         telemRow.addView(telemBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(3) })
         telemRow.addView(resetSpdBtn, LinearLayout.LayoutParams(dp(56), ViewGroup.LayoutParams.WRAP_CONTENT))
         col.addView(telemRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) })
+
+        val tBox = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            background = makeBg(Color.argb(235, 15, 23, 42), 6, Color.parseColor("#3B82F6"), 1)
+        }
+        val tSummary = TextView(ctx).apply {
+            text = engine.routeNavigator.telemetrySummary()
+            textSize = 9.5f
+            setTextColor(Color.parseColor("#E2E8F0"))
+        }
+        telemetrySummaryTv = tSummary
+        tBox.addView(tSummary, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) })
+        val tBtnRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+        val tCopyBtn = makeActionBtn(ctx, "📋 Copiar", "#0F766E") { copyTelemetryCsvAction() }
+        val tSaveBtn = makeActionBtn(ctx, "💾 Salvar CSV", "#4338CA") { saveTelemetryCsvToDownloadsAction() }
+        val tShareBtn = makeActionBtn(ctx, "📤", "#0369A1") { shareTelemetryAction() }
+        tBtnRow.addView(tCopyBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(3) })
+        tBtnRow.addView(tSaveBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(3) })
+        tBtnRow.addView(tShareBtn, LinearLayout.LayoutParams(dp(36), ViewGroup.LayoutParams.WRAP_CONTENT))
+        tBox.addView(tBtnRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        telemetryBox = tBox
+        col.addView(tBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) })
 
         // v116: Caixa inline "📋 Colar Rota JSON" (abre automaticamente se o Android 15 bloquear arquivo antigo)
         val pasteBox = LinearLayout(ctx).apply {
