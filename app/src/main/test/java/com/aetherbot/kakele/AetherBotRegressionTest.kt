@@ -387,4 +387,85 @@ class AetherBotRegressionTest {
         assertEquals(393, c2.y)
         assertEquals(0, c2.z)
     }
+
+    // -------------------------------------------------------------------------
+    // 6. MOVIMENTAÇÃO: TRILHA SQM-A-SQM + A* + HOLD CONTÍNUO + TELEMETRIA (v133)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun test17_aStarNavigatesAroundWallAndCountsStraightRun() {
+        val nav = RouteNavigator()
+        nav.loadRouteBreadcrumbs(
+            listOf(
+                RouteNavigator.GridTile(100, 400, 0),
+                RouteNavigator.GridTile(105, 400, 0),
+                RouteNavigator.GridTile(105, 404, 0)
+            )
+        )
+        val step = nav.computeStep(100, 400, 0, 105, 404, 0, nowMs = 1000L)
+        assertNotNull("A* deve encontrar rota em L até o destino!", step)
+        assertEquals("Primeiro passo deve seguir a reta para direita (R)", "R", step!!.dir)
+        assertEquals("Reta limpa antes da esquina deve ter exatamente 5 SQMs!", 5, step.straightSqms)
+        assertTrue("Passo deve estar em cima da trilha gravada!", step.onTrail)
+    }
+
+    @Test
+    fun test18_aStarLearnsBlockedWallAndDetoursInsideCorridor() {
+        val nav = RouteNavigator()
+        nav.loadRouteBreadcrumbs(
+            listOf(
+                RouteNavigator.GridTile(135, 418, 0),
+                RouteNavigator.GridTile(135, 421, 0),
+                RouteNavigator.GridTile(128, 421, 0),
+                RouteNavigator.GridTile(128, 418, 0)
+            )
+        )
+        nav.markBlocked(134, 421, 0, nowMs = 1000L)
+        val step = nav.computeStep(135, 421, 0, 128, 421, 0, nowMs = 1500L)
+        assertNotNull(step)
+        assertEquals("Com parede à esquerda no limite sul da rota, A* deve desviar p/ CIMA (U) e NUNCA p/ baixo!", "U", step!!.dir)
+    }
+
+    @Test
+    fun test19_aStarReturnsToNearestBreadcrumbAfterCombatPull() {
+        val nav = RouteNavigator()
+        nav.loadRouteBreadcrumbs(
+            listOf(
+                RouteNavigator.GridTile(110, 400, 0),
+                RouteNavigator.GridTile(120, 400, 0)
+            )
+        )
+        assertEquals(3, nav.distanceToTrail(115, 403, 0))
+        val step = nav.computeStep(115, 403, 0, 120, 400, 0, nowMs = 1000L)
+        assertNotNull(step)
+        assertEquals("Fora da trilha, A* deve priorizar voltar para a rua (U) antes de correr por fora!", "U", step!!.dir)
+    }
+
+    @Test
+    fun test20_continuousHoldCalibratesHurAndNormalSpeedSeparately() {
+        val nav = RouteNavigator()
+        repeat(6) {
+            nav.recordStrideSample(holdMs = 320L, sqmsMoved = 4, hurActive = true)
+            nav.recordStrideSample(holdMs = 600L, sqmsMoved = 4, hurActive = false)
+        }
+        assertTrue("Hur deve calibrar mais rápido que Normal!", nav.msPerSqmHur < nav.msPerSqmNormal - 30f)
+
+        val planHur = nav.computeContinuousHold(straightSqms = 5, hurActive = true, autoAtkEnabled = true, sameCoordHits = 0)
+        val planNorm = nav.computeContinuousHold(straightSqms = 5, hurActive = false, autoAtkEnabled = true, sameCoordHits = 0)
+        assertTrue("Hold de 5 SQMs com Hur deve ser menor que sem Hur!", planHur.holdMs < planNorm.holdMs)
+        assertTrue("Hold contínuo de 5 SQMs deve ser firme (>= 280ms)!", planHur.holdMs >= 280L)
+    }
+
+    @Test
+    fun test21_routeTelemetryExportsValidCsvAndSummary() {
+        val nav = RouteNavigator()
+        nav.resetTelemetry(10_000L)
+        nav.recordTelemetry(10_000L, 110, 400, 0, 1, "R", 350L, 100f, 0, "A*trilha")
+        nav.recordTelemetry(10_450L, 114, 400, 0, 2, "D", 100L, 100f, 1, "A*trilha")
+        assertEquals(2, nav.telemetryCount())
+        val csv = nav.exportTelemetryCsv()
+        assertTrue(csv.contains("ms,x,y,z,wp,dir,hold_ms,ms_per_sqm,dev_trail,note"))
+        assertTrue(csv.contains("0,110,400,0,1,R,350,100,0,A*trilha"))
+        assertTrue(nav.telemetrySummary().contains("2 passos"))
+    }
 }
