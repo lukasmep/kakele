@@ -41,7 +41,7 @@ class BestiaryEngine(
         val behindFence: Boolean
     )
 
-    private data class AnyTarget(
+    internal data class AnyTarget(
         val x: Float,
         val y: Float,
         val dist: Float,
@@ -496,7 +496,7 @@ class BestiaryEngine(
         return prev[b.length]
     }
 
-    private fun isCreatureNameIgnored(rawOcr: String): Boolean {
+    internal fun isCreatureNameIgnored(rawOcr: String): Boolean {
         val list = ignoredCreatureNames
         if (list.isEmpty() || rawOcr.isBlank()) return false
         val norm = normalizeCreatureName(rawOcr)
@@ -527,41 +527,82 @@ class BestiaryEngine(
      * v130: Verifica se a barrinha de alvo selecionado no canto superior esquerdo (embaixo da espada) está visível.
      * Confirma que JÁ existe um alvo travado (impede o bot de clicar 2x no mesmo mob e cancelar o ataque!).
      */
-    private fun hasTopLeftTargetHud(frame: Bitmap): Boolean {
+    internal fun hasTopLeftTargetHud(frame: Bitmap): Boolean {
         val w = frame.width
         val h = frame.height
         if (w < 300 || h < 200) return false
         val x0 = (w * 0.114f).toInt()
-        val x1 = (w * 0.202f).toInt()
+        val x1 = (w * 0.205f).toInt()
         val y0 = (h * 0.192f).toInt()
         val y1 = (h * 0.242f).toInt()
+        if (x1 - x0 < 16 || y1 - y0 < 8) return false
         // Se o HUD do bot estiver tampando essa região, não confia na leitura
         if (hudRight > hudLeft && hudBottom > hudTop &&
             hudLeft < x1.toFloat() && hudRight > x0.toFloat() && hudTop < y1.toFloat() && hudBottom > y0.toFloat()
         ) {
             return false
         }
+        // v131: Exige a MOLDURA METÁLICA completa (borda superior + inferior >= 85%) + preenchimento interno >= 72%
+        // + texto vermelho do nome >= 3% (zera 100% os falsos positivos de telhado/flor/baú que travavam "atacando alvo!"!)
         val stepX = ((x1 - x0) / 36).coerceAtLeast(2)
-        val stepY = ((y1 - y0) / 16).coerceAtLeast(2)
+        val bandH = ((y1 - y0) / 3).coerceAtLeast(2)
+
+        fun maxBorderFrac(ya: Int, yb: Int): Float {
+            var best = 0f
+            var y = ya
+            while (y <= yb) {
+                var hits = 0
+                var tot = 0
+                var x = x0
+                while (x <= x1) {
+                    val p = frame.getPixel(x, y)
+                    val r = Color.red(p)
+                    val g = Color.green(p)
+                    val b = Color.blue(p)
+                    tot++
+                    if (r <= 95 && g <= 95 && b <= 105 && abs(r - g) <= 20 && abs(g - b) <= 25) hits++
+                    x += stepX
+                }
+                if (tot > 0) {
+                    val f = hits.toFloat() / tot.toFloat()
+                    if (f > best) best = f
+                }
+                y += 2
+            }
+            return best
+        }
+
+        val topB = maxBorderFrac(y0, y0 + bandH)
+        val botB = maxBorderFrac(y1 - bandH, y1)
+        if (topB < 0.85f || botB < 0.85f) return false
+
+        val mx0 = x0 + ((x1 - x0) * 0.10f).toInt()
+        val mx1 = x1 - ((x1 - x0) * 0.10f).toInt()
+        val my0 = y0 + ((y1 - y0) * 0.25f).toInt()
+        val my1 = y1 - ((y1 - y0) * 0.25f).toInt()
+        var hpFill = 0
         var redTxt = 0
-        var darkFrame = 0
         var total = 0
-        var y = y0
-        while (y <= y1) {
-            var x = x0
-            while (x <= x1) {
+        var y = my0
+        while (y <= my1) {
+            var x = mx0
+            while (x <= mx1) {
                 val p = frame.getPixel(x, y)
                 val r = Color.red(p)
                 val g = Color.green(p)
                 val b = Color.blue(p)
                 total++
-                if (r >= 135 && g <= 65 && b <= 65 && (r - g) >= 85) redTxt++
-                else if (r <= 45 && g <= 45 && b <= 45) darkFrame++
+                val isRed = r >= 135 && g <= 65 && b <= 65 && (r - g) >= 75
+                val isGreenFill = g >= 65 && (g - r) >= 18 && (g - b) >= 18
+                val isDarkEmpty = r <= 55 && g <= 55 && b <= 60
+                if (isRed) redTxt++
+                if (isGreenFill || isRed || isDarkEmpty) hpFill++
                 x += stepX
             }
-            y += stepY
+            y += 2
         }
-        return total > 20 && redTxt >= (total * 0.008f).toInt().coerceAtLeast(4) && darkFrame >= (total * 0.02f).toInt().coerceAtLeast(6)
+        if (total < 16) return false
+        return (hpFill.toFloat() / total.toFloat()) >= 0.72f && (redTxt.toFloat() / total.toFloat()) >= 0.03f
     }
 
     /**
@@ -2230,7 +2271,7 @@ class BestiaryEngine(
         return parsed
     }
 
-    private fun parseWorldCoordMlKit(raw: String): WorldCoord? {
+    internal fun parseWorldCoordMlKit(raw: String): WorldCoord? {
         if (raw.isEmpty()) return null
         // Corrige confusões comuns de OCR em fontes pequenas (O->0, l/I->1) apenas dentro de sequências numéricas
         val normalized = raw
@@ -2691,7 +2732,7 @@ class BestiaryEngine(
      * Mede a porcentagem preenchida da barra de HP (vermelha, topo) ou Mana (azul, logo abaixo)
      * no canto superior esquerdo do Kakele. Retorna -1 se a barra não estiver visível (ex.: tela de menu/mapa).
      */
-    private fun readBarPercent(frame: Bitmap, isHp: Boolean): Int {
+    internal fun readBarPercent(frame: Bitmap, isHp: Boolean): Int {
         val w = frame.width
         val h = frame.height
 
@@ -2800,22 +2841,23 @@ class BestiaryEngine(
     ) {
         ignoredSpots.removeAll { it.untilMs <= now }
 
-        // v130: Lê o bonequinho de Perseguir SEMPRE (ele só aparece quando há alvo selecionado no Kakele!)
-        val chaseState = detectChaseButtonState(frame)
+        // v131: Só verifica o bonequinho de Perseguir quando há ALVO REAL confirmado (mira vermelha ou barra superior esquerda)!
+        // Antes, sem alvo travado, calçamento cinza e água atrás do (0.916,0.935) disparavam cliques falsos no chão ("Desculpe, não é possível.")!
         val topLeftTargetOn = hasTopLeftTargetHud(frame)
+        val lockedTarget = findAnyLockedTarget(frame, charX, charY, tileSize)
+        val hasConfirmedTarget = (lockedTarget != null) || topLeftTargetOn
+        val chaseState = if (hasConfirmedTarget) detectChaseButtonState(frame) else ChaseState.HIDDEN
         val routeOn = isWaypointsEnabled && activeWaypoints.isNotEmpty()
 
-        // 0.1) v130: Se o bonequinho está visível em CINZA (parado) ou AZUL (follow), clica IMEDIATAMENTE para virar VERMELHO!
-        if ((chaseState == ChaseState.GRAY || chaseState == ChaseState.BLUE) &&
-            now - lastChaseTapTime >= 600L && (now - lastTapTime) >= 100L
+        // 0.1) Com alvo confirmado, se o bonequinho apareceu em CINZA (parado) ou AZUL (follow), clica para virar VERMELHO!
+        if (hasConfirmedTarget && (chaseState == ChaseState.GRAY || chaseState == ChaseState.BLUE) &&
+            now - lastChaseTapTime >= 750L && (now - lastTapTime) >= 100L
         ) {
             tapChaseButton(frame, now)
             val fromTxt = if (chaseState == ChaseState.BLUE) "Azul→Vermelho" else "Cinza→Vermelho"
             onStatusChanged("Auto Atk: Perseguir ($fromTxt)...")
             return
         }
-
-        val lockedTarget = findAnyLockedTarget(frame, charX, charY, tileSize)
 
         // ---------------------------------------------------------------- COMBATE
         if (lockedTarget != null) {
@@ -2953,7 +2995,7 @@ class BestiaryEngine(
 
         // 0.9) v130: Se a barrinha de alvo (ou bonequinho vermelho) confirma alvo travado mesmo com a mira oculta
         // atrás de outro sprite, NÃO clica de novo no mesmo bicho (evita desmarcar ataque no Kakele!)
-        if (topLeftTargetOn || chaseState == ChaseState.RED) {
+        if (topLeftTargetOn) {
             hadAnyLockedTarget = true
             lockLostSince = 0L
             lastCombatTime = now
@@ -3155,7 +3197,7 @@ class BestiaryEngine(
         return null
     }
 
-    private fun findAnyLockedTarget(
+    internal fun findAnyLockedTarget(
         bitmap: Bitmap,
         charX: Float,
         charY: Float,
@@ -3214,7 +3256,7 @@ class BestiaryEngine(
      * Detecta qualquer criatura próxima na tela pela barra de vida / nome verde-vivo,
      * amarelo ou vermelho do Kakele, escalando automaticamente pela resolução (tileSize).
      */
-    private fun findNearestCreatureByHpBar(
+    internal fun findNearestCreatureByHpBar(
         bitmap: Bitmap,
         charX: Float,
         charY: Float,
@@ -3234,18 +3276,36 @@ class BestiaryEngine(
         val startY = (charY.toInt() - radiusY).coerceAtLeast((h * 0.10f).toInt())
         val endY = (charY.toInt() + radiusY).coerceAtMost((h * 0.86f).toInt())
 
-        val stepY = (tileSize * 0.06f).toInt().coerceIn(3, 6)
-        val stepX = (tileSize * 0.09f).toInt().coerceIn(4, 10)
-        val halfBar = (tileSize * 0.22f).toInt().coerceIn(8, 26)
+        // v131: Detecta TANTO barras vivas (opacas) QUANTO barras translúcidas de HP cheio (ex.: Nobre/Pirata com moldura preta!)
+        // — rejeitando 100% a grama clara (78,158,54) que fazia o Auto Atk clicar no chão vazio!
+        val stepY = (tileSize * 0.035f).toInt().coerceIn(2, 4)
+        val stepX = (tileSize * 0.08f).toInt().coerceIn(4, 10)
+        val halfBar = (tileSize * 0.24f).toInt().coerceIn(7, 28)
         val barStep = (halfBar / 4).coerceAtLeast(2)
+        val sampleDx = (halfBar / 2).coerceAtLeast(2)
+        val barHMin = (tileSize * 0.04f).toInt().coerceAtLeast(1)
+        val barHMax = (tileSize * 0.13f).toInt().coerceIn(4, 16)
         val outlineOff = (tileSize * 0.07f).toInt().coerceIn(2, 7)
 
-        // v126: Coleta candidatos deduplicados por barra de HP e filtra nomes ignorados (ex.: Porco, Pombo) por ordem de distância!
+        fun isTranslucentHpGreen(pixel: Int): Boolean {
+            val r = Color.red(pixel)
+            val g = Color.green(pixel)
+            val b = Color.blue(pixel)
+            return g >= 86 && r <= 112 && b <= 105 && (g - r) >= 25 && (g - b) >= 20
+        }
+
+        fun isStrictBlackBorder(pixel: Int): Boolean {
+            val r = Color.red(pixel)
+            val g = Color.green(pixel)
+            val b = Color.blue(pixel)
+            return r <= 44 && g <= 48 && b <= 44 && (r + g + b) <= 120
+        }
+
         class CandBar(val tx: Float, val ty: Float, val barY: Float, val dist: Float, val behind: Boolean)
         val openCands = mutableListOf<CandBar>()
         val blockedCands = mutableListOf<CandBar>()
-        val clusterX = tileSize * 0.75f
-        val clusterY = tileSize * 0.65f
+        val clusterX = tileSize * 0.72f
+        val clusterY = tileSize * 0.60f
 
         var y = startY
         while (y < endY) {
@@ -3253,39 +3313,104 @@ class BestiaryEngine(
             while (x < endX) {
                 if (!isInsideUiExclusion(x.toFloat(), y.toFloat(), w, h)) {
                     val p = bitmap.getPixel(x, y)
-                    if (isMonsterHpBarPixel(p)) {
-                        var barHits = 0
-                        var firstX = -1
-                        var lastX = -1
-                        var dx = -halfBar
-                        while (dx <= halfBar) {
-                            val px = (x + dx).coerceIn(0, w - 1)
-                            if (isMonsterHpBarPixel(bitmap.getPixel(px, y))) {
-                                if (firstX < 0) firstX = px
-                                lastX = px
-                                barHits++
+                    val vivid = isMonsterHpBarPixel(p)
+                    val translucent = !vivid && isTranslucentHpGreen(p)
+                    if (vivid || translucent) {
+                        var detectedX = -1f
+                        var detectedBarY = y.toFloat()
+
+                        if (vivid) {
+                            var barHits = 0
+                            var firstX = -1
+                            var lastX = -1
+                            var dx = -halfBar
+                            while (dx <= halfBar) {
+                                val px = (x + dx).coerceIn(0, w - 1)
+                                if (isMonsterHpBarPixel(bitmap.getPixel(px, y))) {
+                                    if (firstX < 0) firstX = px
+                                    lastX = px
+                                    barHits++
+                                }
+                                dx += barStep
                             }
-                            dx += barStep
-                        }
-                        if (barHits >= 3 && firstX >= 0) {
-                            val midX = (firstX + lastX) / 2
-                            val topDark = isDarkOutline(bitmap.getPixel(midX, (y - outlineOff).coerceAtLeast(0))) ||
-                                isDarkOutline(bitmap.getPixel(midX, (y - 2).coerceAtLeast(0)))
-                            val botDark = isDarkOutline(bitmap.getPixel(midX, (y + outlineOff).coerceAtMost(h - 1))) ||
-                                isDarkOutline(bitmap.getPixel(midX, (y + 2).coerceAtMost(h - 1)))
-                            if (topDark || botDark) {
-                                val tx = midX.toFloat()
-                                val ty = (y + tileSize * 0.60f).coerceAtMost(h * 0.86f)
-                                val dist = hypot((tx - charX).toDouble(), (ty - charY).toDouble()).toFloat()
-                                val isPlayerBar = abs(tx - charX) < tileSize * 0.75f &&
-                                    y < charY && y > charY - tileSize * 1.45f
-                                if (!isPlayerBar && dist >= tileSize * 0.55f && !isSpotBlacklisted(tx, ty, tileSize)) {
-                                    val behind = hasFenceBetween(bitmap, charX, charY, tx, ty, tileSize)
-                                    val list = if (!behind) openCands else blockedCands
-                                    val dup = list.any { abs(it.tx - tx) < clusterX && abs(it.ty - ty) < clusterY }
-                                    if (!dup) {
-                                        list.add(CandBar(tx, ty, y.toFloat(), dist, behind))
+                            if (barHits >= 3 && firstX >= 0) {
+                                val midX = (firstX + lastX) / 2
+                                val topDark = isDarkOutline(bitmap.getPixel(midX, (y - outlineOff).coerceAtLeast(0))) ||
+                                    isDarkOutline(bitmap.getPixel(midX, (y - 2).coerceAtLeast(0)))
+                                val botDark = isDarkOutline(bitmap.getPixel(midX, (y + outlineOff).coerceAtMost(h - 1))) ||
+                                    isDarkOutline(bitmap.getPixel(midX, (y + 2).coerceAtMost(h - 1)))
+                                if (topDark || botDark) {
+                                    detectedX = midX.toFloat()
+                                }
+                            }
+                        } else {
+                            // Barra verde translúcida (ex.: Nobre 58,102,66 ou 85,174,82): exige moldura PRETA sólida em cima E embaixo!
+                            val c0 = (x - halfBar).coerceIn(0, w - 1)
+                            val c1 = (x - sampleDx).coerceIn(0, w - 1)
+                            val c2 = x
+                            val c3 = (x + sampleDx).coerceIn(0, w - 1)
+                            val c4 = (x + halfBar).coerceIn(0, w - 1)
+                            val cols = intArrayOf(c0, c1, c2, c3, c4)
+                            var hpCols = 0
+                            for (cx in cols) {
+                                val cp = bitmap.getPixel(cx, y)
+                                if (isTranslucentHpGreen(cp) || isMonsterHpBarPixel(cp)) hpCols++
+                            }
+                            if (hpCols >= 4) {
+                                var topY = -1
+                                for (d in 1..(barHMax + 1)) {
+                                    val py = y - d
+                                    if (py < 0) break
+                                    val upP = bitmap.getPixel(x, py)
+                                    if (isStrictBlackBorder(upP)) {
+                                        topY = py
+                                        break
                                     }
+                                    if (!isTranslucentHpGreen(upP) && !isMonsterHpBarPixel(upP)) break
+                                }
+                                var botY = -1
+                                for (d in 1..(barHMax + 1)) {
+                                    val py = y + d
+                                    if (py >= h) break
+                                    val dnP = bitmap.getPixel(x, py)
+                                    if (isStrictBlackBorder(dnP)) {
+                                        botY = py
+                                        break
+                                    }
+                                    if (!isTranslucentHpGreen(dnP) && !isMonsterHpBarPixel(dnP)) break
+                                }
+                                val innerH = if (topY >= 0 && botY >= 0) (botY - topY - 1) else -1
+                                if (innerH in barHMin..barHMax) {
+                                    var topOk = 0
+                                    var botOk = 0
+                                    for (cx in cols) {
+                                        if (isStrictBlackBorder(bitmap.getPixel(cx, topY)) ||
+                                            (topY > 0 && isStrictBlackBorder(bitmap.getPixel(cx, topY - 1)))
+                                        ) topOk++
+                                        if (isStrictBlackBorder(bitmap.getPixel(cx, botY)) ||
+                                            (botY + 1 < h && isStrictBlackBorder(bitmap.getPixel(cx, botY + 1)))
+                                        ) botOk++
+                                    }
+                                    if (topOk >= 4 && botOk >= 4) {
+                                        detectedX = x.toFloat()
+                                        detectedBarY = (topY + botY) * 0.5f
+                                    }
+                                }
+                            }
+                        }
+
+                        if (detectedX > 0f) {
+                            val tx = detectedX
+                            val ty = (detectedBarY + tileSize * 0.62f).coerceAtMost(h * 0.86f)
+                            val dist = hypot((tx - charX).toDouble(), (ty - charY).toDouble()).toFloat()
+                            val isPlayerBar = abs(tx - charX) < tileSize * 0.72f &&
+                                detectedBarY < (charY - tileSize * 0.20f) && detectedBarY > (charY - tileSize * 1.45f)
+                            if (!isPlayerBar && dist >= tileSize * 0.55f && !isSpotBlacklisted(tx, ty, tileSize)) {
+                                val behind = hasFenceBetween(bitmap, charX, charY, tx, ty, tileSize)
+                                val list = if (!behind) openCands else blockedCands
+                                val dup = list.any { abs(it.tx - tx) < clusterX && abs(it.ty - ty) < clusterY }
+                                if (!dup) {
+                                    list.add(CandBar(tx, ty, detectedBarY, dist, behind))
                                 }
                             }
                         }
@@ -3321,13 +3446,13 @@ class BestiaryEngine(
         return if (allowBlocked) chosenOpen ?: pickFirstValid(blockedCands) else chosenOpen
     }
 
-    private fun isMonsterHpBarPixel(pixel: Int): Boolean {
+    internal fun isMonsterHpBarPixel(pixel: Int): Boolean {
         val r = Color.red(pixel)
         val g = Color.green(pixel)
         val b = Color.blue(pixel)
         // v122: Inclui verde real do Kakele ~(41,198,66) (b<=80) e vermelho de vida baixa (r>=180),
         // mantendo rejeição total de girassóis (187,139,45), grama, madeira e botões do HUD!
-        val brightHpGreen = g >= 156 && r <= 96 && b <= 96 && (g - r) >= 78 && (g - b) >= 78
+        val brightHpGreen = g >= 158 && r <= 68 && b <= 80 && (g - r) >= 105 && (g - b) >= 100
         val brightHpYellow = r >= 210 && g >= 190 && b <= 48 && (r - b) >= 165 && abs(r - g) <= 45
         val brightHpOrange = r >= 215 && g in 85..160 && b <= 42 && (r - b) >= 175 && (r - g) >= 55
         val brightHpRed = r >= 180 && g <= 48 && b <= 48 && (r - g) >= 140 && (r - b) >= 140
@@ -3350,7 +3475,7 @@ class BestiaryEngine(
      * - Só conta se |mobDx| <= 1.55 tiles E |mobDy| <= 1.55 tiles (os 8 SQMs colados no boneco!)
      * - Varredura vertical fina (stepY 1..3px) para nunca pular barras finas quando os mobs já estão colados!
      */
-    private fun isKakeleOptionsModalOpen(bitmap: Bitmap): Boolean {
+    internal fun isKakeleOptionsModalOpen(bitmap: Bitmap): Boolean {
         val w = bitmap.width
         val h = bitmap.height
         val x0 = (w * 0.42f).toInt()
@@ -3382,11 +3507,12 @@ class BestiaryEngine(
         val r = Color.red(pixel)
         val g = Color.green(pixel)
         val b = Color.blue(pixel)
-        // 1 = Verde / Amarelo / Laranja (>30% HP) | 2 = Vermelho (<=30% HP) | 0 = não é barra
-        if (g >= 162 && r <= 68 && b <= 80 && (g - r) >= 115 && (g - b) >= 110) return 1
-        if (r >= 210 && g >= 190 && b <= 48 && (r - b) >= 165 && abs(r - g) <= 45) return 1
-        if (r >= 215 && g in 85..160 && b <= 42 && (r - b) >= 175 && (r - g) >= 55) return 1
-        if (r >= 180 && g <= 48 && b <= 48 && (r - g) >= 140 && (r - b) >= 140) return 2
+        // 1 = Verde / Amarelo / Laranja vivo | 2 = Vermelho (<=30% HP) | 3 = Verde translúcido (exige borda preta em cima E embaixo!)
+        if (g >= 158 && r <= 68 && b <= 80 && (g - r) >= 105 && (g - b) >= 100) return 1
+        if (r >= 205 && g >= 185 && b <= 52 && (r - b) >= 155 && abs(r - g) <= 45) return 1
+        if (r >= 210 && g in 80..165 && b <= 45 && (r - b) >= 165 && (r - g) >= 50) return 1
+        if (r >= 180 && g <= 48 && b <= 48 && (r - g) >= 135 && (r - b) >= 135) return 2
+        if (g >= 88 && r <= 112 && b <= 105 && (g - r) >= 26 && (g - b) >= 20) return 3
         return 0
     }
 
@@ -3566,6 +3692,18 @@ class BestiaryEngine(
                                             barCenterX = (firstX + fullBarW * 0.5f).coerceAtMost((w - 2).toFloat())
                                         } else {
                                             if (span < minSpanNormal) validBar = false
+                                            // v131: Se a barra for verde translúcida (k0 == 3), exige borda PRETA forte em cima E embaixo nas 3 colunas!
+                                            if (validBar && k0 == 3) {
+                                                if (topDarkCols < 3 || botDarkCols < 3) {
+                                                    validBar = false
+                                                } else {
+                                                    val pTop = bitmap.getPixel(midX, upEnd.coerceIn(0, h - 1))
+                                                    val pBot = bitmap.getPixel(midX, dnEnd.coerceIn(0, h - 1))
+                                                    val sumTop = Color.red(pTop) + Color.green(pTop) + Color.blue(pTop)
+                                                    val sumBot = Color.red(pBot) + Color.green(pBot) + Color.blue(pBot)
+                                                    if (sumTop > 125 || sumBot > 125) validBar = false
+                                                }
+                                            }
                                         }
 
                                         if (validBar) {
@@ -5429,7 +5567,7 @@ class BestiaryEngine(
         return brown >= 3 && brown >= green
     }
 
-    private fun hasFenceBetween(
+    internal fun hasFenceBetween(
         bitmap: Bitmap,
         x1: Float,
         y1: Float,
@@ -5685,30 +5823,50 @@ class BestiaryEngine(
         return false
     }
 
-    private fun hasTrueRedTargetBox(bitmap: Bitmap, cx: Int, cy: Int, tileSize: Float): Boolean {
+    internal fun hasTrueRedTargetBox(bitmap: Bitmap, cx: Int, cy: Int, tileSize: Float): Boolean {
         val w = bitmap.width
         val h = bitmap.height
+        // v131: Quadrado de mira do Kakele é OCO por dentro! Rejeita tapetes/bandeiras/rosas vermelhas sólidas!
+        val inR = (tileSize * 0.22f).toInt().coerceAtLeast(4)
+        val inStep = (inR / 2).coerceAtLeast(2)
+        var inRed = 0
+        var inTot = 0
+        var iy = (cy - inR).coerceAtLeast(0)
+        val iyEnd = (cy + inR).coerceAtMost(h - 1)
+        val ixStart = (cx - inR).coerceAtLeast(0)
+        val ixEnd = (cx + inR).coerceAtMost(w - 1)
+        while (iy <= iyEnd) {
+            var ix = ixStart
+            while (ix <= ixEnd) {
+                inTot++
+                if (isTargetRed(bitmap.getPixel(ix, iy))) inRed++
+                ix += inStep
+            }
+            iy += inStep
+        }
+        if (inTot > 0 && (inRed.toFloat() / inTot.toFloat()) > 0.25f) return false
+
         val minR = (tileSize * 0.34f).toInt()
         val maxR = (tileSize * 0.62f).toInt()
-        val dSpan = (tileSize * 0.25f).toInt().coerceAtLeast(12)
+        val dSpan = (tileSize * 0.25f).toInt().coerceAtLeast(10)
         val dStep = (dSpan / 6).coerceAtLeast(2)
-        var sidesHit = 0
+        var vSides = 0
+        var hSides = 0
 
         if (hasContinuousRedEdge(bitmap, (cx - maxR).coerceAtLeast(0), (cx - minR).coerceAtLeast(0), cy, verticalEdge = true, dSpan = dSpan, dStep = dStep)) {
-            sidesHit++
+            vSides++
         }
         if (hasContinuousRedEdge(bitmap, (cx + minR).coerceAtMost(w - 1), (cx + maxR).coerceAtMost(w - 1), cy, verticalEdge = true, dSpan = dSpan, dStep = dStep)) {
-            sidesHit++
+            vSides++
         }
         if (hasContinuousRedEdge(bitmap, (cy + minR).coerceAtMost(h - 1), (cy + maxR).coerceAtMost(h - 1), cx, verticalEdge = false, dSpan = dSpan, dStep = dStep)) {
-            sidesHit++
+            hSides++
         }
         if (hasContinuousRedEdge(bitmap, (cy - maxR).coerceAtLeast(0), (cy - minR).coerceAtLeast(0), cx, verticalEdge = false, dSpan = dSpan, dStep = dStep)) {
-            sidesHit++
+            hSides++
         }
 
-        // v130: Exige >= 3 lados vermelhos do quadrado de alvo (rejeita bandeiras de parede e enfeites!)
-        return sidesHit >= 3
+        return vSides >= 1 && hSides >= 1
     }
 
     private fun hasContinuousRedEdge(
@@ -5736,7 +5894,7 @@ class BestiaryEngine(
         return false
     }
 
-    private fun isTargetRed(pixel: Int): Boolean {
+    internal fun isTargetRed(pixel: Int): Boolean {
         val r = Color.red(pixel)
         val g = Color.green(pixel)
         val b = Color.blue(pixel)
