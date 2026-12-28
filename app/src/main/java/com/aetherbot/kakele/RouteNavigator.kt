@@ -263,13 +263,12 @@ class RouteNavigator {
 
                 val stepCost = when {
                     walkableTiles.contains(tile) -> 10
-                    !hasBox || (nx in (boxMinX - 1)..(boxMaxX + 1) && ny in (boxMinY - 1)..(boxMaxY + 1)) -> 16
-                    else -> 38
+                    !hasBox || (nx in (boxMinX - 1)..(boxMaxX + 1) && ny in (boxMinY - 1)..(boxMaxY + 1)) -> 26
+                    else -> 48
                 }
-                // v138: Penalidade firme de curva (+8) vence a escadinha do Bresenham (10 vs 16)
-                // e agrupa retas longas limpas (ex.: R x6 em vez de R x1, D x1, R x1),
-                // mantendo o boneco na velocidade real de corrida!
-                val turnPenalty = if (cur.dirIdx >= 0 && cur.dirIdx != i) 8 else 0
+                // v143: Penalidade de curva (+18) + trilha firme eliminam o zigue-zague (A*retorno)
+                // observado na telemetria de 156 passos.
+                val turnPenalty = if (cur.dirIdx >= 0 && cur.dirIdx != i) 18 else 0
                 val tentativeG = cur.g + stepCost + turnPenalty
                 val prevG = gScore[nk]
                 if (prevG == null || tentativeG < prevG) {
@@ -355,20 +354,20 @@ class RouteNavigator {
     ): HoldPlan {
         val msPerSqm = getActiveMsPerSqm(hurActive)
         val sameTileBoost = if (sameCoordHits in 1..2) 22L else 0L
-        // v137: Hold contínuo rápido (velocidade real do personagem, sem pausas longas entre SQMs!)
-        val maxRunSqms = if (autoAtkEnabled) 7 else 10
-        val maxSprintMs = if (autoAtkEnabled) 880L else 1200L
+        // v143: Hold calibrado pela telemetria para não varar waypoints em curvas/retornos
+        val maxRunSqms = if (autoAtkEnabled) 5 else 8
+        val maxSprintMs = if (autoAtkEnabled) 720L else 1050L
 
         val holdMs = when {
             straightSqms >= 3 -> {
-                val runSqms = (straightSqms.coerceAtMost(maxRunSqms).toFloat() - 0.15f).coerceAtLeast(2.2f)
-                (runSqms * msPerSqm).toLong().coerceIn(185L, maxSprintMs)
+                val runSqms = (straightSqms.coerceAtMost(maxRunSqms).toFloat() - 0.45f).coerceAtLeast(2.0f)
+                (runSqms * msPerSqm).toLong().coerceIn(175L, maxSprintMs)
             }
             straightSqms == 2 -> {
-                (msPerSqm * 1.80f).toLong().coerceIn(145L, 340L)
+                (msPerSqm * 1.55f).toLong().coerceIn(135L, 300L)
             }
             else -> {
-                ((msPerSqm * 0.92f).toLong().coerceIn(85L, 128L) + sameTileBoost).coerceAtMost(150L)
+                ((msPerSqm * 0.85f).toLong().coerceIn(85L, 122L) + sameTileBoost).coerceAtMost(145L)
             }
         }
 
