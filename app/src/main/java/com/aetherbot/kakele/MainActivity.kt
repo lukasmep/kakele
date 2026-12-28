@@ -1,7 +1,10 @@
 package com.aetherbot.kakele
 
+import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
@@ -13,8 +16,13 @@ import androidx.appcompat.app.AppCompatActivity
 
 class MainActivity : AppCompatActivity() {
 
+    companion object {
+        private const val REQ_MEDIA_PROJECTION = 1400
+    }
+
     private lateinit var tvAccessibilityStatus: TextView
     private lateinit var tvOverlayStatus: TextView
+    private lateinit var tvCaptureStatus: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -25,7 +33,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "KakeleBot — Bestiário"
+            text = "AetherBot — Kakele v140"
             textSize = 24f
             setTextColor(Color.parseColor("#333333"))
             setPadding(0, 0, 0, 20)
@@ -38,7 +46,12 @@ class MainActivity : AppCompatActivity() {
 
         tvOverlayStatus = TextView(this).apply {
             textSize = 16f
-            setPadding(0, 4, 0, 28)
+            setPadding(0, 4, 0, 4)
+        }
+
+        tvCaptureStatus = TextView(this).apply {
+            textSize = 16f
+            setPadding(0, 4, 0, 24)
         }
 
         fun makeButton(label: String, onClick: () -> Unit): Button {
@@ -49,7 +62,7 @@ class MainActivity : AppCompatActivity() {
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply {
-                    setMargins(0, 0, 0, 20)
+                    setMargins(0, 0, 0, 18)
                 }
                 setOnClickListener { onClick() }
             }
@@ -65,6 +78,18 @@ class MainActivity : AppCompatActivity() {
                 Uri.parse("package:$packageName")
             )
             startActivity(intent)
+        }
+
+        val btnFastCapture = makeButton("3) ATIVAR CAPTURA RÁPIDA (MEDIAPROJECTION)") {
+            if (ScreenCaptureService.isActive) {
+                ScreenCaptureService.stop(this)
+                Toast.makeText(this, "Captura rápida desligada.", Toast.LENGTH_SHORT).show()
+                updateStatus()
+            } else {
+                val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                @Suppress("DEPRECATION")
+                startActivityForResult(mgr.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+            }
         }
 
         val btnAppDetails = makeButton("SE ESTIVER BLOQUEADO: DETALHES DO APP") {
@@ -100,13 +125,29 @@ class MainActivity : AppCompatActivity() {
         layout.addView(title)
         layout.addView(tvAccessibilityStatus)
         layout.addView(tvOverlayStatus)
+        layout.addView(tvCaptureStatus)
         layout.addView(btnAccessibility)
         layout.addView(btnOverlay)
+        layout.addView(btnFastCapture)
         layout.addView(btnAppDetails)
         layout.addView(btnOpenHud)
         layout.addView(btnCloseHud)
 
         setContentView(layout)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_MEDIA_PROJECTION) {
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                ScreenCaptureService.start(this, resultCode, data)
+                Toast.makeText(this, "Captura rápida (MediaProjection) ativada!", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "Permissão de captura negada (usando modo padrão).", Toast.LENGTH_SHORT).show()
+            }
+            updateStatus()
+        }
     }
 
     override fun onResume() {
@@ -117,23 +158,15 @@ class MainActivity : AppCompatActivity() {
     private fun updateStatus() {
         val accOn = BotService.isRunning
         val overlayOn = Settings.canDrawOverlays(this)
+        val capOn = ScreenCaptureService.isActive
 
-        tvAccessibilityStatus.text = if (accOn) {
-            "Acessibilidade: LIGADA ✔"
-        } else {
-            "Acessibilidade: DESLIGADA ✘"
-        }
-        tvAccessibilityStatus.setTextColor(
-            if (accOn) Color.parseColor("#2E7D32") else Color.parseColor("#C62828")
-        )
+        tvAccessibilityStatus.text = if (accOn) "Acessibilidade: LIGADA ✔" else "Acessibilidade: DESLIGADA ✘"
+        tvAccessibilityStatus.setTextColor(if (accOn) Color.parseColor("#2E7D32") else Color.parseColor("#C62828"))
 
-        tvOverlayStatus.text = if (overlayOn) {
-            "Permissão de sobrepor apps: OK ✔"
-        } else {
-            "Permissão de sobrepor apps: PENDENTE ✘"
-        }
-        tvOverlayStatus.setTextColor(
-            if (overlayOn) Color.parseColor("#2E7D32") else Color.parseColor("#C62828")
-        )
+        tvOverlayStatus.text = if (overlayOn) "Permissão de sobrepor apps: OK ✔" else "Permissão de sobrepor apps: PENDENTE ✘"
+        tvOverlayStatus.setTextColor(if (overlayOn) Color.parseColor("#2E7D32") else Color.parseColor("#C62828"))
+
+        tvCaptureStatus.text = if (capOn) "Captura Rápida (MediaProjection): ATIVA ✔" else "Captura Rápida: INATIVA (modo padrão)"
+        tvCaptureStatus.setTextColor(if (capOn) Color.parseColor("#2E7D32") else Color.parseColor("#B45309"))
     }
 }

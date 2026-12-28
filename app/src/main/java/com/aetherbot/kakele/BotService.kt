@@ -448,6 +448,7 @@ class BotService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        OpenCvVision.init()
         loadSavedSettings()
         engine.onComboStatusChanged = { txt ->
             mainHandler.post {
@@ -796,7 +797,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v139"
+            text = "⠿ v140"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -3948,6 +3949,41 @@ class BotService : AccessibilityService() {
             }
         }
         frameLockStartedAt = nowLock
+
+        // v140: Fast-path via MediaProjection (sem limite de intervalo do takeScreenshot!)
+        if (ScreenCaptureService.isActive) {
+            try {
+                workerExecutor.execute {
+                    workerExecStartedAt = System.currentTimeMillis()
+                    var mpBmp: Bitmap? = null
+                    try {
+                        mpBmp = ScreenCaptureService.captureLatestBitmap()
+                        if (mpBmp != null && !engine.isPaused && !isCalibrating && !isRecordingRoute) {
+                            engine.processFrame(mpBmp)
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        runCatching { mpBmp?.recycle() }
+                        workerExecStartedAt = 0L
+                        frameLockStartedAt = 0L
+                        lastFrameDoneAt = System.currentTimeMillis()
+                        isProcessingFrame.set(false)
+                        mainHandler.post {
+                            val fastDelay = when {
+                                engine.isFishingEnabled && engine.isFishingModalActive -> 85L
+                                engine.isWaypointsEnabled || engine.isAutoAtkEnabled || engine.hasMobSpellEnabled -> 110L
+                                else -> 160L
+                            }
+                            scheduleNextFrame(fastDelay)
+                        }
+                    }
+                }
+                return
+            } catch (_: Throwable) {
+                frameLockStartedAt = 0L
+                isProcessingFrame.set(false)
+            }
+        }
 
         try {
             takeScreenshot(

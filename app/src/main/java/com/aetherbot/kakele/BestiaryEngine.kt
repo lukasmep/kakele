@@ -1032,6 +1032,9 @@ class BestiaryEngine(
         patchSize: Int,
         template: IntArray
     ): PointF? {
+        if (OpenCvVision.isReady) {
+            OpenCvVision.findTemplateOnScreen(frame, template, templateGrid, patchSize)?.let { return it }
+        }
         val w = frame.width
         val h = frame.height
         val pixels = IntArray(w * h)
