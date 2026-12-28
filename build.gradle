@@ -1,4 +1,73 @@
 plugins {
-    id 'com.android.application' version '8.2.2' apply false
-    id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+def fixedKeystoreFile = file("aetherbot-release.jks")
+def envKsPass = System.getenv("KEYSTORE_PASSWORD") ?: ""
+def envKeyAlias = System.getenv("KEY_ALIAS") ?: ""
+def envKeyPass = System.getenv("KEY_PASSWORD") ?: ""
+def hasFixedSigning = fixedKeystoreFile.exists() && envKsPass && envKeyAlias && envKeyPass
+
+android {
+    namespace 'com.aetherbot.kakele'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.aetherbot.kakele"
+        minSdk 30
+        targetSdk 34
+        versionCode 133
+        versionName "1.33"
+    }
+
+    signingConfigs {
+        if (hasFixedSigning) {
+            aetherFixed {
+                storeFile fixedKeystoreFile
+                storePassword envKsPass
+                keyAlias envKeyAlias
+                keyPassword envKeyPass
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            if (hasFixedSigning) {
+                signingConfig signingConfigs.aetherFixed
+            }
+        }
+        release {
+            minifyEnabled false
+            if (hasFixedSigning) {
+                signingConfig signingConfigs.aetherFixed
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+
+    testOptions {
+        unitTests {
+            includeAndroidResources = true
+            returnDefaultValues = true
+        }
+    }
+}
+
+dependencies {
+    implementation 'androidx.core:core-ktx:1.12.0'
+    implementation 'androidx.appcompat:appcompat:1.6.1'
+    implementation 'com.google.mlkit:text-recognition:16.0.1'
+
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.12.2'
 }
