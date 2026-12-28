@@ -250,7 +250,7 @@ class ScreenCaptureService : Service() {
             Notification.Builder(this)
         }
         return builder
-            .setContentTitle("AetherBot v141")
+            .setContentTitle("AetherBot v142")
             .setContentText("Captura contínua (MediaProjection) ativa")
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setOngoing(true)

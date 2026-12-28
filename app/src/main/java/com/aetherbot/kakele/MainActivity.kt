@@ -33,7 +33,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "AetherBot — Kakele v140"
+            text = "AetherBot — Kakele v142"
             textSize = 24f
             setTextColor(Color.parseColor("#333333"))
             setPadding(0, 0, 0, 20)

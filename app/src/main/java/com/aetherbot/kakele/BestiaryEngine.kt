@@ -98,15 +98,36 @@ class BestiaryEngine(
     val isWaypointsEnabled: Boolean
         get() = waypointsEnabledFlag
 
-    // Módulo Healing (HP + Mana — sem Food)
-    var isHealSpellEnabled = false
-    var healSpellThreshold = 75
-    var isHpPotEnabled = false
-    var hpPotThreshold = 50
-    var isMpPotEnabled = false
-    var mpPotThreshold = 45
-    var isLowHpAlertEnabled = true
-    var lowHpAlertThreshold = 30
+    // v142 (Fase 2 - Modularização): Módulos dedicados injetados no orquestrador
+    val visionModule = VisionModule()
+    val healingModule = HealingModule(visionModule)
+    val targetingModule = TargetingModule()
+
+    // Módulo Healing (HP + Mana — sem Food — delega ao HealingModule)
+    var isHealSpellEnabled: Boolean
+        get() = healingModule.isHealSpellEnabled
+        set(value) { healingModule.isHealSpellEnabled = value }
+    var healSpellThreshold: Int
+        get() = healingModule.healSpellThreshold
+        set(value) { healingModule.healSpellThreshold = value }
+    var isHpPotEnabled: Boolean
+        get() = healingModule.isHpPotEnabled
+        set(value) { healingModule.isHpPotEnabled = value }
+    var hpPotThreshold: Int
+        get() = healingModule.hpPotThreshold
+        set(value) { healingModule.hpPotThreshold = value }
+    var isMpPotEnabled: Boolean
+        get() = healingModule.isMpPotEnabled
+        set(value) { healingModule.isMpPotEnabled = value }
+    var mpPotThreshold: Int
+        get() = healingModule.mpPotThreshold
+        set(value) { healingModule.mpPotThreshold = value }
+    var isLowHpAlertEnabled: Boolean
+        get() = healingModule.isLowHpAlertEnabled
+        set(value) { healingModule.isLowHpAlertEnabled = value }
+    var lowHpAlertThreshold: Int
+        get() = healingModule.lowHpAlertThreshold
+        set(value) { healingModule.lowHpAlertThreshold = value }
 
     var currentState = State.IDLE
     var killGoal = 10
@@ -334,88 +355,8 @@ class BestiaryEngine(
      * - Memoriza o brilho máximo da faixa inferior do botão pronto (purpleBotPeakLum)
      * - Só retorna TRUE quando a faixa inferior clareia >= 94.5% do pico (evita clique cedo / "Você está exausto."!)
      */
-    fun isPurpleSpellReady(frame: Bitmap, pt: PointF): Boolean {
-        val w = frame.width
-        val h = frame.height
-        if (w < 200 || h < 200) return false
-
-        // Reseta o pico aprendido se o usuário recalibrou o botão para outra posição
-        if (purplePeakAnchorX < 0f || abs(pt.x - purplePeakAnchorX) > 25f || abs(pt.y - purplePeakAnchorY) > 25f) {
-            purpleBotPeakLum = 0f
-            purplePeakAnchorX = pt.x
-            purplePeakAnchorY = pt.y
-        }
-
-        val baseCx = pt.x.toInt().coerceIn(0, w - 1)
-        val baseCy = pt.y.toInt().coerceIn(0, h - 1)
-        val findRad = (h * 0.045f).toInt().coerceIn(12, 42)
-        val findStep = (h / 240).coerceIn(2, 5)
-
-        // 1) Auto-centraliza nos pixels roxos do ícone dentro da área calibrada
-        var pSumX = 0L
-        var pSumY = 0L
-        var pHits = 0
-        var pTotal = 0
-        var sy = (baseCy - findRad).coerceAtLeast(0)
-        val syEnd = (baseCy + findRad).coerceAtMost(h - 1)
-        val sxStart = (baseCx - findRad).coerceAtLeast(0)
-        val sxEnd = (baseCx + findRad).coerceAtMost(w - 1)
-        while (sy <= syEnd) {
-            var sx = sxStart
-            while (sx <= sxEnd) {
-                val p = frame.getPixel(sx, sy)
-                val r = Color.red(p)
-                val g = Color.green(p)
-                val b = Color.blue(p)
-                if (r >= 75 && b >= 95 && (b - g) >= 22 && (r - g) >= 15) {
-                    pSumX += sx
-                    pSumY += sy
-                    pHits++
-                }
-                pTotal++
-                sx += findStep
-            }
-            sy += findStep
-        }
-        if (pTotal == 0 || (pHits.toFloat() / pTotal.toFloat()) < 0.04f) return false
-
-        val cx = if (pHits >= 6) (pSumX / pHits).toInt().coerceIn(0, w - 1) else baseCx
-        val cy = if (pHits >= 6) (pSumY / pHits).toInt().coerceIn(0, h - 1) else baseCy
-
-        // 2) Mede a luminosidade da faixa SUPERIOR e INFERIOR dentro do botão (a cortina de cooldown limpa por último embaixo!)
-        val radX = (h * 0.036f).toInt().coerceIn(8, 30)
-        val radY = (h * 0.044f).toInt().coerceIn(10, 38)
-        val step = (h / 260).coerceIn(2, 4)
-
-        fun avgLum(y0: Int, y1: Int): Float {
-            val ya = y0.coerceIn(0, h - 1)
-            val yb = y1.coerceIn(ya, h - 1)
-            val xa = (cx - radX).coerceAtLeast(0)
-            val xb = (cx + radX).coerceAtMost(w - 1)
-            var sum = 0L
-            var cnt = 0
-            var yy = ya
-            while (yy <= yb) {
-                var xx = xa
-                while (xx <= xb) {
-                    val p = frame.getPixel(xx, yy)
-                    sum += (Color.red(p) + Color.green(p) + Color.blue(p))
-                    cnt += 3
-                    xx += step
-                }
-                yy += step
-            }
-            return if (cnt > 0) sum.toFloat() / cnt.toFloat() else 0f
-        }
-
-        val topLum = avgLum(cy - radY, cy - (radY * 0.15f).toInt())
-        val botLum = avgLum(cy + (radY * 0.30f).toInt(), cy + radY)
-
-        // v126: Remove comparação de pico entre biomas (grama clara 90 vs pedra escura 85 travava o disparo por 5-10s!).
-        // A razão local instantânea botLum/topLum é >= 0.99 quando pronto e <= 0.87 em recarga em QUALQUER piso!
-        val clearByRatio = topLum <= 1f || botLum >= topLum * 0.955f
-        return botLum >= 70f && clearByRatio
-    }
+    fun isPurpleSpellReady(frame: Bitmap, pt: PointF): Boolean =
+        visionModule.isPurpleSpellReady(frame, pt)
 
     fun markGlobalSpellCast(now: Long) {
         lastAnySpellCastTime = now
@@ -462,62 +403,15 @@ class BestiaryEngine(
     private var lastLockedNameCheckY = 0f
 
     fun setIgnoredCreatureNamesRaw(rawCsv: String) {
-        val list = rawCsv.split(",", ";", "\n")
-            .map { normalizeCreatureName(it) }
-            .filter { it.length >= 2 }
-            .distinct()
-        ignoredCreatureNames = list
+        targetingModule.setIgnoredCreatureNamesRaw(rawCsv)
     }
 
-    fun hasIgnoredCreatures(): Boolean = ignoredCreatureNames.isNotEmpty()
+    fun hasIgnoredCreatures(): Boolean = targetingModule.hasIgnoredCreatures()
 
-    private fun normalizeCreatureName(s: String): String {
-        val noAccent = Normalizer.normalize(s, Normalizer.Form.NFD)
-            .replace(Regex("""\p{InCombiningDiacriticalMarks}+"""), "")
-        return noAccent.lowercase()
-            .replace('0', 'o')
-            .replace('1', 'l')
-            .replace(Regex("""[^a-z\s]"""), " ")
-            .replace(Regex("""\s+"""), " ")
-            .trim()
-    }
+    private fun normalizeCreatureName(s: String): String = targetingModule.normalizeCreatureName(s)
 
-    private fun levenshteinDist(a: String, b: String): Int {
-        if (a == b) return 0
-        if (a.isEmpty()) return b.length
-        if (b.isEmpty()) return a.length
-        val prev = IntArray(b.length + 1) { it }
-        val cur = IntArray(b.length + 1)
-        for (i in a.indices) {
-            cur[0] = i + 1
-            for (j in b.indices) {
-                val cost = if (a[i] == b[j]) 0 else 1
-                cur[j + 1] = minOf(cur[j] + 1, prev[j + 1] + 1, prev[j] + cost)
-            }
-            for (j in cur.indices) prev[j] = cur[j]
-        }
-        return prev[b.length]
-    }
-
-    internal fun isCreatureNameIgnored(rawOcr: String): Boolean {
-        val list = ignoredCreatureNames
-        if (list.isEmpty() || rawOcr.isBlank()) return false
-        val norm = normalizeCreatureName(rawOcr)
-        if (norm.length < 2) return false
-        val words = norm.split(" ").filter { it.length >= 3 }
-        for (ign in list) {
-            if (norm.contains(ign)) return true
-            if (ign.length >= 4 && norm.contains(ign.substring(0, ign.length - 1))) return true
-            if (ign.length >= 4 && norm.contains(ign.substring(1))) return true
-            val maxErr = if (ign.length >= 5) 2 else 1
-            for (w in words) {
-                if (abs(w.length - ign.length) <= 1 && levenshteinDist(w, ign) <= maxErr) {
-                    return true
-                }
-            }
-        }
-        return false
-    }
+    internal fun isCreatureNameIgnored(rawOcr: String): Boolean =
+        targetingModule.isCreatureNameIgnored(rawOcr)
 
     /**
      * v126: Lê o nome da criatura logo acima da barra de HP (ou acima da mira vermelha) usando Google ML Kit.
@@ -1124,9 +1018,7 @@ class BestiaryEngine(
         return PointF(refinedX.toFloat(), refinedY.toFloat())
     }
 
-    fun isHealingActive(): Boolean {
-        return isHealSpellEnabled || isHpPotEnabled || isMpPotEnabled || isLowHpAlertEnabled
-    }
+    fun isHealingActive(): Boolean = healingModule.isActive()
 
     fun start(goal: Int) {
         killGoal = goal
@@ -2629,10 +2521,8 @@ class BestiaryEngine(
      */
     // v138: Só considera o HUD tampando HP/MP se invadir o núcleo da barra (x < 0.205w),
     // evitando bloquear a Poção de Mana quando a barrinha minimizada fica logo ao lado (x ~ 0.24w)!
-    internal fun isHudCoveringVitals(w: Int, h: Int): Boolean {
-        if (hudRight <= hudLeft || hudBottom <= hudTop) return false
-        return hudLeft < w * 0.205f && hudRight > w * 0.130f && hudTop < h * 0.095f && hudBottom > h * 0.018f
-    }
+    internal fun isHudCoveringVitals(w: Int, h: Int): Boolean =
+        healingModule.isHudCoveringVitals(w, h, hudLeft, hudTop, hudRight, hudBottom)
 
     private var lastNoManaToastCheckTime = 0L
 
@@ -2666,184 +2556,35 @@ class BestiaryEngine(
         }
     }
 
-    private fun processHealing(frame: Bitmap, now: Long): Boolean {
-        if (isHudCoveringVitals(frame.width, frame.height)) {
-            // v127: Mesmo se o usuário arrastou o HUD por cima do HP/MP, ainda bebe Poção MP se o jogo avisar falta de mana!
-            if (isMpPotEnabled && (mpPotButton.x > 0f || hasButtonTemplate("mpPotBtn")) &&
-                now - lastMpPotTime >= potionCooldownMs && (now - lastTapTime) >= 100L &&
-                hasNoManaToast(frame, now)
-            ) {
-                val pt = resolveButtonPosition(frame, "mpPotBtn", now)
-                if (pt.x > 0f && pt.y > 0f) {
-                    tapUiButton(now, pt.x, pt.y)
-                    lastMpPotTime = now
-                    onStatusChanged("Usando Poção MP (aviso sem mana)!")
-                    return true
-                }
-            }
-            if (now - lastHudCoverWarnTime >= 6000L) {
-                lastHudCoverWarnTime = now
-                onStatusChanged("⚠ Arraste o HUD p/ direita (tampando HP/MP)!")
-            }
-            return false
-        }
-        val hpPct = readBarPercent(frame, isHp = true)
-        val mpPct = readBarPercent(frame, isHp = false)
-
-        if (hpPct != lastReportedHp || mpPct != lastReportedMp) {
-            lastReportedHp = hpPct
-            lastReportedMp = mpPct
-            onVitalsUpdated(hpPct, mpPct)
-        }
-
-        // Alarme sonoro se HP cair abaixo do limite crítico
-        if (isLowHpAlertEnabled && hpPct in 1..lowHpAlertThreshold) {
-            if (now - lastLowHpAlertTime >= lowHpAlertCooldownMs) {
-                lastLowHpAlertTime = now
-                onLowHpAlert()
-            }
-        }
-
-        // 1) Prioridade de emergência: Poção de Vida (acha pela imagem mesmo se mover na tela)
-        if (isHpPotEnabled && hpPct in 1..hpPotThreshold && (hpPotButton.x > 0f || hasButtonTemplate("hpPotBtn"))) {
-            if (now - lastHpPotTime >= potionCooldownMs && (now - lastTapTime) >= 100L) {
-                val pt = resolveButtonPosition(frame, "hpPotBtn", now)
-                if (pt.x > 0f && pt.y > 0f) {
-                    tapUiButton(now, pt.x, pt.y)
-                    lastHpPotTime = now
-                    onStatusChanged("Usando Poção HP ($hpPct%)!")
-                    return true
-                }
-            }
-        }
-
-        // 2) Magia de Cura (acha pela imagem mesmo se mover na tela)
-        if (isHealSpellEnabled && hpPct in 1..healSpellThreshold && (healSpellButton.x > 0f || hasButtonTemplate("healSpellBtn"))) {
-            if (now - lastHealSpellTime >= healSpellCooldownMs && now - lastAnySpellCastTime >= 1600L && canTap(now)) {
-                val pt = resolveButtonPosition(frame, "healSpellBtn", now)
-                if (pt.x > 0f && pt.y > 0f) {
-                    tapUiButton(now, pt.x, pt.y)
-                    lastHealSpellTime = now
-                    lastAnySpellCastTime = now
-                    onStatusChanged("Usando Magia Cura ($hpPct%)!")
-                    return true
-                }
-            }
-        }
-
-        // 3) Poção de Mana (v138: dispara por leitura da barra OU pelo aviso "Você não tem mana o suficiente.")
-        val mpNeedsPot = (mpPct in 1..mpPotThreshold) || (mpPct <= 0 && hasNoManaToast(frame, now))
-        if (isMpPotEnabled && mpNeedsPot && (mpPotButton.x > 0f || hasButtonTemplate("mpPotBtn"))) {
-            if (now - lastMpPotTime >= potionCooldownMs && (now - lastTapTime) >= 100L) {
-                val pt = resolveButtonPosition(frame, "mpPotBtn", now)
-                if (pt.x > 0f && pt.y > 0f) {
-                    tapUiButton(now, pt.x, pt.y)
-                    lastMpPotTime = now
-                    val tag = if (mpPct > 0) "$mpPct%" else "sem mana"
-                    onStatusChanged("Usando Poção MP ($tag)!")
-                    return true
-                }
-            }
-        }
-
-        return false
-    }
+    private fun processHealing(frame: Bitmap, now: Long): Boolean =
+        healingModule.process(
+            frame = frame,
+            now = now,
+            hudLeft = hudLeft,
+            hudTop = hudTop,
+            hudRight = hudRight,
+            hudBottom = hudBottom,
+            lastTapTime = lastTapTime,
+            lastAnySpellCastTime = lastAnySpellCastTime,
+            canTap = ::canTap,
+            hasHpPotConfig = hpPotButton.x > 0f || hasButtonTemplate("hpPotBtn"),
+            hasHealSpellConfig = healSpellButton.x > 0f || hasButtonTemplate("healSpellBtn"),
+            hasMpPotConfig = mpPotButton.x > 0f || hasButtonTemplate("mpPotBtn"),
+            hasNoManaToast = ::hasNoManaToast,
+            resolveButton = { bmp, key, ts -> resolveButtonPosition(bmp, key, ts) },
+            tapUiButton = ::tapUiButton,
+            onMarkGlobalSpell = { lastAnySpellCastTime = it },
+            onVitalsUpdated = onVitalsUpdated,
+            onLowHpAlert = onLowHpAlert,
+            onStatusChanged = onStatusChanged
+        )
 
     /**
      * Mede a porcentagem preenchida da barra de HP (vermelha, topo) ou Mana (azul, logo abaixo)
      * no canto superior esquerdo do Kakele. Retorna -1 se a barra não estiver visível (ex.: tela de menu/mapa).
      */
-    internal fun readBarPercent(frame: Bitmap, isHp: Boolean): Int {
-        val w = frame.width
-        val h = frame.height
-
-        // Faixa horizontal das barras de status no Kakele (canto superior esquerdo)
-        val xStart = (w * 0.112f).toInt().coerceIn(0, w - 1)
-        val xEnd = (w * 0.264f).toInt().coerceIn(xStart + 10, w - 1)
-
-        // Faixa vertical real na tela do celular: HP em ~1.0%..5.2%, Mana em ~5.6%..10.2%
-        val yStart = (h * if (isHp) 0.010f else 0.056f).toInt().coerceIn(0, h - 1)
-        val yEnd = (h * if (isHp) 0.052f else 0.102f).toInt().coerceIn(yStart + 2, h - 1)
-
-        var bestRowY = -1
-        var bestRowScore = 0
-        var bestEmptyRowY = -1
-        var bestEmptyCount = 0
-
-        for (y in yStart..yEnd step 2) {
-            var filled = 0
-            var emptyDark = 0
-            var totalSamples = 0
-            for (x in xStart..xEnd step 4) {
-                val p = frame.getPixel(x, y)
-                totalSamples++
-                if (isHp && isHpBarFilled(p)) filled++
-                else if (!isHp && isMpBarBlue(p)) filled++
-                else if (isBarEmptyDark(p)) emptyDark++
-            }
-            val score = filled * 2 + emptyDark
-            if (filled >= 3 && score > bestRowScore) {
-                bestRowScore = score
-                bestRowY = y
-            }
-            // v124: Reconhece barra VAZIA/CRÍTICA (0-8% de Mana/HP onde há < 3 pixels azuis/verdes!)
-            if (totalSamples >= 10 && emptyDark >= (totalSamples * 0.45f).toInt() && emptyDark > bestEmptyCount) {
-                bestEmptyCount = emptyDark
-                bestEmptyRowY = y
-            }
-        }
-
-        if (bestRowY == -1) {
-            return if (bestEmptyRowY != -1) 1 else -1
-        }
-
-        var barLeft = -1
-        var barRight = -1
-        var lastFilledX = -1
-
-        for (x in xStart..xEnd step 2) {
-            val p = frame.getPixel(x, bestRowY)
-            val isFilled = if (isHp) isHpBarFilled(p) else isMpBarBlue(p)
-            val isEmpty = isBarEmptyDark(p)
-            if (isFilled || isEmpty) {
-                if (barLeft == -1) barLeft = x
-                barRight = x
-                if (isFilled) lastFilledX = x
-            }
-        }
-
-        val totalWidth = barRight - barLeft
-        if (barLeft == -1 || totalWidth < (w * 0.05f).toInt()) return -1
-        if (lastFilledX <= barLeft) return 1
-
-        val pct = (((lastFilledX - barLeft).toFloat() / totalWidth.toFloat()) * 100f).toInt()
-        return pct.coerceIn(1, 100)
-    }
-
-    private fun isHpBarFilled(pixel: Int): Boolean {
-        val r = Color.red(pixel)
-        val g = Color.green(pixel)
-        val b = Color.blue(pixel)
-        // No Kakele a barra de HP cheia é VERDE (fica amarela/vermelha ao baixar)
-        val isGreen = g >= 85 && (g - r) >= 14 && (g - b) >= 8
-        val isYellow = r >= 165 && g >= 140 && b <= 70
-        val isRed = r >= 145 && g <= 75 && b <= 75 && (r - g) >= 75
-        return isGreen || isYellow || isRed
-    }
-
-    private fun isMpBarBlue(pixel: Int): Boolean {
-        val r = Color.red(pixel)
-        val g = Color.green(pixel)
-        val b = Color.blue(pixel)
-        return b >= 130 && r <= 95 && (b - r) >= 60
-    }
-
-    private fun isBarEmptyDark(pixel: Int): Boolean {
-        val r = Color.red(pixel)
-        val g = Color.green(pixel)
-        val b = Color.blue(pixel)
-        return r in 8..65 && g in 8..65 && b in 8..70 && abs(r - g) < 20
-    }
+    internal fun readBarPercent(frame: Bitmap, isHp: Boolean): Int =
+        visionModule.readBarPercent(frame, isHp)
 
     /**
      * Auto Atk estilo bot de Tibia:
@@ -2909,7 +2650,7 @@ class BestiaryEngine(
             noAnyTargetSince = 0L
 
             // 0.5) Verifica alvo ignorado (Porco, Pombo) usando a barrinha limpa do canto superior esquerdo + barra do mob
-            if (ignoredCreatureNames.isNotEmpty()) {
+            if (hasIgnoredCreatures()) {
                 val movedTarget = hypot((lockedTarget.x - lastLockedNameCheckX).toDouble(), (lockedTarget.y - lastLockedNameCheckY).toDouble()) > tileSize * 0.55
                 if (movedTarget || (now - lastLockedNameCheckTime) >= 750L) {
                     lastLockedNameCheckTime = now
@@ -3011,7 +2752,7 @@ class BestiaryEngine(
             hadAnyLockedTarget = true
             lockLostSince = 0L
             lastCombatTime = now
-            if (ignoredCreatureNames.isNotEmpty() && (now - lastLockedNameCheckTime) >= 750L) {
+            if (hasIgnoredCreatures() && (now - lastLockedNameCheckTime) >= 750L) {
                 lastLockedNameCheckTime = now
                 val hudName = readTopLeftTargetName(frame)
                 if (isCreatureNameIgnored(hudName)) {
@@ -3108,7 +2849,7 @@ class BestiaryEngine(
 
         if (noAnyTargetSince == 0L) noAnyTargetSince = now
 
-        if (ignoredCreatureNames.isEmpty() && now >= idleSwordBlockedUntil && now - lastAutoAtkTapTime >= idleSwordIntervalMs && canTap(now)) {
+        if (!hasIgnoredCreatures() && now >= idleSwordBlockedUntil && now - lastAutoAtkTapTime >= idleSwordIntervalMs && canTap(now)) {
             if (tapAttackTargetButton(frame, now)) {
                 lastAutoAtkTapTime = now
                 lastAnyProgressTime = now
@@ -3386,7 +3127,7 @@ class BestiaryEngine(
         openCands.sortBy { it.dist }
         blockedCands.sortBy { it.dist }
 
-        val checkNames = ignoredCreatureNames.isNotEmpty()
+        val checkNames = hasIgnoredCreatures()
         val nowMs = System.currentTimeMillis()
         var ocrChecked = 0
         fun pickFirstValid(cands: List<CandBar>): AnyTarget? {
@@ -3700,7 +3441,7 @@ class BestiaryEngine(
             y += stepY
         }
         // Se o usuário ignorou criaturas (ex.: Porco, Pombo), não conta elas para disparar Enfurecer Peq.!
-        if (ignoredCreatureNames.isNotEmpty() && centers.size >= 2) {
+        if (hasIgnoredCreatures() && centers.size >= 2) {
             var validCount = 0
             for (c in centers) {
                 val nm = readCreatureNameAboveBar(bitmap, c.x, c.y, tileSize)
@@ -5302,70 +5043,8 @@ class BestiaryEngine(
      * - GRAY   = Neutro / parado
      * - HIDDEN = Nenhum alvo selecionado (bonequinho não aparece na tela — nunca clica!)
      */
-    fun detectChaseButtonState(bitmap: Bitmap): ChaseState {
-        val w = bitmap.width
-        val h = bitmap.height
-        if (w < 300 || h < 200) return ChaseState.HIDDEN
-
-        val validChaseCal = chaseButton.x >= w * 0.70f && chaseButton.y >= h * 0.70f
-        val cx = if (validChaseCal) chaseButton.x.toInt() else (w * 0.916f).toInt()
-        val cy = if (validChaseCal) chaseButton.y.toInt() else (h * 0.935f).toInt()
-        val rx = (w * 0.024f).toInt().coerceAtLeast(12)
-        val ry = (h * 0.052f).toInt().coerceAtLeast(12)
-
-        val minX = (cx - rx).coerceIn(0, w - 1)
-        val maxX = (cx + rx).coerceIn(0, w - 1)
-        val minY = (cy - ry).coerceIn(0, h - 1)
-        val maxY = (cy + ry).coerceIn(0, h - 1)
-
-        val step = ((rx * 2) / 24).coerceIn(2, 5)
-        var redHits = 0
-        var blueHits = 0
-        var grayHits = 0
-        var darkOutlineHits = 0
-        var total = 0
-
-        var y = minY
-        while (y <= maxY) {
-            var x = minX
-            while (x <= maxX) {
-                val p = bitmap.getPixel(x, y)
-                val r = Color.red(p)
-                val g = Color.green(p)
-                val b = Color.blue(p)
-                total++
-                if (r <= 40 && g <= 40 && b <= 40) {
-                    darkOutlineHits++
-                } else if (r >= 120 && (r - g) >= 35 && (r - b) >= 35) {
-                    // v135: Calibrado via bateria frame-a-frame nos vídeos reais (recupera vermelho escuro/comprimido sem falso positivo)
-                    redHits++
-                } else if (b >= 130 && (b - r) >= 40 && (b - g) >= 15) {
-                    blueHits++
-                } else if (r in 75..195 && g in 75..195 && b in 75..195 &&
-                    abs(r - g) <= 20 && abs(g - b) <= 20
-                ) {
-                    grayHits++
-                }
-                x += step
-            }
-            y += step
-        }
-
-        if (total < 20) return ChaseState.HIDDEN
-        val redRatio = redHits.toFloat() / total.toFloat()
-        val blueRatio = blueHits.toFloat() / total.toFloat()
-        val grayRatio = grayHits.toFloat() / total.toFloat()
-        val darkRatio = darkOutlineHits.toFloat() / total.toFloat()
-
-        // Todo estado do bonequinho tem contorno preto forte (>= 4% da caixa)
-        if (darkRatio < 0.04f) return ChaseState.HIDDEN
-        return when {
-            redRatio >= 0.08f && redHits > blueHits -> ChaseState.RED
-            blueRatio in 0.08f..0.55f && blueHits > redHits -> ChaseState.BLUE
-            grayRatio >= 0.08f -> ChaseState.GRAY
-            else -> ChaseState.HIDDEN
-        }
-    }
+    fun detectChaseButtonState(bitmap: Bitmap): ChaseState =
+        visionModule.detectChaseButtonState(bitmap, chaseButton)
 
     private fun isChaseModeActive(bitmap: Bitmap): Boolean =
         detectChaseButtonState(bitmap) == ChaseState.RED
@@ -5498,95 +5177,10 @@ class BestiaryEngine(
         x2: Float,
         y2: Float,
         tileSize: Float
-    ): Boolean {
-        val w = bitmap.width
-        val h = bitmap.height
-        val dx = x2 - x1
-        val dy = y2 - y1
-        val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
-        if (dist < tileSize * 1.15f) return false
+    ): Boolean = visionModule.hasFenceBetween(bitmap, x1, y1, x2, y2, tileSize)
 
-        val startDist = tileSize * 0.75f
-        val endDist = dist - tileSize * 0.60f
-        if (endDist <= startDist) return false
-
-        val perpX = -dy / dist
-        val perpY = dx / dist
-        val laneOffsets = floatArrayOf(-16f, 0f, 16f)
-
-        val steps = ((endDist - startDist) / 8f).toInt().coerceAtLeast(4)
-        var fenceHits = 0
-        var waterHits = 0
-        var wallHits = 0
-        for (i in 0..steps) {
-            val d = startDist + (endDist - startDist) * (i.toFloat() / steps)
-            val bx = x1 + (dx / dist) * d
-            val by = y1 + (dy / dist) * d
-            var flatLightWallInSlice = 0
-            for (off in laneOffsets) {
-                val sx = (bx + perpX * off).toInt().coerceIn(0, w - 1)
-                val sy = (by + perpY * off).toInt().coerceIn(0, h - 1)
-                val p = bitmap.getPixel(sx, sy)
-                if (isWoodenFence(p)) {
-                    fenceHits++
-                    if (fenceHits >= 6) return true
-                } else if (isWater(p) || isPureVoidBlack(p)) {
-                    waterHits++
-                    if (waterHits >= 5) return true
-                } else {
-                    // v125: Parede lisa cinza-claro de casa no Kakele (RGB ~152..198 muito uniforme, diferente do calçamento!)
-                    val r = Color.red(p)
-                    val g = Color.green(p)
-                    val b = Color.blue(p)
-                    if (r in 152..198 && g in 152..198 && b in 152..204 &&
-                        abs(r - g) <= 10 && abs(g - b) <= 12
-                    ) {
-                        flatLightWallInSlice++
-                    }
-                }
-            }
-            if (flatLightWallInSlice == laneOffsets.size) {
-                wallHits++
-                if (wallHits >= 3) return true
-            }
-        }
-        return false
-    }
-
-    /**
-     * v125: Detecta a faixa escura de aviso no rodapé central do Kakele ("Não é possível chegar lá.")
-     * para descartar instantaneamente monstros presos dentro de casas ou atrás de paredes.
-     */
-    private fun hasUnreachableToast(bitmap: Bitmap): Boolean {
-        val w = bitmap.width
-        val h = bitmap.height
-        if (w < 300 || h < 200) return false
-        val x0 = (w * 0.42f).toInt()
-        val x1 = (w * 0.58f).toInt()
-        val y0 = (h * 0.895f).toInt()
-        val y1 = (h * 0.945f).toInt()
-        val stepX = (w / 180).coerceAtLeast(3)
-        val stepY = (h / 160).coerceAtLeast(2)
-        var darkBg = 0
-        var whiteTxt = 0
-        var total = 0
-        var y = y0
-        while (y <= y1) {
-            var x = x0
-            while (x <= x1) {
-                val p = bitmap.getPixel(x, y)
-                val r = Color.red(p)
-                val g = Color.green(p)
-                val b = Color.blue(p)
-                if (r <= 48 && g <= 48 && b <= 54) darkBg++
-                else if (r >= 210 && g >= 210 && b >= 210 && abs(r - b) <= 20) whiteTxt++
-                total++
-                x += stepX
-            }
-            y += stepY
-        }
-        return total > 20 && darkBg >= (total * 0.42f).toInt() && whiteTxt >= 4
-    }
+    private fun hasUnreachableToast(bitmap: Bitmap): Boolean =
+        visionModule.hasUnreachableToast(bitmap)
 
     /**
      * v134: Verifica se um ponto (espada azul, magia ou mob) está coberto pela janela "Mapa" aberta.
@@ -5764,84 +5358,10 @@ class BestiaryEngine(
         return false
     }
 
-    internal fun hasTrueRedTargetBox(bitmap: Bitmap, cx: Int, cy: Int, tileSize: Float): Boolean {
-        val w = bitmap.width
-        val h = bitmap.height
-        // v131: Quadrado de mira do Kakele é OCO por dentro! Rejeita tapetes/bandeiras/rosas vermelhas sólidas!
-        val inR = (tileSize * 0.22f).toInt().coerceAtLeast(4)
-        val inStep = (inR / 2).coerceAtLeast(2)
-        var inRed = 0
-        var inTot = 0
-        var iy = (cy - inR).coerceAtLeast(0)
-        val iyEnd = (cy + inR).coerceAtMost(h - 1)
-        val ixStart = (cx - inR).coerceAtLeast(0)
-        val ixEnd = (cx + inR).coerceAtMost(w - 1)
-        while (iy <= iyEnd) {
-            var ix = ixStart
-            while (ix <= ixEnd) {
-                inTot++
-                if (isTargetRed(bitmap.getPixel(ix, iy))) inRed++
-                ix += inStep
-            }
-            iy += inStep
-        }
-        if (inTot > 0 && (inRed.toFloat() / inTot.toFloat()) > 0.25f) return false
+    internal fun hasTrueRedTargetBox(bitmap: Bitmap, cx: Int, cy: Int, tileSize: Float): Boolean =
+        visionModule.hasTrueRedTargetBox(bitmap, cx, cy, tileSize)
 
-        val minR = (tileSize * 0.34f).toInt()
-        val maxR = (tileSize * 0.62f).toInt()
-        val dSpan = (tileSize * 0.25f).toInt().coerceAtLeast(10)
-        val dStep = (dSpan / 6).coerceAtLeast(2)
-        var vSides = 0
-        var hSides = 0
-
-        if (hasContinuousRedEdge(bitmap, (cx - maxR).coerceAtLeast(0), (cx - minR).coerceAtLeast(0), cy, verticalEdge = true, dSpan = dSpan, dStep = dStep)) {
-            vSides++
-        }
-        if (hasContinuousRedEdge(bitmap, (cx + minR).coerceAtMost(w - 1), (cx + maxR).coerceAtMost(w - 1), cy, verticalEdge = true, dSpan = dSpan, dStep = dStep)) {
-            vSides++
-        }
-        if (hasContinuousRedEdge(bitmap, (cy + minR).coerceAtMost(h - 1), (cy + maxR).coerceAtMost(h - 1), cx, verticalEdge = false, dSpan = dSpan, dStep = dStep)) {
-            hSides++
-        }
-        if (hasContinuousRedEdge(bitmap, (cy - maxR).coerceAtLeast(0), (cy - minR).coerceAtLeast(0), cx, verticalEdge = false, dSpan = dSpan, dStep = dStep)) {
-            hSides++
-        }
-
-        return vSides >= 1 && hSides >= 1
-    }
-
-    private fun hasContinuousRedEdge(
-        bitmap: Bitmap,
-        start: Int,
-        end: Int,
-        centerAlong: Int,
-        verticalEdge: Boolean,
-        dSpan: Int = 24,
-        dStep: Int = 4
-    ): Boolean {
-        val w = bitmap.width
-        val h = bitmap.height
-        for (coord in start..end step 2) {
-            var redCount = 0
-            var d = -dSpan
-            while (d <= dSpan) {
-                val px = if (verticalEdge) coord else (centerAlong + d).coerceIn(0, w - 1)
-                val py = if (verticalEdge) (centerAlong + d).coerceIn(0, h - 1) else coord
-                if (isTargetRed(bitmap.getPixel(px, py))) redCount++
-                d += dStep
-            }
-            if (redCount >= 7) return true
-        }
-        return false
-    }
-
-    internal fun isTargetRed(pixel: Int): Boolean {
-        val r = Color.red(pixel)
-        val g = Color.green(pixel)
-        val b = Color.blue(pixel)
-        // v130: Vermelho real da borda de alvo no Kakele (RGB ~146..164, 40, 30 — antes r > 205 nunca batia!)
-        return r >= 130 && g <= 68 && b <= 68 && (r - g) >= 75 && (r - b) >= 75
-    }
+    internal fun isTargetRed(pixel: Int): Boolean = visionModule.isTargetRed(pixel)
 
     private fun isPigPink(pixel: Int): Boolean {
         val r = Color.red(pixel)
