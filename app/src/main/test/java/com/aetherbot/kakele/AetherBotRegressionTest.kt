@@ -468,4 +468,27 @@ class AetherBotRegressionTest {
         assertTrue(csv.contains("0,110,400,0,1,R,350,100,0,A*trilha"))
         assertTrue(nav.telemetrySummary().contains("2 passos"))
     }
+
+    // -------------------------------------------------------------------------
+    // 7. PROTEÇÃO CONTRA CLIQUES NA JANELA "MAPA" ABERTA (Bug v133 -> Fix v134)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun test22_openMapaWindowBlocksSwordAndSpellClicksUnderneath() {
+        val now = 50_000L
+        // Janela "Mapa" aberta no lado direito cobrindo a espada azul (0.818w, 0.637h em 800x360 = 654, 229)
+        engine.setMapaBoundsForTest(left = 460f, top = 40f, right = 700f, bottom = 250f, seenAtMs = now)
+        assertTrue("Espada azul sob o Mapa aberto DEVE ser bloqueada!", engine.isPointCoveredByOpenMapa(654f, 229f, now + 2000L))
+        assertFalse("Botão fora da janela Mapa (ex.: Hur embaixo) deve continuar liberado!", engine.isPointCoveredByOpenMapa(560f, 320f, now + 2000L))
+    }
+
+    @Test
+    fun test23_openMapaExclusionPersistsAcross8SecondCombatAndExpiresAfter12s() {
+        val t0 = 100_000L
+        engine.setMapaBoundsForTest(left = 460f, top = 40f, right = 700f, bottom = 250f, seenAtMs = t0)
+        // Durante um combate de 8 segundos, a exclusão do Mapa NÃO pode expirar (antes expirava em 4s!)
+        assertTrue("Exclusão do Mapa deve continuar ativa após 8s de combate!", engine.isPointCoveredByOpenMapa(600f, 150f, t0 + 8_000L))
+        // Após 13s sem ver o Mapa (usuário fechou), volta a liberar
+        assertFalse("Exclusão do Mapa deve expirar após 12s sem ver o Mapa!", engine.isPointCoveredByOpenMapa(600f, 150f, t0 + 13_000L))
+    }
 }
