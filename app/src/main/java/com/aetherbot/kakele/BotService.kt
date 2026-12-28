@@ -480,6 +480,7 @@ class BotService : AccessibilityService() {
             params.x = params.x.coerceIn(0, maxX)
             params.y = params.y.coerceIn(0, maxY)
             runCatching { windowManager.updateViewLayout(view, params) }
+            ensureHudClearOfVitals()
             syncHudBoundsToEngine()
         }
     }
@@ -743,6 +744,25 @@ class BotService : AccessibilityService() {
         )
     }
 
+    /**
+     * v127: Garante que o HUD nunca fique tampando as barras de HP/MP (canto superior esquerdo)
+     * ao girar o celular para o jogo (paisagem), minimizar ou ativar Poção HP/MP/Cura!
+     */
+    private fun ensureHudClearOfVitals() {
+        val view = hudRoot ?: return
+        val params = hudParams ?: return
+        val dm = resources.displayMetrics
+        if (dm.widthPixels <= dm.heightPixels) return // só ajusta em paisagem (jogo aberto)
+        val safeLeft = (dm.widthPixels * 0.29f).toInt()
+        val vitalsBottom = (dm.heightPixels * 0.125f).toInt()
+        if (params.x < safeLeft && params.y < vitalsBottom) {
+            val maxX = (dm.widthPixels - params.width).coerceAtLeast(0)
+            params.x = safeLeft.coerceAtMost(maxX)
+            runCatching { windowManager.updateViewLayout(view, params) }
+            syncHudBoundsToEngine()
+        }
+    }
+
     // =========================================================================
     // CONSTRUÇÃO DO HUD 100% NATIVO (DOCK LATERAL — NUNCA TRAVA NO HYPEROS!)
     // =========================================================================
@@ -775,7 +795,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v126"
+            text = "⠿ v127"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1293,6 +1313,7 @@ class BotService : AccessibilityService() {
             .putBoolean("low_hp_alert_on", engine.isLowHpAlertEnabled)
             .apply()
         if (engine.isHealingActive()) {
+            ensureHudClearOfVitals()
             autoUnpauseIfNeeded()
             ensureLoopRunning(forceRestart = true)
         } else {
@@ -2436,6 +2457,7 @@ class BotService : AccessibilityService() {
         val maxY = (dm.heightPixels - params.height).coerceAtLeast(0)
         params.y = params.y.coerceIn(0, maxY)
         runCatching { windowManager.updateViewLayout(view, params) }
+        if (isMinimized) ensureHudClearOfVitals()
         syncHudBoundsToEngine()
         view.post { syncHudBoundsToEngine() }
         mainHandler.postDelayed({ syncHudBoundsToEngine() }, 120L)

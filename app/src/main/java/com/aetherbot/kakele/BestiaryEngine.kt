@@ -2479,8 +2479,53 @@ class BestiaryEngine(
         return hudLeft < w * 0.255f && hudRight > w * 0.120f && hudTop < h * 0.105f && hudBottom > h * 0.012f
     }
 
+    private var lastNoManaToastCheckTime = 0L
+
+    /**
+     * v127: Fallback de emergência caso o HUD esteja tampando a barra de Mana e o Kakele exiba
+     * "Você não tem mana o suficiente." no rodapé central (só roda OCR quando o banner escuro aparece!).
+     */
+    private fun hasNoManaToast(bitmap: Bitmap, now: Long): Boolean {
+        if (now - lastNoManaToastCheckTime < 1400L) return false
+        if (!hasUnreachableToast(bitmap)) return false
+        lastNoManaToastCheckTime = now
+        val w = bitmap.width
+        val h = bitmap.height
+        val rx0 = (w * 0.36f).toInt().coerceIn(0, w - 20)
+        val rx1 = (w * 0.64f).toInt().coerceIn(rx0 + 16, w)
+        val ry0 = (h * 0.885f).toInt().coerceIn(0, h - 12)
+        val ry1 = (h * 0.955f).toInt().coerceIn(ry0 + 10, h)
+        var crop: Bitmap? = null
+        var scaled: Bitmap? = null
+        return try {
+            crop = Bitmap.createBitmap(bitmap, rx0, ry0, rx1 - rx0, ry1 - ry0)
+            scaled = Bitmap.createScaledBitmap(crop, (rx1 - rx0) * 2, (ry1 - ry0) * 2, true)
+            val res = Tasks.await(mlKitRecognizer.process(InputImage.fromBitmap(scaled, 0)), 220L, TimeUnit.MILLISECONDS)
+            val txt = normalizeCreatureName(res.text)
+            txt.contains("mana") || txt.contains("suficiente")
+        } catch (_: Throwable) {
+            false
+        } finally {
+            runCatching { scaled?.recycle() }
+            runCatching { crop?.recycle() }
+        }
+    }
+
     private fun processHealing(frame: Bitmap, now: Long): Boolean {
         if (isHudCoveringVitals(frame.width, frame.height)) {
+            // v127: Mesmo se o usuário arrastou o HUD por cima do HP/MP, ainda bebe Poção MP se o jogo avisar falta de mana!
+            if (isMpPotEnabled && (mpPotButton.x > 0f || hasButtonTemplate("mpPotBtn")) &&
+                now - lastMpPotTime >= potionCooldownMs && (now - lastTapTime) >= 100L &&
+                hasNoManaToast(frame, now)
+            ) {
+                val pt = resolveButtonPosition(frame, "mpPotBtn", now)
+                if (pt.x > 0f && pt.y > 0f) {
+                    tapUiButton(now, pt.x, pt.y)
+                    lastMpPotTime = now
+                    onStatusChanged("Usando Poção MP (aviso sem mana)!")
+                    return true
+                }
+            }
             if (now - lastHudCoverWarnTime >= 6000L) {
                 lastHudCoverWarnTime = now
                 onStatusChanged("⚠ Arraste o HUD p/ direita (tampando HP/MP)!")
@@ -3167,6 +3212,39 @@ class BestiaryEngine(
         return total > 20 && modalBlue >= (total * 0.24f).toInt()
     }
 
+    private fun hpBarColorKind(pixel: Int): Int {
+        val r = Color.red(pixel)
+        val g = Color.green(pixel)
+        val b = Color.blue(pixel)
+        // 1 = Verde / Amarelo / Laranja (>30% HP) | 2 = Vermelho (<=30% HP) | 0 = não é barra
+        if (g >= 162 && r <= 68 && b <= 80 && (g - r) >= 115 && (g - b) >= 110) return 1
+        if (r >= 210 && g >= 190 && b <= 48 && (r - b) >= 165 && abs(r - g) <= 45) return 1
+        if (r >= 215 && g in 85..160 && b <= 42 && (r - b) >= 175 && (r - g) >= 55) return 1
+        if (r >= 180 && g <= 48 && b <= 48 && (r - g) >= 140 && (r - b) >= 140) return 2
+        return 0
+    }
+
+    private fun isEmptyHpTrackPixel(pixel: Int): Boolean {
+        val r = Color.red(pixel)
+        val g = Color.green(pixel)
+        val b = Color.blue(pixel)
+        return r <= 68 && g <= 68 && b <= 72 && abs(r - g) <= 20 && abs(g - b) <= 20
+    }
+
+    private fun isLooseRedPixel(pixel: Int): Boolean {
+        val r = Color.red(pixel)
+        val g = Color.green(pixel)
+        val b = Color.blue(pixel)
+        return r >= 155 && g <= 62 && b <= 62 && (r - g) >= 100
+    }
+
+    /**
+     * v127: Conta apenas mobs COLADOS (<= 1.48 tiles) com proteção total contra falsos disparos em 1 ou 0 mobs:
+     * - Centro da barra (midX) obrigatoriamente sólido (sem buracos ocos)
+     * - Barras vermelhas (<=30% HP) passam por verificação anti-mira-vermelha, anti-sangue e anti-bandeira:
+     *   rejeita bordas verticais da mira, manchas 2D de sangue e exige trilha escura vazia da barra de HP à direita!
+     * - Não conta duas vezes um mesmo mob (descarta hit vermelho logo abaixo de uma barra já contada).
+     */
     fun countNearbyMonstersByHpBar(
         bitmap: Bitmap,
         charX: Float,
@@ -3175,25 +3253,28 @@ class BestiaryEngine(
     ): Int {
         val w = bitmap.width
         val h = bitmap.height
-        // v125: Nunca dispara magia de mobs enquanto o menu "Opções" do Kakele estiver aberto!
+        // Nunca dispara magia de mobs enquanto o menu "Opções" do Kakele estiver aberto!
         if (isKakeleOptionsModalOpen(bitmap)) return 0
 
-        // Caixa justa em volta do personagem (cobre mobs colados nos 8 SQMs adjacentes, ignora mobs a 2.5+ tiles!)
-        val startX = (charX - tileSize * 1.85f).toInt().coerceAtLeast((w * 0.08f).toInt())
-        val endX = (charX + tileSize * 1.85f).toInt().coerceAtMost((w * 0.90f).toInt())
-        val startY = (charY - tileSize * 2.45f).toInt().coerceAtLeast((h * 0.10f).toInt())
-        val endY = (charY + tileSize * 1.15f).toInt().coerceAtMost((h * 0.76f).toInt())
+        // Caixa justa em volta do personagem (cobre os 8 SQMs colados ao boneco)
+        val startX = (charX - tileSize * 1.80f).toInt().coerceAtLeast((w * 0.08f).toInt())
+        val endX = (charX + tileSize * 1.80f).toInt().coerceAtMost((w * 0.90f).toInt())
+        val startY = (charY - tileSize * 2.40f).toInt().coerceAtLeast((h * 0.10f).toInt())
+        val endY = (charY + tileSize * 1.10f).toInt().coerceAtMost((h * 0.76f).toInt())
 
         val stepY = (tileSize * 0.03f).toInt().coerceIn(1, 3)
         val stepX = (tileSize * 0.06f).toInt().coerceIn(2, 6)
-        val halfBar = (tileSize * 0.22f).toInt().coerceIn(8, 28)
+        val halfBar = (tileSize * 0.24f).toInt().coerceIn(7, 28)
         val barStep = (halfBar / 4).coerceAtLeast(2)
         val maxBarH = (tileSize * 0.14f).toInt().coerceIn(4, 18)
-        val minSpan = (tileSize * 0.20f).toInt().coerceAtLeast(6)
+        val minSpanRed = (tileSize * 0.18f).toInt().coerceAtLeast(6)
+        val minSpanNormal = (tileSize * 0.22f).toInt().coerceAtLeast(7)
+        val fullBarW = (tileSize * 0.62f).toInt().coerceAtLeast(14)
 
-        val centers = mutableListOf<PointF>()
-        val minClusterX = tileSize * 0.68f
-        val minClusterY = tileSize * 0.50f
+        class DetectedBar(val x: Float, val y: Float, val isRed: Boolean)
+        val centers = mutableListOf<DetectedBar>()
+        val minClusterX = tileSize * 0.70f
+        val minClusterY = tileSize * 0.55f
 
         var y = startY
         while (y < endY) {
@@ -3205,76 +3286,143 @@ class BestiaryEngine(
                     !isInsideUiExclusion((x - halfBar).toFloat(), fy, w, h) &&
                     !isInsideUiExclusion((x + halfBar).toFloat(), fy, w, h)
                 ) {
-                    val p = bitmap.getPixel(x, y)
-                    if (isMonsterHpBarPixel(p)) {
+                    val k0 = hpBarColorKind(bitmap.getPixel(x, y))
+                    if (k0 != 0) {
                         var barHits = 0
+                        var redHits = 0
                         var firstX = -1
                         var lastX = -1
                         var dx = -halfBar
                         while (dx <= halfBar) {
                             val px = (x + dx).coerceIn(0, w - 1)
-                            if (isMonsterHpBarPixel(bitmap.getPixel(px, y))) {
+                            val kp = hpBarColorKind(bitmap.getPixel(px, y))
+                            if (kp != 0) {
                                 if (firstX < 0) firstX = px
                                 lastX = px
                                 barHits++
+                                if (kp == 2) redHits++
                             }
                             dx += barStep
                         }
                         val span = if (firstX >= 0) (lastX - firstX) else 0
                         val expectedSamples = if (span > 0) (span / barStep) + 1 else 999
-                        val isContiguousBar = barHits >= 3 && span >= minSpan && (barHits * 4 >= expectedSamples * 3)
+                        val isContiguousBar = barHits >= 3 && span >= minSpanRed && (barHits * 4 >= expectedSamples * 3)
                         if (isContiguousBar) {
                             val midX = (firstX + lastX) / 2
-                            // Verifica altura vertical fina da barra (HP bar real termina em <= maxBarH px acima e abaixo)
-                            var upEnd = -1
-                            for (d in 1..maxBarH) {
-                                val py = y - d
-                                if (py < 0) break
-                                if (!isMonsterHpBarPixel(bitmap.getPixel(midX, py))) {
-                                    upEnd = py
-                                    break
-                                }
-                            }
-                            var dnEnd = -1
-                            for (d in 1..maxBarH) {
-                                val py = y + d
-                                if (py >= h) break
-                                if (!isMonsterHpBarPixel(bitmap.getPixel(midX, py))) {
-                                    dnEnd = py
-                                    break
-                                }
-                            }
-                            val barH = if (upEnd >= 0 && dnEnd >= 0) (dnEnd - upEnd - 1) else 999
-                            if (barH in 1..maxBarH && span.toFloat() >= barH.toFloat() * 1.35f) {
-                                // Borda escura real de barra de HP: confere esquerda, meio e direita em cima E embaixo
-                                var topDarkCols = 0
-                                var botDarkCols = 0
-                                val cols = intArrayOf(firstX, midX, lastX)
-                                for (cx in cols) {
-                                    if (isDarkBarFrame(bitmap, cx, upEnd, w, h) ||
-                                        isDarkBarFrame(bitmap, cx, upEnd - 1, w, h)
-                                    ) topDarkCols++
-                                    if (isDarkBarFrame(bitmap, cx, dnEnd, w, h) ||
-                                        isDarkBarFrame(bitmap, cx, dnEnd + 1, w, h)
-                                    ) botDarkCols++
-                                }
-                                val hasRealFrame = (topDarkCols >= 2 && botDarkCols >= 1) ||
-                                    (botDarkCols >= 2 && topDarkCols >= 1)
-                                if (hasRealFrame) {
-                                    val tx = midX.toFloat()
-                                    val ty = y.toFloat()
-                                    // v126: Exclusão segura da barra do próprio jogador (cobre leve deslocamento andando!)
-                                    val isPlayerBar = abs(tx - charX) < tileSize * 0.62f &&
-                                        y < (charY - tileSize * 0.28f) && y > (charY - tileSize * 1.38f)
-                                    // Converte barra de HP -> corpo do mob (~0.72 tile abaixo da barra)
-                                    val mobDxTiles = abs(tx - charX) / tileSize
-                                    val mobDyTiles = abs((ty + tileSize * 0.72f) - charY) / tileSize
-                                    val isMeleeAdjacent = mobDxTiles <= 1.55f && mobDyTiles <= 1.55f
-                                    val alreadyCounted = centers.any {
-                                        abs(it.x - tx) < minClusterX && abs(it.y - ty) < minClusterY
+                            // Centro da barra obrigatoriamente sólido (rejeita frestas/ruídos ocos)
+                            if (hpBarColorKind(bitmap.getPixel(midX, y)) != 0) {
+                                var upEnd = -1
+                                for (d in 1..maxBarH) {
+                                    val py = y - d
+                                    if (py < 0) break
+                                    if (hpBarColorKind(bitmap.getPixel(midX, py)) == 0) {
+                                        upEnd = py
+                                        break
                                     }
-                                    if (!isPlayerBar && isMeleeAdjacent && !alreadyCounted) {
-                                        centers.add(PointF(tx, ty))
+                                }
+                                var dnEnd = -1
+                                for (d in 1..maxBarH) {
+                                    val py = y + d
+                                    if (py >= h) break
+                                    if (hpBarColorKind(bitmap.getPixel(midX, py)) == 0) {
+                                        dnEnd = py
+                                        break
+                                    }
+                                }
+                                val barH = if (upEnd >= 0 && dnEnd >= 0) (dnEnd - upEnd - 1) else 999
+                                if (barH in 1..maxBarH && span.toFloat() >= barH.toFloat() * 1.4f) {
+                                    var topDarkCols = 0
+                                    var botDarkCols = 0
+                                    val cols = intArrayOf(firstX, midX, lastX)
+                                    for (cx in cols) {
+                                        if (isDarkBarFrame(bitmap, cx, upEnd, w, h) ||
+                                            isDarkBarFrame(bitmap, cx, upEnd - 1, w, h)
+                                        ) topDarkCols++
+                                        if (isDarkBarFrame(bitmap, cx, dnEnd, w, h) ||
+                                            isDarkBarFrame(bitmap, cx, dnEnd + 1, w, h)
+                                        ) botDarkCols++
+                                    }
+                                    val hasRealFrame = (topDarkCols >= 2 && botDarkCols >= 1) ||
+                                        (botDarkCols >= 2 && topDarkCols >= 1)
+                                    if (hasRealFrame) {
+                                        val isRedBar = (redHits * 2 >= barHits)
+                                        var validBar = true
+                                        var barCenterX = midX.toFloat()
+
+                                        if (isRedBar) {
+                                            // 1) Rejeita borda horizontal da MIRA VERMELHA (tem linhas vermelhas verticais descendo/subindo nas pontas!)
+                                            var vertRedDn = 0
+                                            var vertRedUp = 0
+                                            val vdStart = (tileSize * 0.14f).toInt().coerceAtLeast(3)
+                                            val vdEnd = (tileSize * 0.52f).toInt().coerceAtLeast(7)
+                                            val vdStep = (tileSize * 0.09f).toInt().coerceAtLeast(2)
+                                            var vd = vdStart
+                                            while (vd <= vdEnd) {
+                                                if (y + vd < h && (isLooseRedPixel(bitmap.getPixel(firstX, y + vd)) || isLooseRedPixel(bitmap.getPixel(lastX, y + vd)))) {
+                                                    vertRedDn++
+                                                }
+                                                if (y - vd >= 0 && (isLooseRedPixel(bitmap.getPixel(firstX, y - vd)) || isLooseRedPixel(bitmap.getPixel(lastX, y - vd)))) {
+                                                    vertRedUp++
+                                                }
+                                                vd += vdStep
+                                            }
+                                            if (vertRedDn >= 2 || vertRedUp >= 2) validBar = false
+
+                                            // 2) Rejeita manchas 2D de sangue / bandeira vermelha de parede
+                                            if (validBar) {
+                                                val offChk = (tileSize * 0.12f).toInt().coerceAtLeast(2)
+                                                if ((upEnd - offChk >= 0 && isLooseRedPixel(bitmap.getPixel(midX, upEnd - offChk))) ||
+                                                    (dnEnd + offChk < h && isLooseRedPixel(bitmap.getPixel(midX, dnEnd + offChk)))
+                                                ) {
+                                                    validBar = false
+                                                }
+                                            }
+
+                                            // 3) Barra vermelha real (<=30% HP) SEMPRE tem a trilha escura vazia da barra logo à direita + borda escura em cima E embaixo!
+                                            if (validBar) {
+                                                val tStart = lastX + (tileSize * 0.06f).toInt().coerceAtLeast(2)
+                                                val tEnd = (firstX + fullBarW).coerceAtMost(w - 2)
+                                                val tStep = (tileSize * 0.08f).toInt().coerceAtLeast(2)
+                                                if (topDarkCols < 2 || botDarkCols < 2 || (tEnd - tStart) < (tileSize * 0.14f).toInt().coerceAtLeast(4)) {
+                                                    validBar = false
+                                                } else {
+                                                    var tOk = 0
+                                                    var tTot = 0
+                                                    var txScan = tStart
+                                                    while (txScan < tEnd) {
+                                                        tTot++
+                                                        if (isEmptyHpTrackPixel(bitmap.getPixel(txScan, y))) tOk++
+                                                        txScan += tStep
+                                                    }
+                                                    if (tTot < 2 || tOk * 3 < tTot * 2) validBar = false
+                                                }
+                                            }
+                                            barCenterX = (firstX + fullBarW * 0.5f).coerceAtMost((w - 2).toFloat())
+                                        } else {
+                                            if (span < minSpanNormal) validBar = false
+                                        }
+
+                                        if (validBar) {
+                                            val tx = barCenterX
+                                            val ty = y.toFloat()
+                                            val isPlayerBar = abs(tx - charX) < tileSize * 0.65f &&
+                                                y < (charY - tileSize * 0.28f) && y > (charY - tileSize * 1.38f)
+                                            val mobDxTiles = abs(tx - charX) / tileSize
+                                            val mobDyTiles = abs((ty + tileSize * 0.72f) - charY) / tileSize
+                                            val isMeleeAdjacent = mobDxTiles <= 1.48f && mobDyTiles <= 1.48f
+                                            var alreadyCounted = centers.any {
+                                                abs(it.x - tx) < minClusterX && abs(it.y - ty) < minClusterY
+                                            }
+                                            // Nunca conta um hit vermelho logo abaixo de uma barra normal do mesmo mob!
+                                            if (!alreadyCounted && isRedBar) {
+                                                alreadyCounted = centers.any {
+                                                    !it.isRed && abs(it.x - tx) < tileSize * 0.65f && (ty - it.y) > 0f && (ty - it.y) < tileSize * 1.55f
+                                                }
+                                            }
+                                            if (!isPlayerBar && isMeleeAdjacent && !alreadyCounted) {
+                                                centers.add(DetectedBar(tx, ty, isRedBar))
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -3285,7 +3433,7 @@ class BestiaryEngine(
             }
             y += stepY
         }
-        // v126: Se o usuário ignorou criaturas (ex.: Porco, Pombo), não conta elas para disparar Enfurecer Peq.!
+        // Se o usuário ignorou criaturas (ex.: Porco, Pombo), não conta elas para disparar Enfurecer Peq.!
         if (ignoredCreatureNames.isNotEmpty() && centers.size >= 2) {
             var validCount = 0
             for (c in centers) {
