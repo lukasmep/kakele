@@ -208,7 +208,7 @@ class RouteNavigator {
         val searchMinY = min(curY, targetY) - 10
         val searchMaxY = max(curY, targetY) + 10
 
-        class Node(val x: Int, val y: Int, val g: Int, val f: Int) : Comparable<Node> {
+        class Node(val x: Int, val y: Int, val g: Int, val f: Int, val dirIdx: Int = -1) : Comparable<Node> {
             override fun compareTo(other: Node): Int = this.f.compareTo(other.f)
         }
 
@@ -266,13 +266,16 @@ class RouteNavigator {
                     !hasBox || (nx in (boxMinX - 1)..(boxMaxX + 1) && ny in (boxMinY - 1)..(boxMaxY + 1)) -> 16
                     else -> 38
                 }
-                val tentativeG = cur.g + stepCost
+                // v137: Penalidade leve de curva (+2) evita zigue-zague (R,U,R,U) e agrupa retas limpas (R,R,R,U,U,U),
+                // multiplicando a velocidade real de deslocamento no Hold contínuo!
+                val turnPenalty = if (cur.dirIdx >= 0 && cur.dirIdx != i) 2 else 0
+                val tentativeG = cur.g + stepCost + turnPenalty
                 val prevG = gScore[nk]
                 if (prevG == null || tentativeG < prevG) {
                     gScore[nk] = tentativeG
                     cameFrom[nk] = ck
                     val h = (abs(targetX - nx) + abs(targetY - ny)) * 10
-                    open.add(Node(nx, ny, tentativeG, tentativeG + h))
+                    open.add(Node(nx, ny, tentativeG, tentativeG + h, i))
                 }
             }
         }
@@ -351,26 +354,28 @@ class RouteNavigator {
     ): HoldPlan {
         val msPerSqm = getActiveMsPerSqm(hurActive)
         val sameTileBoost = if (sameCoordHits in 1..2) 22L else 0L
-        val maxRunSqms = if (autoAtkEnabled) 5 else 8
-        val maxSprintMs = if (autoAtkEnabled) 680L else 1020L
+        // v137: Hold contínuo rápido (velocidade real do personagem, sem pausas longas entre SQMs!)
+        val maxRunSqms = if (autoAtkEnabled) 7 else 10
+        val maxSprintMs = if (autoAtkEnabled) 880L else 1200L
 
         val holdMs = when {
             straightSqms >= 3 -> {
-                val runSqms = (straightSqms.coerceAtMost(maxRunSqms).toFloat() - 0.35f).coerceAtLeast(1.8f)
-                (runSqms * msPerSqm).toLong().coerceIn(155L, maxSprintMs)
+                val runSqms = (straightSqms.coerceAtMost(maxRunSqms).toFloat() - 0.15f).coerceAtLeast(2.2f)
+                (runSqms * msPerSqm).toLong().coerceIn(185L, maxSprintMs)
             }
             straightSqms == 2 -> {
-                (msPerSqm * 1.65f).toLong().coerceIn(130L, 320L)
+                (msPerSqm * 1.80f).toLong().coerceIn(145L, 340L)
             }
             else -> {
-                ((msPerSqm * 0.88f).toLong().coerceIn(82L, 122L) + sameTileBoost).coerceAtMost(145L)
+                ((msPerSqm * 0.92f).toLong().coerceIn(85L, 128L) + sameTileBoost).coerceAtMost(150L)
             }
         }
 
+        // Pausa enxuta após o Hold (a captura de tela + OCR já absorve o tempo natural de leitura)
         val tailGapMs = when {
-            straightSqms >= 3 -> 75L
-            straightSqms == 2 -> 85L
-            else -> 95L
+            straightSqms >= 3 -> 15L
+            straightSqms == 2 -> 25L
+            else -> 35L
         }
         return HoldPlan(holdMs = holdMs, waitMs = holdMs + tailGapMs, activeMsPerSqm = msPerSqm)
     }

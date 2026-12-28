@@ -183,43 +183,18 @@ class BotService : AccessibilityService() {
     private fun processCustomSpells(frame: Bitmap, now: Long, monsterCount: Int): Boolean {
         if (isCalibrating || isRecordingRoute) return false
 
-        // v124: Verifica primeiro se há algum buff de tempo (Combo Ataque ou aba Magia minMobs == 0) vencido!
-        // Assim o Enfurecer Peq. (2s) NUNCA rouba o cooldown global dos buffs de 3 minutos (Peq. Adrenalina / Fúria / Sanguessuga)!
-        val comboBuffPending = engine.isComboBuffDue(now) || engine.isHurDue(now)
-        var timedBuffPending = false
-        for (slot in spellSlots) {
-            if (!slot.enabled || slot.minMobs > 0) continue
-            if (engine.isComboAtkEnabled && (slot.key == "magia_1" || slot.key == "magia_2" || slot.key == "magia_3")) continue
-            if (engine.isAutoHurEnabled && slot.key == "magia_5") continue
-            val pt = resolveSpellTapPoint(slot, frame) ?: continue
-            val intervalMs = slot.intervalSec.coerceAtLeast(1) * 1000L
-            val elapsed = if (slot.lastCastTime == 0L) Long.MAX_VALUE else (now - slot.lastCastTime)
-            if (elapsed >= intervalMs) {
-                timedBuffPending = true
-                if (engine.canCastGlobalSpell(now)) {
-                    val safePt = if (slot.key == "magia_5") engine.safeHurTapPoint(frame, pt) else pt
-                    if (engine.isPointCoveredByOpenMapa(safePt.x, safePt.y, now)) continue
-                    slot.lastCastTime = now
-                    engine.castExternalUiSpell(now, safePt.x, safePt.y)
-                    setStatusText("✨ ${slot.label} renovada (${slot.intervalSec}s)")
-                    return true
-                }
-            }
-        }
-
-        // Se algum buff do Combo ou da aba Magia está na fila esperando o CD global de 1.5s, segura a magia de mobs!
-        if (comboBuffPending || timedBuffPending) return false
-
-        // Agora dispara magias de mobs (ex.: Enfurecer Peq. com 2+ mobs colados)
+        // v136: PRIORIDADE DE COMBATE! Se há mobs colados e uma magia de ataque (ex.: Enfurecer) está pronta,
+        // dispara ela IMEDIATAMENTE sem esperar os 3 buffs de 3 minutos (evita quase morrer cercado de mobs!).
         for (slot in spellSlots) {
             if (!slot.enabled || slot.minMobs <= 0) continue
             val pt = resolveSpellTapPoint(slot, frame) ?: continue
+            if (engine.isPointCoveredByOpenMapa(pt.x, pt.y, now)) continue
             val intervalMs = slot.intervalSec.coerceAtLeast(1) * 1000L
             val isPurpleSlot = slot.key == "magia_4"
             val elapsed = if (slot.lastCastTime == 0L) Long.MAX_VALUE else (now - slot.lastCastTime)
-            val visualFastReady = isPurpleSlot && elapsed >= 1900L && engine.isPurpleSpellReady(frame, pt)
+            val visualFastReady = isPurpleSlot && elapsed >= 1200L && engine.isPurpleSpellReady(frame, pt)
             val timerReady = if (isPurpleSlot) {
-                visualFastReady || (elapsed >= intervalMs.coerceAtLeast(3500L))
+                visualFastReady || (elapsed >= intervalMs.coerceAtLeast(2200L))
             } else {
                 elapsed >= intervalMs
             }
@@ -229,6 +204,24 @@ class BotService : AccessibilityService() {
                 engine.castExternalUiSpell(now, pt.x, pt.y)
                 val modeTag = if (visualFastReady && elapsed < intervalMs) "pronta" else "${slot.intervalSec}s"
                 setStatusText("✨ ${slot.label} ($monsterCount mobs) ativada ($modeTag)")
+                return true
+            }
+        }
+
+        // Nos intervalos entre um Enfurecer e outro (ou quando não há mobs), renova os buffs de tempo rapidamente!
+        for (slot in spellSlots) {
+            if (!slot.enabled || slot.minMobs > 0) continue
+            if (engine.isComboAtkEnabled && (slot.key == "magia_1" || slot.key == "magia_2" || slot.key == "magia_3")) continue
+            if (engine.isAutoHurEnabled && slot.key == "magia_5") continue
+            val pt = resolveSpellTapPoint(slot, frame) ?: continue
+            val intervalMs = slot.intervalSec.coerceAtLeast(1) * 1000L
+            val elapsed = if (slot.lastCastTime == 0L) Long.MAX_VALUE else (now - slot.lastCastTime)
+            if (elapsed >= intervalMs && engine.canCastGlobalSpell(now)) {
+                val safePt = if (slot.key == "magia_5") engine.safeHurTapPoint(frame, pt) else pt
+                if (engine.isPointCoveredByOpenMapa(safePt.x, safePt.y, now)) continue
+                slot.lastCastTime = now
+                engine.castExternalUiSpell(now, safePt.x, safePt.y)
+                setStatusText("✨ ${slot.label} renovada (${slot.intervalSec}s)")
                 return true
             }
         }
@@ -803,7 +796,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v135"
+            text = "⠿ v137"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))

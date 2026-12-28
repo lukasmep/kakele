@@ -162,6 +162,9 @@ class BestiaryEngine(
     private var lastTapTime = 0L
     private var lastLockTapTime = 0L
     private var lastChaseTapTime = 0L
+    private var chaseTapAttempts = 0
+    private var chaseRetryBlockedUntil = 0L
+    private var topLeftOnlySince = 0L
     private var lastPatrolTapTime = 0L
     private var lastActionTime = 0L
     private var lastCaptchaTapTime = 0L
@@ -190,7 +193,7 @@ class BestiaryEngine(
     // Cooldown global entre magias (evita "Você está exausto.")
     private var lastAnySpellCastTime = 0L
     // v124: CD global real de buffs no Kakele (1.5s) para o Enfurecer Peq. (2s) NUNCA travar os buffs de 3m!
-    private val spellGlobalCooldownMs = 1850L
+    private val spellGlobalCooldownMs = 1200L
     private var lastHudCoverWarnTime = 0L
 
     // v119: Combo Ataque (Pequena Adrenalina + Fúria Leve + Sanguessuga de Saúde)
@@ -321,9 +324,9 @@ class BestiaryEngine(
     private var purplePeakAnchorX: Float = -1f
     private var purplePeakAnchorY: Float = -1f
 
-    // v125: Respeita exaustão real do Kakele (1.65s após outro feitiço) para zerar "Você está exausto."!
+    // v136: Cooldown mais ágil (1.15s) para disparar Enfurecer assim que ficar pronto sem demora!
     fun canCastMobSpell(now: Long): Boolean =
-        (now - lastAnySpellCastTime) >= 1650L && (now - lastTapTime) >= 100L
+        (now - lastAnySpellCastTime) >= 1150L && (now - lastTapTime) >= 80L
 
     /**
      * v122: Detecta com precisão o fim da cortina escura de cooldown do Enfurecer Pequeno (que desce de cima para baixo):
@@ -2856,18 +2859,30 @@ class BestiaryEngine(
         val chaseState = if (hasConfirmedTarget) detectChaseButtonState(frame) else ChaseState.HIDDEN
         val routeOn = isWaypointsEnabled && activeWaypoints.isNotEmpty()
 
-        // 0.1) Com alvo confirmado, se o bonequinho apareceu em CINZA (parado) ou AZUL (follow), clica para virar VERMELHO!
+        // 0.1) v137: Com alvo confirmado, tenta virar o bonequinho para VERMELHO no máximo 2x seguidas.
+        // Se continuar AZUL/CINZA (ex.: água/piso ou alvo fantasma), bloqueia por 6s para NUNCA travar em loop!
+        if (!hasConfirmedTarget || chaseState == ChaseState.RED) {
+            chaseTapAttempts = 0
+        }
         if (hasConfirmedTarget && (chaseState == ChaseState.GRAY || chaseState == ChaseState.BLUE) &&
+            now >= chaseRetryBlockedUntil &&
             now - lastChaseTapTime >= 750L && (now - lastTapTime) >= 100L
         ) {
-            tapChaseButton(frame, now)
-            val fromTxt = if (chaseState == ChaseState.BLUE) "Azul→Vermelho" else "Cinza→Vermelho"
-            onStatusChanged("Auto Atk: Perseguir ($fromTxt)...")
-            return
+            chaseTapAttempts++
+            if (chaseTapAttempts > 2) {
+                chaseRetryBlockedUntil = now + 6000L
+                chaseTapAttempts = 0
+            } else {
+                tapChaseButton(frame, now)
+                val fromTxt = if (chaseState == ChaseState.BLUE) "Azul→Vermelho" else "Cinza→Vermelho"
+                onStatusChanged("Auto Atk: Perseguir ($fromTxt)...")
+                return
+            }
         }
 
         // ---------------------------------------------------------------- COMBATE
         if (lockedTarget != null) {
+            topLeftOnlySince = 0L
             hadAnyLockedTarget = true
             lastAnyLockedDist = lockedTarget.dist
             lockLostSince = 0L
@@ -3003,6 +3018,19 @@ class BestiaryEngine(
         // 0.9) v130: Se a barrinha de alvo (ou bonequinho vermelho) confirma alvo travado mesmo com a mira oculta
         // atrás de outro sprite, NÃO clica de novo no mesmo bicho (evita desmarcar ataque no Kakele!)
         if (topLeftTargetOn) {
+            if (topLeftOnlySince == 0L) topLeftOnlySince = now
+            // v137: Se a barra superior esquerda ficou presa por > 4.5s sem NENHUMA mira/mob visível na tela,
+            // libera o travamento fantasma para o CaveBot voltar a andar na rota!
+            if (now - topLeftOnlySince > 4500L) {
+                topLeftOnlySince = 0L
+                hadAnyLockedTarget = false
+                if (routeOn) {
+                    resumeRouteAfterCombat(now)
+                    onStatusChanged("Auto Atk: alvo fantasma liberado → seguindo rota")
+                    handleWaypointStep(frame, now, cameraMoved)
+                    return
+                }
+            }
             hadAnyLockedTarget = true
             lockLostSince = 0L
             lastCombatTime = now
@@ -3558,10 +3586,10 @@ class BestiaryEngine(
         if (isKakeleOptionsModalOpen(bitmap)) return 0
 
         // Caixa justa em volta do personagem (cobre os 8 SQMs colados ao boneco)
-        val startX = (charX - tileSize * 1.80f).toInt().coerceAtLeast((w * 0.08f).toInt())
-        val endX = (charX + tileSize * 1.80f).toInt().coerceAtMost((w * 0.90f).toInt())
-        val startY = (charY - tileSize * 2.40f).toInt().coerceAtLeast((h * 0.10f).toInt())
-        val endY = (charY + tileSize * 1.10f).toInt().coerceAtMost((h * 0.76f).toInt())
+        val startX = (charX - tileSize * 2.15f).toInt().coerceAtLeast((w * 0.08f).toInt())
+        val endX = (charX + tileSize * 2.15f).toInt().coerceAtMost((w * 0.90f).toInt())
+        val startY = (charY - tileSize * 2.65f).toInt().coerceAtLeast((h * 0.10f).toInt())
+        val endY = (charY + tileSize * 1.45f).toInt().coerceAtMost((h * 0.78f).toInt())
 
         val stepY = (tileSize * 0.03f).toInt().coerceIn(1, 3)
         val stepX = (tileSize * 0.06f).toInt().coerceIn(2, 6)
@@ -4184,6 +4212,32 @@ class BestiaryEngine(
                     break
                 }
             }
+            // 2b) v137: Avanço Inteligente Pós-Combate (nunca volta para trás se já passou do WP!)
+            // Olha até 6 WPs à frente no mesmo sentido (sem cruzar virada 180°). Se algum WP à frente
+            // estiver mais perto do personagem (<= 8 SQMs) do que o WP atual, pula direto para ele!
+            if (skipped == 0 && n > 2) {
+                var scanIdx = currentWpIndex % n
+                var scanDir = wpDirection
+                var bestAheadIdx = -1
+                var bestAheadDist = dist - 1.2f
+                for (look in 1..6) {
+                    val nxt = stepIndex(scanIdx, scanDir)
+                    if (nxt.first == scanIdx || nxt.second != scanDir) break
+                    val cand = activeWaypoints[nxt.first]
+                    if (cand.wz != cur.z) break
+                    val dCand = hypot((cand.wx - cur.x).toDouble(), (cand.wy - cur.y).toDouble()).toFloat()
+                    if (dCand <= 8.0f && dCand < bestAheadDist) {
+                        bestAheadDist = dCand
+                        bestAheadIdx = nxt.first
+                    }
+                    scanIdx = nxt.first
+                }
+                if (bestAheadIdx >= 0 && bestAheadIdx != (currentWpIndex % n)) {
+                    gotoWaypoint(bestAheadIdx, wpDirection, now, fromIdx = currentWpIndex % n)
+                    skipped++
+                }
+            }
+
             if (skipped > 0) {
                 if (!routeValidated && routeVisitedCount >= n) {
                     if (routeCleanLap) {
