@@ -520,26 +520,73 @@ class BestiaryEngine(
      * v126: Lê o nome da criatura logo acima da barra de HP (ou acima da mira vermelha) usando Google ML Kit.
      * Só é chamado quando o usuário configurou criaturas para ignorar (ex.: "Porco, Pombo").
      */
-    private fun readCreatureNameAboveBar(frame: Bitmap, barX: Float, barY: Float, tileSize: Float): String {
+    private class CachedNameEntry(val x: Float, val y: Float, val name: String, val ignored: Boolean, val untilMs: Long)
+    private val cachedNameChecks = mutableListOf<CachedNameEntry>()
+
+    /**
+     * v130: Verifica se a barrinha de alvo selecionado no canto superior esquerdo (embaixo da espada) está visível.
+     * Confirma que JÁ existe um alvo travado (impede o bot de clicar 2x no mesmo mob e cancelar o ataque!).
+     */
+    private fun hasTopLeftTargetHud(frame: Bitmap): Boolean {
         val w = frame.width
         val h = frame.height
-        val halfW = (tileSize * 1.45f).toInt().coerceIn(28, 170)
-        val topH = (tileSize * 0.62f).toInt().coerceIn(14, 72)
-        val rx0 = (barX.toInt() - halfW).coerceIn(0, w - 12)
-        val rx1 = (barX.toInt() + halfW).coerceIn(rx0 + 10, w)
-        val ry0 = (barY.toInt() - topH).coerceIn(0, h - 10)
-        val ry1 = (barY.toInt() + 2).coerceIn(ry0 + 8, h)
+        if (w < 300 || h < 200) return false
+        val x0 = (w * 0.114f).toInt()
+        val x1 = (w * 0.202f).toInt()
+        val y0 = (h * 0.192f).toInt()
+        val y1 = (h * 0.242f).toInt()
+        // Se o HUD do bot estiver tampando essa região, não confia na leitura
+        if (hudRight > hudLeft && hudBottom > hudTop &&
+            hudLeft < x1.toFloat() && hudRight > x0.toFloat() && hudTop < y1.toFloat() && hudBottom > y0.toFloat()
+        ) {
+            return false
+        }
+        val stepX = ((x1 - x0) / 36).coerceAtLeast(2)
+        val stepY = ((y1 - y0) / 16).coerceAtLeast(2)
+        var redTxt = 0
+        var darkFrame = 0
+        var total = 0
+        var y = y0
+        while (y <= y1) {
+            var x = x0
+            while (x <= x1) {
+                val p = frame.getPixel(x, y)
+                val r = Color.red(p)
+                val g = Color.green(p)
+                val b = Color.blue(p)
+                total++
+                if (r >= 135 && g <= 65 && b <= 65 && (r - g) >= 85) redTxt++
+                else if (r <= 45 && g <= 45 && b <= 45) darkFrame++
+                x += stepX
+            }
+            y += stepY
+        }
+        return total > 20 && redTxt >= (total * 0.008f).toInt().coerceAtLeast(4) && darkFrame >= (total * 0.02f).toInt().coerceAtLeast(6)
+    }
+
+    /**
+     * v130: Lê o nome limpo do alvo travado diretamente da barrinha superior esquerda (ex.: "Pombo", "Porco", "Nobre").
+     */
+    private fun readTopLeftTargetName(frame: Bitmap): String {
+        val w = frame.width
+        val h = frame.height
+        val rx0 = (w * 0.115f).toInt().coerceIn(0, w - 20)
+        val rx1 = (w * 0.202f).toInt().coerceIn(rx0 + 16, w)
+        val ry0 = (h * 0.194f).toInt().coerceIn(0, h - 12)
+        val ry1 = (h * 0.240f).toInt().coerceIn(ry0 + 10, h)
         val rw = rx1 - rx0
         val rh = ry1 - ry0
-        if (rw < 10 || rh < 8) return ""
+        if (rw < 16 || rh < 10) return ""
+        return runNameOcrOnRegion(frame, rx0, ry0, rw, rh, scaleFactor = 3)
+    }
 
+    private fun runNameOcrOnRegion(frame: Bitmap, rx0: Int, ry0: Int, rw: Int, rh: Int, scaleFactor: Int): String {
         var crop: Bitmap? = null
         var scaled: Bitmap? = null
         var padded: Bitmap? = null
         return try {
             val pixels = IntArray(rw * rh)
             frame.getPixels(pixels, 0, rw, rx0, ry0, rw, rh)
-            // Extrai letras claras (branco/amarelo/verde-claro) com contorno escuro típico dos nomes no Kakele
             val isDark = BooleanArray(rw * rh)
             for (i in pixels.indices) {
                 val p = pixels[i]
@@ -556,7 +603,12 @@ class BestiaryEngine(
                     val b = p and 0xFF
                     val maxC = maxOf(r, g, b)
                     val luma = (r + g + b) / 3
-                    if (maxC >= 165 && luma >= 120) {
+                    // v130: Captura texto VERDE (89,164,65), VERMELHO (179,74,58) e BRANCO/AMARELO do Kakele!
+                    // (Antes luma >= 120 descartava 100% dos nomes verdes e vermelhos como Porco/Pombo!)
+                    val isGreenText = g >= 125 && (g - r) >= 35 && (g - b) >= 35
+                    val isRedText = r >= 135 && (r - g) >= 55 && (r - b) >= 55
+                    val isBrightText = maxC >= 175 && luma >= 120
+                    if (isGreenText || isRedText || isBrightText) {
                         var hasOutline = false
                         val y0 = (yy - 2).coerceAtLeast(0)
                         val y1 = (yy + 2).coerceAtMost(rh - 1)
@@ -580,8 +632,8 @@ class BestiaryEngine(
             }
             if (inkPx < 10) return ""
             crop = Bitmap.createBitmap(mask, rw, rh, Bitmap.Config.ARGB_8888)
-            val sw = rw * 3
-            val sh = rh * 3
+            val sw = rw * scaleFactor
+            val sh = rh * scaleFactor
             scaled = Bitmap.createScaledBitmap(crop, sw, sh, true)
             val pad = 16
             padded = Bitmap.createBitmap(sw + pad * 2, sh + pad * 2, Bitmap.Config.ARGB_8888)
@@ -589,7 +641,7 @@ class BestiaryEngine(
             canvas.drawColor(Color.WHITE)
             canvas.drawBitmap(scaled, pad.toFloat(), pad.toFloat(), null)
             val input = InputImage.fromBitmap(padded, 0)
-            val res = Tasks.await(mlKitRecognizer.process(input), 220L, TimeUnit.MILLISECONDS)
+            val res = Tasks.await(mlKitRecognizer.process(input), 200L, TimeUnit.MILLISECONDS)
             res.text.replace("\n", " ").trim()
         } catch (_: Throwable) {
             ""
@@ -598,6 +650,35 @@ class BestiaryEngine(
             runCatching { scaled?.recycle() }
             runCatching { crop?.recycle() }
         }
+    }
+
+    /**
+     * v130: Lê o nome da criatura logo acima da barra de HP usando texto verde/vermelho/branco + cache de 1.8s
+     * para ignorar Porco/Pombo com precisão sem deixar o Auto Atk lento!
+     */
+    private fun readCreatureNameAboveBar(frame: Bitmap, barX: Float, barY: Float, tileSize: Float): String {
+        val now = System.currentTimeMillis()
+        cachedNameChecks.removeAll { it.untilMs <= now }
+        val hit = cachedNameChecks.firstOrNull {
+            hypot((it.x - barX).toDouble(), (it.y - barY).toDouble()) < tileSize * 0.55
+        }
+        if (hit != null) return hit.name
+
+        val w = frame.width
+        val h = frame.height
+        val halfW = (tileSize * 1.45f).toInt().coerceIn(28, 175)
+        val topH = (tileSize * 0.62f).toInt().coerceIn(14, 76)
+        val rx0 = (barX.toInt() - halfW).coerceIn(0, w - 12)
+        val rx1 = (barX.toInt() + halfW).coerceIn(rx0 + 10, w)
+        val ry0 = (barY.toInt() - topH).coerceIn(0, h - 10)
+        val ry1 = (barY.toInt() + 2).coerceIn(ry0 + 8, h)
+        val rw = rx1 - rx0
+        val rh = ry1 - ry0
+        if (rw < 10 || rh < 8) return ""
+
+        val name = runNameOcrOnRegion(frame, rx0, ry0, rw, rh, scaleFactor = 3)
+        cachedNameChecks.add(CachedNameEntry(barX, barY, name, isCreatureNameIgnored(name), now + 1800L))
+        return name
     }
 
     // Waypoints Híbridos v42: Odometria Visual de Tela (coordenadas em tiles) + Âncora do Minimapa Inteiro (12x12)
@@ -721,8 +802,8 @@ class BestiaryEngine(
     private var lockLostSince = 0L
     private var lastKillTime = 0L
     private var lastCombatTime = 0L
-    private val killConfirmMs = 700L          // alvo precisa sumir por este tempo para contar como abatido
-    private val postKillGraceMs = 600L        // espera pelo próximo bicho antes de voltar a andar na rota
+    private val killConfirmMs = 220L          // v130: troca rápida p/ próximo atacante (antes 700ms travava parado!)
+    private val postKillGraceMs = 220L        // v130: resposta rápida após abate
     private val idleSwordIntervalMs = 1500L   // sem rota: espera 1,5s antes de usar a espada (prioriza mob mais perto)
     private val idleSwordIntervalWpMs = 4000L // com rota: espada só de vez em quando
 
@@ -2719,9 +2800,22 @@ class BestiaryEngine(
     ) {
         ignoredSpots.removeAll { it.untilMs <= now }
 
-        val lockedTarget = findAnyLockedTarget(frame, charX, charY, tileSize)
-        val chaseState = if (lockedTarget != null) detectChaseButtonState(frame) else ChaseState.HIDDEN
+        // v130: Lê o bonequinho de Perseguir SEMPRE (ele só aparece quando há alvo selecionado no Kakele!)
+        val chaseState = detectChaseButtonState(frame)
+        val topLeftTargetOn = hasTopLeftTargetHud(frame)
         val routeOn = isWaypointsEnabled && activeWaypoints.isNotEmpty()
+
+        // 0.1) v130: Se o bonequinho está visível em CINZA (parado) ou AZUL (follow), clica IMEDIATAMENTE para virar VERMELHO!
+        if ((chaseState == ChaseState.GRAY || chaseState == ChaseState.BLUE) &&
+            now - lastChaseTapTime >= 600L && (now - lastTapTime) >= 100L
+        ) {
+            tapChaseButton(frame, now)
+            val fromTxt = if (chaseState == ChaseState.BLUE) "Azul→Vermelho" else "Cinza→Vermelho"
+            onStatusChanged("Auto Atk: Perseguir ($fromTxt)...")
+            return
+        }
+
+        val lockedTarget = findAnyLockedTarget(frame, charX, charY, tileSize)
 
         // ---------------------------------------------------------------- COMBATE
         if (lockedTarget != null) {
@@ -2731,17 +2825,18 @@ class BestiaryEngine(
             lastCombatTime = now
             noAnyTargetSince = 0L
 
-            // 0.5) v126: Se há lista de criaturas ignoradas (ex.: Porco, Pombo), verifica se o alvo travado é proibido!
+            // 0.5) v130: Verifica alvo ignorado (Porco, Pombo) usando a barrinha limpa do canto superior esquerdo + barra do mob!
             if (ignoredCreatureNames.isNotEmpty()) {
                 val movedTarget = hypot((lockedTarget.x - lastLockedNameCheckX).toDouble(), (lockedTarget.y - lastLockedNameCheckY).toDouble()) > tileSize * 0.55
                 if (movedTarget || (now - lastLockedNameCheckTime) >= 750L) {
                     lastLockedNameCheckTime = now
                     lastLockedNameCheckX = lockedTarget.x
                     lastLockedNameCheckY = lockedTarget.y
+                    val hudName = if (topLeftTargetOn) readTopLeftTargetName(frame) else ""
                     val lockedBarY = (lockedTarget.y - tileSize * 0.52f).coerceAtLeast(8f)
-                    val lockedName = readCreatureNameAboveBar(frame, lockedTarget.x, lockedBarY, tileSize)
+                    val lockedName = if (hudName.length >= 3) hudName else readCreatureNameAboveBar(frame, lockedTarget.x, lockedBarY, tileSize)
                     if (isCreatureNameIgnored(lockedName)) {
-                        blacklistSpot(lockedTarget.x, lockedTarget.y, now + 4500L)
+                        blacklistSpot(lockedTarget.x, lockedTarget.y, now + 6000L)
                         hadAnyLockedTarget = false
                         bestAnyDist = Float.MAX_VALUE
                         val alt = findNearestCreatureByHpBar(frame, charX, charY, tileSize, allowBlocked = false)
@@ -2751,10 +2846,14 @@ class BestiaryEngine(
                             bestAnyDist = alt.dist
                             onStatusChanged("🚫 Ignorando $lockedName → trocando alvo!")
                         } else if (routeOn) {
+                            // Destrava o alvo ignorado clicando no próprio tile antes de seguir a rota
+                            if (canTap(now)) {
+                                tapMap(now, charX, charY, jitter = 2f)
+                                lastAutoAtkTapTime = now
+                            }
                             resumeRouteAfterCombat(now)
                             onStatusChanged("🚫 Ignorando $lockedName → seguindo rota")
                         } else if (canTap(now)) {
-                            // Destrava o alvo ignorado clicando no próprio tile do personagem
                             tapMap(now, charX, charY, jitter = 2f)
                             lastAutoAtkTapTime = now
                             onStatusChanged("🚫 Ignorando $lockedName")
@@ -2762,18 +2861,6 @@ class BestiaryEngine(
                         return
                     }
                 }
-            }
-
-            // 0.8) v129: Com alvo selecionado, o bonequinho de Perseguir aparece no canto inferior direito!
-            // Se estiver CINZA (parado) ou AZUL (follow), dá 1 toque para passar ao VERMELHO (perseguir monstros).
-            // Se já estiver VERMELHO ou oculto (HIDDEN), NUNCA clica nele!
-            if ((chaseState == ChaseState.GRAY || chaseState == ChaseState.BLUE) &&
-                now - lastChaseTapTime >= 950L && canTap(now)
-            ) {
-                tapChaseButton(frame, now)
-                val fromTxt = if (chaseState == ChaseState.BLUE) "Azul→Vermelho" else "Cinza→Vermelho"
-                onStatusChanged("Auto Atk: ativando Perseguir ($fromTxt)...")
-                return
             }
 
             // 1) Se já está colado (melee), fica atacando e atualiza progresso
@@ -2864,10 +2951,32 @@ class BestiaryEngine(
             return
         }
 
+        // 0.9) v130: Se a barrinha de alvo (ou bonequinho vermelho) confirma alvo travado mesmo com a mira oculta
+        // atrás de outro sprite, NÃO clica de novo no mesmo bicho (evita desmarcar ataque no Kakele!)
+        if (topLeftTargetOn || chaseState == ChaseState.RED) {
+            hadAnyLockedTarget = true
+            lockLostSince = 0L
+            lastCombatTime = now
+            if (ignoredCreatureNames.isNotEmpty() && topLeftTargetOn && (now - lastLockedNameCheckTime) >= 750L) {
+                lastLockedNameCheckTime = now
+                val hudName = readTopLeftTargetName(frame)
+                if (isCreatureNameIgnored(hudName)) {
+                    hadAnyLockedTarget = false
+                    if (canTap(now)) {
+                        tapMap(now, charX, charY, jitter = 2f)
+                        lastAutoAtkTapTime = now
+                    }
+                    onStatusChanged("🚫 Ignorando $hudName (HUD)")
+                    return
+                }
+            }
+            onStatusChanged("Auto Atk: atacando alvo!")
+            return
+        }
+
         // ---------------------------------------------------------------- FIM DE LUTA
         if (hadAnyLockedTarget) {
             if (lockLostSince == 0L) lockLostSince = now
-            // Debounce: o mira vermelha pode piscar por 1 frame; só confirma se sumiu de verdade
             if (now - lockLostSince < killConfirmMs) return
 
             val died = lastAnyLockedDist <= tileSize * 3.0f
@@ -2881,11 +2990,10 @@ class BestiaryEngine(
                 onTaskKill("autoatk")
                 onStatusChanged("Auto Atk: alvo abatido ✓")
             }
-            // Retoma a rota exatamente de onde parou (sem pular waypoint por causa do tempo de luta)
             if (routeOn) resumeRouteAfterCombat(now)
         }
 
-        if (now - lastAutoAtkTapTime < 350L) return
+        if (now - lastAutoAtkTapTime < 220L) return
 
         // ---------------------------------------------------------------- PROCURA ALVO
         // v128: Se o último clique de Auto Atk gerou "Não é possível chegar lá." (mob dentro de casa que nem travou mira!),
@@ -2946,13 +3054,20 @@ class BestiaryEngine(
             routeOn -> 2.6f
             else -> 3.6f
         }
-        val nearby = findNearestCreatureByHpBar(
+        // v130: Prioridade #0 para quem já está colado te atacando (<= 1.75 tiles), seguido de alvo na rota!
+        val meleeAttacker = findNearestCreatureByHpBar(
+            frame, charX, charY, tileSize,
+            allowBlocked = false,
+            maxTilesX = 1.75f,
+            maxTilesY = 1.75f
+        )
+        val nearby = meleeAttacker ?: findNearestCreatureByHpBar(
             frame, charX, charY, tileSize,
             allowBlocked = !routeOn,
             maxTilesX = maxSearchTilesX,
             maxTilesY = maxSearchTilesY
         )
-        if (nearby != null && (!offRouteLeash || nearby.dist <= tileSize * 1.65f)) {
+        if (nearby != null && (meleeAttacker != null || !offRouteLeash || nearby.dist <= tileSize * 1.75f)) {
             if (canTap(now)) {
                 tapMap(now, nearby.x, nearby.y, jitter = 3f)
                 lastAutoAtkTapTime = now
@@ -3048,14 +3163,16 @@ class BestiaryEngine(
     ): AnyTarget? {
         val w = bitmap.width
         val h = bitmap.height
-        val startX = (w * 0.08f).toInt()
-        val endX = (w * 0.90f).toInt()
-        val startY = (h * 0.06f).toInt()
-        val endY = (h * 0.86f).toInt()
+        val startX = (w * 0.12f).toInt()
+        val endX = (w * 0.86f).toInt()
+        val startY = (h * 0.10f).toInt()
+        val endY = (h * 0.82f).toInt()
 
+        // v130: Varredura vertical fina (2..4px) para NUNCA pular a borda de 2-3px da mira vermelha do Kakele!
         var best: AnyTarget? = null
-        val step = (tileSize * 0.14f).toInt().coerceIn(6, 12)
-        val edgeSpan = (tileSize * 0.30f).toInt().coerceIn(10, 28)
+        val stepY = (tileSize * 0.03f).toInt().coerceIn(2, 4)
+        val stepX = (tileSize * 0.18f).toInt().coerceIn(8, 22)
+        val edgeSpan = (tileSize * 0.34f).toInt().coerceIn(12, 42)
         val edgeStep = (edgeSpan / 5).coerceAtLeast(2)
 
         var y = startY
@@ -3073,19 +3190,22 @@ class BestiaryEngine(
                         }
                         if (horiz >= 6) {
                             val cx = x.toFloat()
-                            val cy = (y - tileSize * 0.45f).coerceIn(h * 0.06f, h * 0.85f)
-                            val dist = hypot((cx - charX).toDouble(), (cy - charY).toDouble()).toFloat()
-                            if (dist >= tileSize * 0.40f && hasTrueRedTargetBox(bitmap, cx.toInt(), cy.toInt(), tileSize)) {
-                                if (best == null || dist < best.dist) {
-                                    best = AnyTarget(cx, cy, dist, isLocked = true)
+                            val cyTop = (y + tileSize * 0.48f).coerceIn(h * 0.08f, h * 0.82f)
+                            val cyBot = (y - tileSize * 0.48f).coerceIn(h * 0.08f, h * 0.82f)
+                            for (cy in floatArrayOf(cyBot, cyTop)) {
+                                val dist = hypot((cx - charX).toDouble(), (cy - charY).toDouble()).toFloat()
+                                if (dist >= tileSize * 0.45f && hasTrueRedTargetBox(bitmap, cx.toInt(), cy.toInt(), tileSize)) {
+                                    if (best == null || dist < best.dist) {
+                                        best = AnyTarget(cx, cy, dist, isLocked = true)
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                x += step
+                x += stepX
             }
-            y += step
+            y += stepY
         }
         return best
     }
@@ -3207,7 +3327,7 @@ class BestiaryEngine(
         val b = Color.blue(pixel)
         // v122: Inclui verde real do Kakele ~(41,198,66) (b<=80) e vermelho de vida baixa (r>=180),
         // mantendo rejeição total de girassóis (187,139,45), grama, madeira e botões do HUD!
-        val brightHpGreen = g >= 162 && r <= 68 && b <= 80 && (g - r) >= 115 && (g - b) >= 110
+        val brightHpGreen = g >= 156 && r <= 96 && b <= 96 && (g - r) >= 78 && (g - b) >= 78
         val brightHpYellow = r >= 210 && g >= 190 && b <= 48 && (r - b) >= 165 && abs(r - g) <= 45
         val brightHpOrange = r >= 215 && g in 85..160 && b <= 42 && (r - b) >= 175 && (r - g) >= 55
         val brightHpRed = r >= 180 && g <= 48 && b <= 48 && (r - g) >= 140 && (r - b) >= 140
@@ -4155,7 +4275,8 @@ class BestiaryEngine(
             }
         }
         val goHorizontal = if (useSecondaryAxis) !preferHorizontal else preferHorizontal
-        val flipSecondary = (useSecondaryAxis && sameCoordHits >= 5)
+        // v130: NUNCA inverte o desvio para FORA da caixa da rota gravada (impede descer para o Chiqueiro!)
+        val flipSecondary = false
 
         // Calcula os limites [minX..maxX, minY..maxY] da rota gravada nesta região (<= 35 tiles)
         var routeMinX = cur.x.toFloat()
@@ -5125,8 +5246,9 @@ class BestiaryEngine(
         val h = bitmap.height
         if (w < 300 || h < 200) return ChaseState.HIDDEN
 
-        val cx = if (chaseButton.x > 0f && chaseButton.y > 0f) chaseButton.x.toInt() else (w * 0.916f).toInt()
-        val cy = if (chaseButton.x > 0f && chaseButton.y > 0f) chaseButton.y.toInt() else (h * 0.935f).toInt()
+        val validChaseCal = chaseButton.x >= w * 0.70f && chaseButton.y >= h * 0.70f
+        val cx = if (validChaseCal) chaseButton.x.toInt() else (w * 0.916f).toInt()
+        val cy = if (validChaseCal) chaseButton.y.toInt() else (h * 0.935f).toInt()
         val rx = (w * 0.024f).toInt().coerceAtLeast(12)
         val ry = (h * 0.052f).toInt().coerceAtLeast(12)
 
@@ -5187,8 +5309,9 @@ class BestiaryEngine(
         detectChaseButtonState(bitmap) == ChaseState.RED
 
     private fun tapChaseButton(frame: Bitmap, now: Long) {
-        val tx = if (chaseButton.x > 0f && chaseButton.y > 0f) chaseButton.x else frame.width * 0.916f
-        val ty = if (chaseButton.x > 0f && chaseButton.y > 0f) chaseButton.y else frame.height * 0.935f
+        val validChaseCal = chaseButton.x >= frame.width * 0.70f && chaseButton.y >= frame.height * 0.70f
+        val tx = if (validChaseCal) chaseButton.x else frame.width * 0.916f
+        val ty = if (validChaseCal) chaseButton.y else frame.height * 0.935f
         tapUiButton(now, tx, ty)
         lastChaseTapTime = now
     }
@@ -5565,21 +5688,27 @@ class BestiaryEngine(
     private fun hasTrueRedTargetBox(bitmap: Bitmap, cx: Int, cy: Int, tileSize: Float): Boolean {
         val w = bitmap.width
         val h = bitmap.height
-        val minR = (tileSize * 0.38f).toInt()
-        val maxR = (tileSize * 0.56f).toInt()
+        val minR = (tileSize * 0.34f).toInt()
+        val maxR = (tileSize * 0.62f).toInt()
+        val dSpan = (tileSize * 0.25f).toInt().coerceAtLeast(12)
+        val dStep = (dSpan / 6).coerceAtLeast(2)
         var sidesHit = 0
 
-        if (hasContinuousRedEdge(bitmap, (cx - maxR).coerceAtLeast(0), (cx - minR).coerceAtLeast(0), cy, verticalEdge = true)) {
+        if (hasContinuousRedEdge(bitmap, (cx - maxR).coerceAtLeast(0), (cx - minR).coerceAtLeast(0), cy, verticalEdge = true, dSpan = dSpan, dStep = dStep)) {
             sidesHit++
         }
-        if (hasContinuousRedEdge(bitmap, (cx + minR).coerceAtMost(w - 1), (cx + maxR).coerceAtMost(w - 1), cy, verticalEdge = true)) {
+        if (hasContinuousRedEdge(bitmap, (cx + minR).coerceAtMost(w - 1), (cx + maxR).coerceAtMost(w - 1), cy, verticalEdge = true, dSpan = dSpan, dStep = dStep)) {
             sidesHit++
         }
-        if (hasContinuousRedEdge(bitmap, (cy + minR).coerceAtMost(h - 1), (cy + maxR).coerceAtMost(h - 1), cx, verticalEdge = false)) {
+        if (hasContinuousRedEdge(bitmap, (cy + minR).coerceAtMost(h - 1), (cy + maxR).coerceAtMost(h - 1), cx, verticalEdge = false, dSpan = dSpan, dStep = dStep)) {
+            sidesHit++
+        }
+        if (hasContinuousRedEdge(bitmap, (cy - maxR).coerceAtLeast(0), (cy - minR).coerceAtLeast(0), cx, verticalEdge = false, dSpan = dSpan, dStep = dStep)) {
             sidesHit++
         }
 
-        return sidesHit >= 2
+        // v130: Exige >= 3 lados vermelhos do quadrado de alvo (rejeita bandeiras de parede e enfeites!)
+        return sidesHit >= 3
     }
 
     private fun hasContinuousRedEdge(
@@ -5587,18 +5716,22 @@ class BestiaryEngine(
         start: Int,
         end: Int,
         centerAlong: Int,
-        verticalEdge: Boolean
+        verticalEdge: Boolean,
+        dSpan: Int = 24,
+        dStep: Int = 4
     ): Boolean {
         val w = bitmap.width
         val h = bitmap.height
         for (coord in start..end step 2) {
             var redCount = 0
-            for (d in -24..24 step 4) {
+            var d = -dSpan
+            while (d <= dSpan) {
                 val px = if (verticalEdge) coord else (centerAlong + d).coerceIn(0, w - 1)
                 val py = if (verticalEdge) (centerAlong + d).coerceIn(0, h - 1) else coord
                 if (isTargetRed(bitmap.getPixel(px, py))) redCount++
+                d += dStep
             }
-            if (redCount >= 8) return true
+            if (redCount >= 7) return true
         }
         return false
     }
@@ -5607,7 +5740,8 @@ class BestiaryEngine(
         val r = Color.red(pixel)
         val g = Color.green(pixel)
         val b = Color.blue(pixel)
-        return r > 205 && g < 50 && b < 50
+        // v130: Vermelho real da borda de alvo no Kakele (RGB ~146..164, 40, 30 — antes r > 205 nunca batia!)
+        return r >= 130 && g <= 68 && b <= 68 && (r - g) >= 75 && (r - b) >= 75
     }
 
     private fun isPigPink(pixel: Int): Boolean {
