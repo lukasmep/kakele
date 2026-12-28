@@ -578,4 +578,15 @@ class AetherBotRegressionTest {
         assertEquals(calibratedHp.y, resolvedHp.y, 0.01f)
         bmp.recycle()
     }
+
+    @Test
+    fun test30_openCvVisionSafeFallbackOnJvm() {
+        val bmp = newFrame(800, 360)
+        // Em testes JVM/Robolectric sem biblioteca .so nativa, init() não pode lançar exceção
+        OpenCvVision.init()
+        val res = OpenCvVision.findTemplateOnScreen(bmp, IntArray(144), 12, 32)
+        // Sem native lib, retorna null com segurança e o fallback em Kotlin assume
+        assertNull(res)
+        bmp.recycle()
+    }
 }
