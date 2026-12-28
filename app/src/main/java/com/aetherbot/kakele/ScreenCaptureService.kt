@@ -15,6 +15,8 @@ import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.util.DisplayMetrics
 import android.view.WindowManager
@@ -31,7 +33,7 @@ class ScreenCaptureService : Service() {
         private var instance: ScreenCaptureService? = null
 
         val isActive: Boolean
-            get() = instance?.mediaProjection != null && instance?.imageReader != null
+            get() = instance?.mediaProjection != null && instance?.virtualDisplay != null
 
         fun start(context: Context, resultCode: Int, data: Intent) {
             val intent = Intent(context, ScreenCaptureService::class.java).apply {
@@ -57,6 +59,8 @@ class ScreenCaptureService : Service() {
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var captureThread: HandlerThread? = null
+    private var captureHandler: Handler? = null
     private var capWidth = 0
     private var capHeight = 0
     private var capDpi = 0
@@ -68,6 +72,10 @@ class ScreenCaptureService : Service() {
         super.onCreate()
         instance = this
         createNotificationChannel()
+        val ht = HandlerThread("AetherBotCaptureThread")
+        ht.start()
+        captureThread = ht
+        captureHandler = Handler(ht.looper)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -93,7 +101,7 @@ class ScreenCaptureService : Service() {
         synchronized(lock) {
             releaseProjectionLocked()
             val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            val proj = mgr.getMediaProjection(resultCode, data) ?: run {
+            val proj = runCatching { mgr.getMediaProjection(resultCode, data) }.getOrNull() ?: run {
                 stopSelf()
                 return
             }
@@ -104,9 +112,9 @@ class ScreenCaptureService : Service() {
                     }
                     stopSelf()
                 }
-            }, null)
+            }, captureHandler)
             mediaProjection = proj
-            recreateVirtualDisplayLocked()
+            ensureVirtualDisplayLocked()
         }
     }
 
@@ -115,33 +123,55 @@ class ScreenCaptureService : Service() {
         val dm = DisplayMetrics()
         @Suppress("DEPRECATION")
         wm.defaultDisplay.getRealMetrics(dm)
-        return Triple(dm.widthPixels.coerceAtLeast(320), dm.heightPixels.coerceAtLeast(240), dm.densityDpi.coerceAtLeast(160))
+        return Triple(
+            dm.widthPixels.coerceAtLeast(320),
+            dm.heightPixels.coerceAtLeast(240),
+            dm.densityDpi.coerceAtLeast(160)
+        )
     }
 
-    private fun recreateVirtualDisplayLocked() {
+    /**
+     * v141: No Android 14/15 (targetSdk 34), recriar VirtualDisplay com createVirtualDisplay()
+     * na rotação (retrato -> paisagem) lança SecurityException.
+     * Usamos virtualDisplay.resize() + setSurface() para trocar orientação sem derrubar a captura!
+     */
+    private fun ensureVirtualDisplayLocked() {
         val proj = mediaProjection ?: return
         val (w, h, dpi) = readDisplayMetrics()
         if (w == capWidth && h == capHeight && imageReader != null && virtualDisplay != null) return
-
-        runCatching { virtualDisplay?.release() }
-        runCatching { imageReader?.close() }
 
         capWidth = w
         capHeight = h
         capDpi = dpi
 
-        val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
-        imageReader = reader
-        virtualDisplay = proj.createVirtualDisplay(
-            "AetherBotCapture",
-            w,
-            h,
-            dpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader.surface,
-            null,
-            null
-        )
+        val newReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+        val oldReader = imageReader
+        imageReader = newReader
+
+        val existingVd = virtualDisplay
+        if (existingVd != null) {
+            runCatching {
+                existingVd.setSurface(newReader.surface)
+                existingVd.resize(w, h, dpi)
+            }.onFailure {
+                releaseProjectionLocked()
+            }
+            runCatching { oldReader?.close() }
+        } else {
+            runCatching { oldReader?.close() }
+            virtualDisplay = runCatching {
+                proj.createVirtualDisplay(
+                    "AetherBotCapture",
+                    w,
+                    h,
+                    dpi,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                    newReader.surface,
+                    null,
+                    captureHandler
+                )
+            }.getOrNull()
+        }
     }
 
     private fun acquireBitmapInternal(): Bitmap? {
@@ -149,7 +179,7 @@ class ScreenCaptureService : Service() {
             if (mediaProjection == null) return null
             val (curW, curH, _) = readDisplayMetrics()
             if (curW != capWidth || curH != capHeight) {
-                recreateVirtualDisplayLocked()
+                ensureVirtualDisplayLocked()
                 return null
             }
             val reader = imageReader ?: return null
@@ -193,6 +223,9 @@ class ScreenCaptureService : Service() {
         synchronized(lock) {
             releaseProjectionLocked()
         }
+        runCatching { captureThread?.quitSafely() }
+        captureThread = null
+        captureHandler = null
         if (instance === this) instance = null
         super.onDestroy()
     }
@@ -217,7 +250,7 @@ class ScreenCaptureService : Service() {
             Notification.Builder(this)
         }
         return builder
-            .setContentTitle("AetherBot v140")
+            .setContentTitle("AetherBot v141")
             .setContentText("Captura contínua (MediaProjection) ativa")
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setOngoing(true)

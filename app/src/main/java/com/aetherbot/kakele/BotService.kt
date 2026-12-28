@@ -119,6 +119,7 @@ class BotService : AccessibilityService() {
     private var waypointOkStreak = 0
     private var combatCaptureIntervalMs = 190L
     private var combatOkStreak = 0
+    private var mpNullStreak = 0
 
     private var isMinimized = false
     private var isTranslucent = false
@@ -797,7 +798,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v140"
+            text = "⠿ v141"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -3950,39 +3951,47 @@ class BotService : AccessibilityService() {
         }
         frameLockStartedAt = nowLock
 
-        // v140: Fast-path via MediaProjection (sem limite de intervalo do takeScreenshot!)
-        if (ScreenCaptureService.isActive) {
-            try {
-                workerExecutor.execute {
-                    workerExecStartedAt = System.currentTimeMillis()
-                    var mpBmp: Bitmap? = null
-                    try {
-                        mpBmp = ScreenCaptureService.captureLatestBitmap()
-                        if (mpBmp != null && !engine.isPaused && !isCalibrating && !isRecordingRoute) {
-                            engine.processFrame(mpBmp)
-                        }
-                    } catch (_: Throwable) {
-                    } finally {
-                        runCatching { mpBmp?.recycle() }
-                        workerExecStartedAt = 0L
-                        frameLockStartedAt = 0L
-                        lastFrameDoneAt = System.currentTimeMillis()
-                        isProcessingFrame.set(false)
-                        mainHandler.post {
-                            val fastDelay = when {
-                                engine.isFishingEnabled && engine.isFishingModalActive -> 85L
-                                engine.isWaypointsEnabled || engine.isAutoAtkEnabled || engine.hasMobSpellEnabled -> 110L
-                                else -> 160L
+        // v141: Fast-path via MediaProjection com fallback automático para takeScreenshot()!
+        // Se o MediaProjection devolver frame vazio (ex.: rotação ou tela estática), cai para takeScreenshot() sem nunca travar o bot.
+        if (ScreenCaptureService.isActive && mpNullStreak < 3) {
+            val mpBmp = ScreenCaptureService.captureLatestBitmap()
+            if (mpBmp != null) {
+                mpNullStreak = 0
+                try {
+                    workerExecutor.execute {
+                        workerExecStartedAt = System.currentTimeMillis()
+                        try {
+                            if (!engine.isPaused && !isCalibrating && !isRecordingRoute) {
+                                engine.processFrame(mpBmp)
                             }
-                            scheduleNextFrame(fastDelay)
+                        } catch (_: Throwable) {
+                        } finally {
+                            runCatching { mpBmp.recycle() }
+                            workerExecStartedAt = 0L
+                            frameLockStartedAt = 0L
+                            lastFrameDoneAt = System.currentTimeMillis()
+                            isProcessingFrame.set(false)
+                            mainHandler.post {
+                                val fastDelay = when {
+                                    engine.isFishingEnabled && engine.isFishingModalActive -> 85L
+                                    engine.isWaypointsEnabled || engine.isAutoAtkEnabled || engine.hasMobSpellEnabled -> 110L
+                                    else -> 160L
+                                }
+                                scheduleNextFrame(fastDelay)
+                            }
                         }
                     }
+                    return
+                } catch (_: Throwable) {
+                    runCatching { mpBmp.recycle() }
+                    frameLockStartedAt = 0L
+                    isProcessingFrame.set(false)
                 }
-                return
-            } catch (_: Throwable) {
-                frameLockStartedAt = 0L
-                isProcessingFrame.set(false)
+            } else {
+                mpNullStreak++
             }
+        } else if (!ScreenCaptureService.isActive) {
+            mpNullStreak = 0
         }
 
         try {
