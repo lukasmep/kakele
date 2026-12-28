@@ -1980,8 +1980,8 @@ class BotService : AccessibilityService() {
             cm?.setPrimaryClip(ClipData.newPlainText("AetherBot Telemetria CSV", csv))
         }
         // Minimiza o HUD primeiro para a janela de compartilhamento aparecer limpa na frente!
-        if (isPanelExpanded) {
-            togglePanelExpanded()
+        if (!isMinimized) {
+            setMinimizedState(true)
         }
         runCatching {
             val send = Intent(Intent.ACTION_SEND).apply {
