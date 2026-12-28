@@ -5347,12 +5347,13 @@ class BestiaryEngine(
                 total++
                 if (r <= 40 && g <= 40 && b <= 40) {
                     darkOutlineHits++
-                } else if (r >= 135 && (r - g) >= 45 && (r - b) >= 45) {
+                } else if (r >= 120 && (r - g) >= 35 && (r - b) >= 35) {
+                    // v135: Calibrado via bateria frame-a-frame nos vídeos reais (recupera vermelho escuro/comprimido sem falso positivo)
                     redHits++
-                } else if (b >= 135 && (b - r) >= 45 && (b - g) >= 15) {
+                } else if (b >= 130 && (b - r) >= 40 && (b - g) >= 15) {
                     blueHits++
-                } else if (r in 95..175 && g in 95..175 && b in 95..175 &&
-                    abs(r - g) <= 14 && abs(g - b) <= 14
+                } else if (r in 75..195 && g in 75..195 && b in 75..195 &&
+                    abs(r - g) <= 20 && abs(g - b) <= 20
                 ) {
                     grayHits++
                 }
