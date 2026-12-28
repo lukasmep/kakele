@@ -919,7 +919,7 @@ class BestiaryEngine(
      * 1) Checa rápido (<1ms) se o ícone ainda está na posição salva.
      * 2) Se você arrastou para outro canto, varre a tela, acha o desenho e atualiza a posição sozinho.
      */
-    private fun resolveButtonPosition(
+    internal fun resolveButtonPosition(
         frame: Bitmap,
         key: String,
         now: Long,
@@ -927,6 +927,10 @@ class BestiaryEngine(
         defaultYRatio: Float = 0f
     ): PointF {
         val current = getButtonPoint(key)
+        // v139: Poções têm contador numérico sobre o ícone (ex.: 5133 -> 5132): nunca relocalizar por template!
+        if ((key == "mpPotBtn" || key == "hpPotBtn") && current.x > 0f && current.y > 0f) {
+            return current
+        }
         val template = iconTemplates[key]
         val patchSize = (frame.height * 0.040f).toInt().coerceIn(32, 64)
 
@@ -2887,13 +2891,21 @@ class BestiaryEngine(
         // ---------------------------------------------------------------- COMBATE
         if (lockedTarget != null) {
             topLeftOnlySince = 0L
+            val isMeleeRange = lockedTarget.dist <= tileSize * 1.65f
+
+            // v139: Com rota ligada, SÓ trava a movimentação se a criatura estiver encostada atacando!
+            if (routeOn && !isMeleeRange) {
+                handleWaypointStep(frame, now, cameraMoved)
+                return
+            }
+
             hadAnyLockedTarget = true
             lastAnyLockedDist = lockedTarget.dist
             lockLostSince = 0L
             lastCombatTime = now
             noAnyTargetSince = 0L
 
-            // 0.5) v130: Verifica alvo ignorado (Porco, Pombo) usando a barrinha limpa do canto superior esquerdo + barra do mob!
+            // 0.5) Verifica alvo ignorado (Porco, Pombo) usando a barrinha limpa do canto superior esquerdo + barra do mob
             if (ignoredCreatureNames.isNotEmpty()) {
                 val movedTarget = hypot((lockedTarget.x - lastLockedNameCheckX).toDouble(), (lockedTarget.y - lastLockedNameCheckY).toDouble()) > tileSize * 0.55
                 if (movedTarget || (now - lastLockedNameCheckTime) >= 750L) {
@@ -2907,59 +2919,26 @@ class BestiaryEngine(
                         blacklistSpot(lockedTarget.x, lockedTarget.y, now + 6000L)
                         hadAnyLockedTarget = false
                         bestAnyDist = Float.MAX_VALUE
-                        val alt = findNearestCreatureByHpBar(frame, charX, charY, tileSize, allowBlocked = false)
-                        if (alt != null && canTap(now)) {
-                            tapMap(now, alt.x, alt.y, jitter = 3f)
-                            lastAutoAtkTapTime = now
-                            bestAnyDist = alt.dist
-                            onStatusChanged("🚫 Ignorando $lockedName → trocando alvo!")
-                        } else if (routeOn) {
-                            // Destrava o alvo ignorado clicando no próprio tile antes de seguir a rota
-                            if (canTap(now)) {
-                                tapMap(now, charX, charY, jitter = 2f)
-                                lastAutoAtkTapTime = now
-                            }
-                            resumeRouteAfterCombat(now)
-                            onStatusChanged("🚫 Ignorando $lockedName → seguindo rota")
-                        } else if (canTap(now)) {
+                        if (canTap(now)) {
                             tapMap(now, charX, charY, jitter = 2f)
                             lastAutoAtkTapTime = now
-                            onStatusChanged("🚫 Ignorando $lockedName")
                         }
+                        if (routeOn) resumeRouteAfterCombat(now)
+                        onStatusChanged("🚫 Ignorando $lockedName")
                         return
                     }
                 }
             }
 
-            // 1) Se já está colado (melee), fica atacando e atualiza progresso
-            if (lockedTarget.dist <= tileSize * 1.65f) {
+            // 1) Se já está colado (melee), fica atacando e pausa a rota
+            if (isMeleeRange) {
                 lastAnyProgressTime = now
                 bestAnyDist = lockedTarget.dist
-                onStatusChanged("Auto Atk: atacando alvo!")
+                onStatusChanged("Auto Atk: atacando alvo colado!")
                 return
             }
 
-            // 1.5) v119: PRIORIDADE TOTAL PARA QUEM ESTÁ MAIS PERTO!
-            // Se o alvo travado está longe (> 1.90 tiles) e existe outro mob livre colado ou bem mais próximo,
-            // troca imediatamente para o mais perto!
-            if (lockedTarget.dist > tileSize * 1.90f && now - lastAutoAtkTapTime >= 450L && canTap(now)) {
-                val closer = findNearestCreatureByHpBar(frame, charX, charY, tileSize, allowBlocked = false)
-                if (closer != null) {
-                    val isDifferentMob = hypot((closer.x - lockedTarget.x).toDouble(), (closer.y - lockedTarget.y).toDouble()) >= tileSize * 0.85
-                    val muchCloser = closer.dist <= tileSize * 2.15f || closer.dist < lockedTarget.dist - tileSize * 1.35f
-                    if (isDifferentMob && muchCloser) {
-                        tapMap(now, closer.x, closer.y, jitter = 3f)
-                        lastAutoAtkTapTime = now
-                        lastAnyProgressTime = now
-                        lastApproachWalkTime = 0L
-                        bestAnyDist = closer.dist
-                        onStatusChanged("Auto Atk: priorizando alvo mais perto!")
-                        return
-                    }
-                }
-            }
-
-            // Só conta progresso se a distância REAL até o alvo diminuiu
+            // (Sem rota ligada: continua perseguição normal)
             if (lockedTarget.dist < bestAnyDist - tileSize * 0.25f) {
                 lastAnyProgressTime = now
                 bestAnyDist = lockedTarget.dist
@@ -2971,8 +2950,6 @@ class BestiaryEngine(
             val isVeryFar = lockedTarget.dist > tileSize * 3.4f
             val unreachableBanner = lockedTarget.dist > tileSize * 1.75f && hasUnreachableToast(frame)
 
-            // 3) v129: Se o bonequinho VERMELHO já está ativo, espera 1550ms antes de clicar no chão
-            // (clicar no chão cedo demais faz o próprio Kakele cancelar "Seguir alvo"!)
             val walkWaitMs = if (chaseState == ChaseState.RED) 1550L else 850L
             if (!behindFence && !isVeryFar && !unreachableBanner && now - lastAnyProgressTime >= walkWaitMs && now - lastApproachWalkTime >= 1100L && canTap(now)) {
                 val walkPt = findAdjacentWalkTile(frame, charX, charY, lockedTarget.x, lockedTarget.y, tileSize)
@@ -2984,13 +2961,10 @@ class BestiaryEngine(
                 }
             }
 
-            // 4) v125: Alvo dentro de casa / atrás de parede / água / "Não é possível chegar lá.":
-            //    descarta IMEDIATAMENTE (0.55s com toast ou 1.0s-1.7s), blacklist de 18s e silencia espada por 7s!
             val stuckLimit = when {
                 unreachableBanner -> 550L
                 behindFence -> 1000L
                 isVeryFar -> 1200L
-                routeOn -> 1700L
                 else -> 2100L
             }
             if ((now - lastAnyProgressTime > stuckLimit || (unreachableBanner && now - lastAutoAtkTapTime > 550L)) && canTap(now)) {
@@ -2999,19 +2973,8 @@ class BestiaryEngine(
                 hadAnyLockedTarget = false
                 lastAnyProgressTime = now
                 bestAnyDist = Float.MAX_VALUE
-                val alt = findNearestCreatureByHpBar(frame, charX, charY, tileSize, allowBlocked = false)
-                if (alt != null) {
-                    tapMap(now, alt.x, alt.y, jitter = 3f)
-                    lastAutoAtkTapTime = now
-                    bestAnyDist = alt.dist
-                    onStatusChanged("Auto Atk: alvo atrás de parede → trocando!")
-                } else if (routeOn) {
-                    resumeRouteAfterCombat(now)
-                    onStatusChanged("Auto Atk: alvo inacessível → seguindo rota")
-                } else {
-                    lastAutoAtkTapTime = now
-                    onStatusChanged("Auto Atk: alvo inacessível ignorado")
-                }
+                lastAutoAtkTapTime = now
+                onStatusChanged("Auto Atk: alvo inacessível ignorado")
                 return
             }
 
@@ -3019,18 +2982,25 @@ class BestiaryEngine(
             return
         }
 
-        // 0.9) v130: Se a barrinha de alvo (ou bonequinho vermelho) confirma alvo travado mesmo com a mira oculta
-        // atrás de outro sprite, NÃO clica de novo no mesmo bicho (evita desmarcar ataque no Kakele!)
+        // 0.9) v139: Com rota ligada, só segura no topLeftTargetOn se houver mob realmente colado!
         if (topLeftTargetOn) {
+            val meleeConfirm = findNearestCreatureByHpBar(
+                frame, charX, charY, tileSize,
+                allowBlocked = false,
+                maxTilesX = 1.65f,
+                maxTilesY = 1.65f
+            )
+            if (routeOn && meleeConfirm == null) {
+                topLeftOnlySince = 0L
+                handleWaypointStep(frame, now, cameraMoved)
+                return
+            }
             if (topLeftOnlySince == 0L) topLeftOnlySince = now
-            // v137: Se a barra superior esquerda ficou presa por > 4.5s sem NENHUMA mira/mob visível na tela,
-            // libera o travamento fantasma para o CaveBot voltar a andar na rota!
-            if (now - topLeftOnlySince > 4500L) {
+            if (now - topLeftOnlySince > 3500L) {
                 topLeftOnlySince = 0L
                 hadAnyLockedTarget = false
                 if (routeOn) {
                     resumeRouteAfterCombat(now)
-                    onStatusChanged("Auto Atk: alvo fantasma liberado → seguindo rota")
                     handleWaypointStep(frame, now, cameraMoved)
                     return
                 }
@@ -3038,7 +3008,7 @@ class BestiaryEngine(
             hadAnyLockedTarget = true
             lockLostSince = 0L
             lastCombatTime = now
-            if (ignoredCreatureNames.isNotEmpty() && topLeftTargetOn && (now - lastLockedNameCheckTime) >= 750L) {
+            if (ignoredCreatureNames.isNotEmpty() && (now - lastLockedNameCheckTime) >= 750L) {
                 lastLockedNameCheckTime = now
                 val hudName = readTopLeftTargetName(frame)
                 if (isCreatureNameIgnored(hudName)) {
@@ -3077,78 +3047,42 @@ class BestiaryEngine(
         if (now - lastAutoAtkTapTime < 220L) return
 
         // ---------------------------------------------------------------- PROCURA ALVO
-        // v128: Se o último clique de Auto Atk gerou "Não é possível chegar lá." (mob dentro de casa que nem travou mira!),
-        // coloca esse ponto em blacklist de 18s imediatamente e volta para a rota!
-        if (lastAutoAtkClickTime > 0L && (now - lastAutoAtkClickTime) <= 1600L && hasUnreachableToast(frame)) {
-            blacklistSpot(lastAutoAtkClickX, lastAutoAtkClickY, now + 18000L)
-            idleSwordBlockedUntil = now + 7000L
-            lastAutoAtkClickTime = 0L
-            if (routeOn) {
-                resumeRouteAfterCombat(now)
-                onStatusChanged("Auto Atk: alvo inacessível → seguindo rota")
-                handleWaypointStep(frame, now, cameraMoved)
-                return
-            }
-        }
-
-        // v128: Coleira de Corredor no Auto Atk!
-        // - Com Waypoints ligados, limita a busca a 3.1x2.6 tiles.
-        // - Se saiu > 3.2 tiles da rota OU > 1.5 tiles para fora da caixa [minX..maxX, minY..maxY] gravada,
-        //   só responde a mobs já colados (<= 1.65 tiles) e devolve o controle pros Waypoints voltarem pra rua!
-        var offRouteLeash = false
-        if (routeOn) {
-            val lc = lastValidCoord
-            if (lc != null && (now - lastValidCoordTime) < 15000L) {
-                var minRouteD = Float.MAX_VALUE
-                var rMinX = Float.MAX_VALUE
-                var rMaxX = -Float.MAX_VALUE
-                var rMinY = Float.MAX_VALUE
-                var rMaxY = -Float.MAX_VALUE
-                for (w in activeWaypoints) {
-                    if (w.isGlobalCoord && (w.wz == 0 || w.wz == lc.z)) {
-                        val d = hypot((w.wx - lc.x).toDouble(), (w.wy - lc.y).toDouble()).toFloat()
-                        if (d < minRouteD) minRouteD = d
-                        if (d <= 35f) {
-                            if (w.wx < rMinX) rMinX = w.wx
-                            if (w.wx > rMaxX) rMaxX = w.wx
-                            if (w.wy < rMinY) rMinY = w.wy
-                            if (w.wy > rMaxY) rMaxY = w.wy
-                        }
-                    }
-                }
-                val outsideBox = rMinX < Float.MAX_VALUE && (
-                    lc.x < rMinX - 1.5f || lc.x > rMaxX + 1.5f ||
-                        lc.y < rMinY - 1.5f || lc.y > rMaxY + 1.5f
-                    )
-                if ((minRouteD < Float.MAX_VALUE && minRouteD > 3.2f) || outsideBox) {
-                    offRouteLeash = true
-                }
-            }
-        }
-        val maxSearchTilesX = when {
-            offRouteLeash -> 1.7f
-            routeOn -> 3.1f
-            else -> 4.5f
-        }
-        val maxSearchTilesY = when {
-            offRouteLeash -> 1.6f
-            routeOn -> 2.6f
-            else -> 3.6f
-        }
-        // v130: Prioridade #0 para quem já está colado te atacando (<= 1.75 tiles), seguido de alvo na rota!
+        // v139: Com rota ligada, SÓ trava alvo se a criatura estiver ENCOSTADA (<= 1.65 tiles).
         val meleeAttacker = findNearestCreatureByHpBar(
             frame, charX, charY, tileSize,
             allowBlocked = false,
-            maxTilesX = 1.75f,
-            maxTilesY = 1.75f
+            maxTilesX = 1.65f,
+            maxTilesY = 1.65f
         )
+
+        if (routeOn) {
+            if (meleeAttacker != null) {
+                if (canTap(now)) {
+                    tapMap(now, meleeAttacker.x, meleeAttacker.y, jitter = 3f)
+                    lastAutoAtkTapTime = now
+                    lastAutoAtkClickX = meleeAttacker.x
+                    lastAutoAtkClickY = meleeAttacker.y
+                    lastAutoAtkClickTime = now
+                    lastAnyProgressTime = now
+                    bestAnyDist = meleeAttacker.dist
+                    noAnyTargetSince = 0L
+                    onStatusChanged("Auto Atk: travando alvo colado!")
+                }
+                return
+            }
+            // Sem criatura encostada: segue a rota direto sem clicar na espada nem pausar!
+            handleWaypointStep(frame, now, cameraMoved)
+            return
+        }
+
+        // Sem rota ligada: busca normal na tela toda
         val nearby = meleeAttacker ?: findNearestCreatureByHpBar(
             frame, charX, charY, tileSize,
-            allowBlocked = !routeOn,
-            maxTilesX = maxSearchTilesX,
-            maxTilesY = maxSearchTilesY
+            allowBlocked = true,
+            maxTilesX = 4.5f,
+            maxTilesY = 3.6f
         )
-        if (nearby != null && (meleeAttacker != null || !offRouteLeash || nearby.dist <= tileSize * 1.75f)) {
+        if (nearby != null) {
             if (canTap(now)) {
                 tapMap(now, nearby.x, nearby.y, jitter = 3f)
                 lastAutoAtkTapTime = now
@@ -3161,11 +3095,9 @@ class BestiaryEngine(
                 noAnyTargetSince = 0L
                 onStatusChanged("Auto Atk: travando alvo!")
             }
-            // Tem criatura na tela: nunca sai andando pela rota
             return
         }
 
-        // Logo depois de matar, espera um instante pelo próximo bicho antes de andar
         if (now - lastKillTime < postKillGraceMs) {
             onStatusChanged("Auto Atk: procurando próximo alvo...")
             return
@@ -3173,20 +3105,6 @@ class BestiaryEngine(
 
         if (noAnyTargetSince == 0L) noAnyTargetSince = now
 
-        // ---------------------------------------------------------------- SEM CRIATURA: ROTA
-        if (routeOn) {
-            // Espada só de vez em quando (cobre bicho cuja barra não foi detectada) para não travar o caminhar
-            if (!offRouteLeash && ignoredCreatureNames.isEmpty() && now >= idleSwordBlockedUntil && now - lastAutoAtkTapTime >= idleSwordIntervalWpMs && canTap(now)) {
-                if (tapAttackTargetButton(frame, now)) {
-                    lastAutoAtkTapTime = now
-                    return
-                }
-            }
-            handleWaypointStep(frame, now, cameraMoved)
-            return
-        }
-
-        // ---------------------------------------------------------------- SEM ROTA: espada puxa alvo próximo
         if (ignoredCreatureNames.isEmpty() && now >= idleSwordBlockedUntil && now - lastAutoAtkTapTime >= idleSwordIntervalMs && canTap(now)) {
             if (tapAttackTargetButton(frame, now)) {
                 lastAutoAtkTapTime = now
