@@ -491,4 +491,20 @@ class AetherBotRegressionTest {
         // Após 13s sem ver o Mapa (usuário fechou), volta a liberar
         assertFalse("Exclusão do Mapa deve expirar após 12s sem ver o Mapa!", engine.isPointCoveredByOpenMapa(600f, 150f, t0 + 13_000L))
     }
+
+    @Test
+    fun test24_detectChaseButtonStateHandlesDimmedRedAndGrayShades() {
+        val bmp = Bitmap.createBitmap(800, 360, Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(Color.rgb(34, 92, 34))
+        val cx = (800 * 0.916f).toInt()
+        val cy = (360 * 0.935f).toInt()
+        // Contorno preto + vermelho mais escuro (126, 78, 78) que falhava no filtro antigo (>=135, diff>=45)
+        for (y in (cy - 14)..(cy + 14)) {
+            for (x in (cx - 14)..(cx + 14)) {
+                val border = (y <= cy - 11 || y >= cy + 11 || x <= cx - 11 || x >= cx + 11)
+                bmp.setPixel(x, y, if (border) Color.rgb(18, 18, 18) else Color.rgb(126, 78, 78))
+            }
+        }
+        assertEquals("Vermelho escuro do bonequinho DEVE ser detectado como RED!", BestiaryEngine.ChaseState.RED, engine.detectChaseButtonState(bmp))
+    }
 }
