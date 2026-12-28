@@ -507,4 +507,25 @@ class AetherBotRegressionTest {
         }
         assertEquals("Vermelho escuro do bonequinho DEVE ser detectado como RED!", BestiaryEngine.ChaseState.RED, engine.detectChaseButtonState(bmp))
     }
+
+    // -------------------------------------------------------------------------
+    // 8. VELOCIDADE REAL (SEM ZIGUE-ZAGUE) & AVANÇO PÓS-COMBATE (v137)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun test25_aStarTurnPenaltyGroupsDiagonalIntoStraightRuns() {
+        val nav = RouteNavigator()
+        // Rota diagonal aberta de (100,400) até (105,405) — sem penalidade de curva, A* faz R,D,R,D (straight=1)
+        val step = nav.computeStep(100, 400, 0, 105, 405, 0, nowMs = 1000L)
+        assertNotNull(step)
+        assertTrue("Com penalidade de curva, A* deve agrupar reta >= 4 SQMs em vez de 1 SQM por vez!", step!!.straightSqms >= 4)
+    }
+
+    @Test
+    fun test26_continuousHoldHasMinimalTailGapForFastWalking() {
+        val nav = RouteNavigator()
+        val plan = nav.computeContinuousHold(straightSqms = 6, hurActive = true, autoAtkEnabled = true, sameCoordHits = 0)
+        assertTrue("Hold contínuo de 6 SQMs deve ser longo (>= 450ms)!", plan.holdMs >= 450L)
+        assertTrue("Pausa pós-hold em reta deve ser mínima (<= 25ms)!", (plan.waitMs - plan.holdMs) <= 25L)
+    }
 }
