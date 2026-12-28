@@ -528,4 +528,34 @@ class AetherBotRegressionTest {
         assertTrue("Hold contínuo de 6 SQMs deve ser longo (>= 450ms)!", plan.holdMs >= 450L)
         assertTrue("Pausa pós-hold em reta deve ser mínima (<= 25ms)!", (plan.waitMs - plan.holdMs) <= 25L)
     }
+
+    // -------------------------------------------------------------------------
+    // 9. POÇÃO DE MANA COM HUD MINIMIZADO AO LADO + RETA SEM ESCADINHA (v138)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun test27_minimizedHudNextToVitalsDoesNotBlockManaPotion() {
+        // HUD minimizado logo à direita da barra de HP/MP (x = 0.23w..0.52w) NÃO pode bloquear leitura!
+        engine.updateHudBounds(left = 184f, top = 8f, right = 416f, bottom = 30f) // em 800x360: left=0.23w
+        assertFalse("HUD minimizado ao lado do HP/MP (0.23w) NÃO deve bloquear Poção de Mana!", engine.isHudCoveringVitals(800, 360))
+        // Mas se arrastar o HUD bem por cima da barra (x = 0.12w..0.40w), aí sim avisa
+        engine.updateHudBounds(left = 96f, top = 8f, right = 320f, bottom = 30f)
+        assertTrue("HUD em cima do HP/MP (0.12w) DEVE ser detectado!", engine.isHudCoveringVitals(800, 360))
+    }
+
+    @Test
+    fun test28_aStarGroupsStraightRunEvenWithBresenhamDiagonalBreadcrumbs() {
+        val nav = RouteNavigator()
+        // Rota levemente diagonal (125,421) -> (116,422) que antes gerava escadinha (straightSqms = 1)!
+        nav.loadRouteBreadcrumbs(
+            listOf(
+                RouteNavigator.GridTile(125, 421, 0),
+                RouteNavigator.GridTile(116, 422, 0)
+            )
+        )
+        val step = nav.computeStep(125, 421, 0, 116, 422, 0, nowMs = 1000L)
+        assertNotNull(step)
+        assertEquals("Deve ir para esquerda (L)", "L", step!!.dir)
+        assertTrue("Reta longa com desnível de 1 SQM deve agrupar >= 5 SQMs (e nunca L x1)!", step.straightSqms >= 5)
+    }
 }
