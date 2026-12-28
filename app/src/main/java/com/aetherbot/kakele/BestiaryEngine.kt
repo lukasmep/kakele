@@ -739,6 +739,7 @@ class BestiaryEngine(
     private var routeValidated = false
     private var routeVisitedCount = 0
     private var routeCleanLap = true
+    val routeNavigator = RouteNavigator()
     private var emaMsPerSqm = 135f
     private var lastStrideHoldMs = 0L
     private var lastStrideCoordX = Int.MIN_VALUE
@@ -1232,6 +1233,9 @@ class BestiaryEngine(
     fun loadMinimapWaypoints(wps: List<MinimapWaypoint>) {
         activeWaypoints.clear()
         activeWaypoints.addAll(wps)
+        routeNavigator.loadRouteBreadcrumbs(
+            wps.filter { it.isGlobalCoord }.map { RouteNavigator.GridTile(it.wx.toInt(), it.wy.toInt(), it.wz) }
+        )
         currentWpIndex = 0
         prevWpIndex = -1
         nextWpReadyTime = 0L
@@ -1269,6 +1273,9 @@ class BestiaryEngine(
         routeCleanLap = true
         emaMsPerSqm = 105f
         lastStrideHoldMs = 0L
+        if (enabled) {
+            routeNavigator.resetTelemetry(wpStartedAt)
+        }
         lastStrideCoordX = Int.MIN_VALUE
         lastStrideCoordY = Int.MIN_VALUE
         lastStrideTime = 0L
@@ -4060,12 +4067,16 @@ class BestiaryEngine(
 
         // v112: Auto-calibragem de velocidade para personagens rápidos (lvl 500+ / Hur):
         // mede também passadas curtas (>= 80ms) e permite emaMsPerSqm descer até 48ms/SQM para nunca pular 2 tiles num passo de 1 SQM!
-        if (lastStrideHoldMs >= 80L && (now - lastStrideTime) < 3000L && lastStrideCoordX != Int.MIN_VALUE) {
+        // v133: Registra cada SQM realmente pisado como chão seguro e calibra velocidade (Hur ON vs OFF)!
+        routeNavigator.markWalkable(cur.x, cur.y, cur.z)
+        val hurCurrentlyActive = isAutoHurEnabled && lastHurCastTime > 0L && (now - lastHurCastTime) < hurDurationMs
+        if (lastStrideHoldMs >= 75L && (now - lastStrideTime) < 3000L && lastStrideCoordX != Int.MIN_VALUE) {
             val moved = if (lastStrideHorizontal) abs(cur.x - lastStrideCoordX) else abs(cur.y - lastStrideCoordY)
             val drift = if (lastStrideHorizontal) abs(cur.y - lastStrideCoordY) else abs(cur.x - lastStrideCoordX)
-            if (moved >= 2 && drift == 0) {
-                val sample = (lastStrideHoldMs.toFloat() / moved.toFloat()).coerceIn(48f, 260f)
+            if (moved in 1..16 && drift == 0) {
+                val sample = (lastStrideHoldMs.toFloat() / moved.toFloat()).coerceIn(45f, 260f)
                 emaMsPerSqm = emaMsPerSqm * 0.65f + sample * 0.35f
+                routeNavigator.recordStrideSample(lastStrideHoldMs, moved, hurCurrentlyActive)
             }
             lastStrideHoldMs = 0L
         }
@@ -4355,199 +4366,120 @@ class BestiaryEngine(
             return
         }
 
-        // v115: Rastreamento de linha diagonal (Bresenham):
-        // Em trechos onde dx != 0 e dy != 0, escolhe o eixo (X ou Y) cujo próximo passo fica mais perto
-        // da linha central entre o waypoint anterior e o atual — fazendo ida e volta pisarem nos mesmos SQMs!
-        val preferHorizontal = if (abs(dx) < 0.5f) {
-            false
-        } else if (abs(dy) < 0.5f) {
-            true
-        } else {
-            var bresenhamChoice: Boolean? = null
-            val refPrevIdx = if (prevWpIndex in activeWaypoints.indices && prevWpIndex != idx) {
-                prevWpIndex
-            } else {
-                val pStep = stepIndex(idx, -wpDirection)
-                if (pStep.first in activeWaypoints.indices && pStep.first != idx) pStep.first else -1
-            }
-            if (refPrevIdx >= 0) {
-                val pWp = activeWaypoints[refPrevIdx]
-                if (pWp.wz == wp.wz) {
-                    val sx = wp.wx - pWp.wx
-                    val sy = wp.wy - pWp.wy
-                    if (abs(sx) >= 1.0f && abs(sy) >= 1.0f) {
-                        val stepX = if (dx > 0f) 1.0f else -1.0f
-                        val stepY = if (dy > 0f) 1.0f else -1.0f
-                        val errH = abs((cur.x.toFloat() + stepX - pWp.wx) * sy - (cur.y.toFloat() - pWp.wy) * sx)
-                        val errV = abs((cur.x.toFloat() - pWp.wx) * sy - (cur.y.toFloat() + stepY - pWp.wy) * sx)
-                        if (errH < errV - 0.05f) {
-                            bresenhamChoice = true
-                        } else if (errV < errH - 0.05f) {
-                            bresenhamChoice = false
-                        }
+        // v133: Se ficou preso no mesmo tile (>= 2 tentativas E >= 900ms), aprende o tile tentado como OBSTÁCULO
+        // para o A* desviar imediatamente mantendo o personagem dentro da trilha gravada!
+        if (sameCoordHits >= 2 && stuckOnTileMs >= 900L && lastSentPadDir.isNotEmpty() &&
+            lastSentPadX == cur.x && lastSentPadY == cur.y && lastSentPadZ == cur.z
+        ) {
+            routeNavigator.markBlockedInDir(cur.x, cur.y, cur.z, lastSentPadDir, now, ttlMs = 20_000L)
+        }
+
+        // 1) Calcula rota ótima na Trilha SQM-a-SQM usando A* em memória
+        val aStarStep = routeNavigator.computeStep(
+            curX = cur.x,
+            curY = cur.y,
+            curZ = cur.z,
+            targetX = wp.wx.toInt(),
+            targetY = wp.wy.toInt(),
+            targetZ = wp.wz,
+            nowMs = now
+        )
+
+        val dir: String
+        val goHorizontal: Boolean
+        val straightRunSqms: Int
+        val devFromTrail: Int
+        val navNote: String
+
+        if (aStarStep != null) {
+            dir = aStarStep.dir
+            goHorizontal = (dir == "L" || dir == "R")
+            // Olhar à frente além do WP atual se os próximos WPs continuam na MESMA reta limpa!
+            var lookaheadSqms = aStarStep.straightSqms
+            if (aStarStep.straightSqms == aStarStep.pathLen && n > 1) {
+                var scanIdx = idx
+                var scanDir = wpDirection
+                var lastWp = wp
+                val moveSign = if (dir == "R" || dir == "D") 1f else -1f
+                var stepsAhead = 0
+                while (stepsAhead < 16) {
+                    val nxt = stepIndex(scanIdx, scanDir)
+                    if (nxt.first == scanIdx || nxt.second != scanDir) break
+                    val nWp = activeWaypoints[nxt.first]
+                    if (nWp.wz != lastWp.wz) break
+                    val sDx = nWp.wx - lastWp.wx
+                    val sDy = nWp.wy - lastWp.wy
+                    val continuesStraight = if (goHorizontal) {
+                        abs(sDy) <= 0.5f && (sDx * moveSign) > 0.5f
+                    } else {
+                        abs(sDx) <= 0.5f && (sDy * moveSign) > 0.5f
                     }
+                    if (!continuesStraight) break
+                    val extra = if (goHorizontal) abs(nWp.wx - lastWp.wx).toInt() else abs(nWp.wy - lastWp.wy).toInt()
+                    lookaheadSqms += extra
+                    lastWp = nWp
+                    scanIdx = nxt.first
+                    stepsAhead++
                 }
             }
-            bresenhamChoice ?: when {
+            straightRunSqms = lookaheadSqms.coerceAtLeast(1)
+            devFromTrail = aStarStep.devFromTrail
+            navNote = if (aStarStep.onTrail) "A*trilha" else "A*retorno"
+        } else {
+            val preferHorizontal = when {
                 abs(dx) > abs(dy) -> true
                 abs(dy) > abs(dx) -> false
                 else -> !lastMoveAxisHorizontal
             }
-        }
-
-        // v128: Desvio inteligente guiado pelo CORREDOR DA ROTA GRAVADA!
-        // Impede deslizar vários tiles parede abaixo para fora da rota (ex.: descendo para o chiqueirinho)!
-        val useSecondaryAxis = (sameCoordHits >= 3 && stuckOnTileMs >= 1400L)
-        if (useSecondaryAxis) {
-            wpDetourCount++
-            // Se já fez 2 desvios laterais sem diminuir a distância até o WP, pula logo pro próximo WP alcançável!
-            if (wpDetourCount > 2 && n > 1) {
-                routeCleanLap = false
-                sameCoordHits = 0
-                sameTileSince = now
-                wpDetourCount = 0
-                advanceWaypoint(now)
-                onStatusChanged("Parede no WP ${idx + 1}/$n → WP ${currentWpIndex + 1} (${dirTag()})")
-                nextWpReadyTime = now + 110L
-                return
-            }
-        }
-        val goHorizontal = if (useSecondaryAxis) !preferHorizontal else preferHorizontal
-        // v130: NUNCA inverte o desvio para FORA da caixa da rota gravada (impede descer para o Chiqueiro!)
-        val flipSecondary = false
-
-        // Calcula os limites [minX..maxX, minY..maxY] da rota gravada nesta região (<= 35 tiles)
-        var routeMinX = cur.x.toFloat()
-        var routeMaxX = cur.x.toFloat()
-        var routeMinY = cur.y.toFloat()
-        var routeMaxY = cur.y.toFloat()
-        var hasRouteBox = false
-        for (rw in activeWaypoints) {
-            if (rw.isGlobalCoord && (rw.wz == 0 || rw.wz == cur.z)) {
-                if (abs(rw.wx - cur.x) <= 35f && abs(rw.wy - cur.y) <= 35f) {
-                    if (!hasRouteBox) {
-                        routeMinX = rw.wx; routeMaxX = rw.wx
-                        routeMinY = rw.wy; routeMaxY = rw.wy
-                        hasRouteBox = true
-                    } else {
-                        if (rw.wx < routeMinX) routeMinX = rw.wx
-                        if (rw.wx > routeMaxX) routeMaxX = rw.wx
-                        if (rw.wy < routeMinY) routeMinY = rw.wy
-                        if (rw.wy > routeMaxY) routeMaxY = rw.wy
-                    }
+            val useSecondaryAxis = (sameCoordHits >= 3 && stuckOnTileMs >= 1400L)
+            if (useSecondaryAxis) {
+                wpDetourCount++
+                if (wpDetourCount > 2 && n > 1) {
+                    routeCleanLap = false
+                    sameCoordHits = 0
+                    sameTileSince = now
+                    wpDetourCount = 0
+                    advanceWaypoint(now)
+                    onStatusChanged("Parede no WP ${idx + 1}/$n → WP ${currentWpIndex + 1} (${dirTag()})")
+                    nextWpReadyTime = now + 100L
+                    return
                 }
             }
-        }
-
-        val dir = if (goHorizontal) {
-            val baseRight = if (useSecondaryAxis && hasRouteBox) {
-                val outR = (cur.x + 1f - routeMaxX).coerceAtLeast(0f) + (routeMinX - (cur.x + 1f)).coerceAtLeast(0f)
-                val outL = (cur.x - 1f - routeMaxX).coerceAtLeast(0f) + (routeMinX - (cur.x - 1f)).coerceAtLeast(0f)
-                when {
-                    outR < outL -> true
-                    outL < outR -> false
-                    abs(dx) >= 0.5f -> dx > 0f
-                    else -> (routeMaxX - cur.x) >= (cur.x - routeMinX)
-                }
-            } else if (abs(dx) >= 0.5f) {
-                dx > 0f
+            goHorizontal = if (useSecondaryAxis) !preferHorizontal else preferHorizontal
+            dir = if (goHorizontal) {
+                if (dx >= 0f) "R" else "L"
             } else {
-                sameCoordHits % 2 == 0
+                if (dy >= 0f) "D" else "U"
             }
-            val finalRight = if (flipSecondary) !baseRight else baseRight
-            if (finalRight) "R" else "L"
-        } else {
-            val baseDown = if (useSecondaryAxis && hasRouteBox) {
-                // Sempre desvia PARA DENTRO da rota gravada (ex.: em (135,422) com rota em Y<=421, escolhe "U", NUNCA "D"!)
-                val outD = (cur.y + 1f - routeMaxY).coerceAtLeast(0f) + (routeMinY - (cur.y + 1f)).coerceAtLeast(0f)
-                val outU = (cur.y - 1f - routeMaxY).coerceAtLeast(0f) + (routeMinY - (cur.y - 1f)).coerceAtLeast(0f)
-                when {
-                    outU < outD -> false
-                    outD < outU -> true
-                    abs(dy) >= 0.5f -> dy > 0f
-                    else -> (routeMaxY - cur.y) > (cur.y - routeMinY)
-                }
-            } else if (abs(dy) >= 0.5f) {
-                dy > 0f
-            } else {
-                sameCoordHits % 2 == 0
-            }
-            val finalDown = if (flipSecondary) !baseDown else baseDown
-            if (finalDown) "D" else "U"
+            straightRunSqms = if (useSecondaryAxis) 1 else (if (goHorizontal) abs(dx).toInt() else abs(dy).toInt()).coerceAtLeast(1)
+            devFromTrail = routeNavigator.distanceToTrail(cur.x, cur.y, cur.z)
+            navNote = if (useSecondaryAxis) "desvio" else "direto"
         }
 
         val pt = getTouchpadTarget(dir, frame.width, frame.height)
-        val axisDist = if (goHorizontal) abs(dx) else abs(dy)
-        val isDiagonalTarget = (abs(dx) >= 1.0f && abs(dy) >= 1.0f)
+        val holdPlan = routeNavigator.computeContinuousHold(
+            straightSqms = straightRunSqms,
+            hurActive = hurCurrentlyActive,
+            autoAtkEnabled = isAutoAtkEnabled,
+            sameCoordHits = sameCoordHits
+        )
+        val holdMs = holdPlan.holdMs
+        val waitMs = holdPlan.waitMs
 
-        // Olhar à frente apenas em retas puras (em diagonais NUNCA faz sprint longo em 1 eixo para não cortar sobre árvores!)
-        var effectiveDist = axisDist
-        if (!useSecondaryAxis && !isDiagonalTarget && n > 1) {
-            var scanIdx = idx
-            var scanDir = wpDirection
-            var lastWp = wp
-            val moveSign = if (goHorizontal) (if (dx > 0f) 1f else -1f) else (if (dy > 0f) 1f else -1f)
-            var stepsAhead = 0
-            while (stepsAhead < 30) {
-                val nxt = stepIndex(scanIdx, scanDir)
-                if (nxt.first == scanIdx || nxt.second != scanDir) break
-                val nWp = activeWaypoints[nxt.first]
-                if (nWp.wz != lastWp.wz) break
-                val sDx = nWp.wx - lastWp.wx
-                val sDy = nWp.wy - lastWp.wy
-                val continuesStraight = if (goHorizontal) {
-                    abs(sDy) <= 0.5f && (sDx * moveSign) > 0.5f
-                } else {
-                    abs(sDx) <= 0.5f && (sDy * moveSign) > 0.5f
-                }
-                if (!continuesStraight) break
-                effectiveDist = if (goHorizontal) abs(nWp.wx - cur.x.toFloat()) else abs(nWp.wy - cur.y.toFloat())
-                lastWp = nWp
-                scanIdx = nxt.first
-                stepsAhead++
-            }
-        }
+        // Registra telemetria de rota (CSV) + dados do passo para auto-calibração
+        routeNavigator.recordTelemetry(
+            nowMs = now,
+            x = cur.x,
+            y = cur.y,
+            z = cur.z,
+            wpIdx = idx + 1,
+            dir = dir,
+            holdMs = holdMs,
+            msPerSqm = holdPlan.activeMsPerSqm,
+            devFromTrail = devFromTrail,
+            note = "$navNote(r$straightRunSqms)"
+        )
 
-        if (useSecondaryAxis) {
-            routeCleanLap = false
-        }
-
-        // v116: Passo ágil e preciso:
-        // - Diagonal rasa (ex.: |dx| >= 3 e |dy| <= 1): libera passada de 2 SQMs no eixo longo
-        // - Diagonal 45° / 1 SQM: passo firme de 1 SQM + espera equilibrada (115-135ms) para fluidez sem atraso!
-        val otherAxisDist = if (goHorizontal) abs(dy) else abs(dx)
-        val isShallowDiag = isDiagonalTarget && axisDist >= 3.0f && otherAxisDist <= 1.5f
-        // v117: Passo de 1 SQM firme (92-118ms) + reforço imediato (+24ms) se ficar parado no mesmo tile,
-        // eliminando as pausas de 1-2s antes de virar nas pontas (ex.: 118->119 e 101->100)!
-        val sameTileBoostMs = if (!useSecondaryAxis && sameCoordHits in 1..2) 24L else 0L
-        val maxSprintMs = if (isAutoAtkEnabled) 640L else 820L
-        val holdMs = if (useSecondaryAxis) {
-            110L
-        } else if (isShallowDiag) {
-            (emaMsPerSqm * 0.95f).toLong().coerceIn(105L, 155L)
-        } else if (isDiagonalTarget) {
-            ((emaMsPerSqm * 0.85f).toLong().coerceIn(92L, 118L) + sameTileBoostMs).coerceAtMost(142L)
-        } else when {
-            effectiveDist >= 3.0f -> {
-                val targetSqms = (effectiveDist - 1.0f).coerceIn(1.5f, 4.5f)
-                (targetSqms * emaMsPerSqm * 0.85f).toLong().coerceIn(155L, maxSprintMs)
-            }
-            effectiveDist >= 1.5f -> {
-                (emaMsPerSqm * 1.00f).toLong().coerceIn(108L, 160L)
-            }
-            else -> {
-                ((emaMsPerSqm * 0.85f).toLong().coerceIn(92L, 118L) + sameTileBoostMs).coerceAtMost(142L)
-            }
-        }
-        val waitMs = if (useSecondaryAxis) {
-            holdMs + 145L
-        } else when {
-            effectiveDist >= 3.0f -> holdMs + 115L
-            effectiveDist >= 1.5f -> holdMs + 125L
-            else -> holdMs + 135L
-        }
-
-        // Registra o passo atual para auto-calibragem de velocidade (ms/SQM) e verificação do eixo do D-Pad
         lastMoveAxisHorizontal = goHorizontal
         lastSentPadDir = dir
         lastSentPadX = cur.x
@@ -4555,7 +4487,7 @@ class BestiaryEngine(
         lastSentPadZ = cur.z
         lastSentPadTime = now
 
-        if (!useSecondaryAxis && holdMs >= 80L) {
+        if (holdMs >= 75L) {
             lastStrideHoldMs = holdMs
             lastStrideCoordX = cur.x
             lastStrideCoordY = cur.y
@@ -4564,17 +4496,13 @@ class BestiaryEngine(
         } else {
             lastStrideHoldMs = 0L
         }
-        if (useSecondaryAxis) {
-            sameCoordHits = 0
-            sameTileSince = now
-        }
 
         onTap(pt.x, pt.y, holdMs)
         lastTapTime = now
         nextWpReadyTime = now + waitMs
         val distStr = (Math.round(dist * 10f) / 10f).toString()
-        val modeTag = if (routeValidated) "⚡" else "1ª"
-        onStatusChanged("$modeTag WP ${idx + 1}/$n (${dirTag()}) pad $dir (${cur.x},${cur.y})→(${wp.wx.toInt()},${wp.wy.toInt()}) d$distStr")
+        val sqmSec = String.format(java.util.Locale.US, "%.1f", 1000f / holdPlan.activeMsPerSqm.coerceAtLeast(45f))
+        onStatusChanged("⚡ WP ${idx + 1}/$n $dir x$straightRunSqms (${cur.x},${cur.y}) d$distStr | ${sqmSec}sq/s")
     }
 
     private fun handleWaypointStep(frame: Bitmap, now: Long, cameraMoved: Boolean) {
