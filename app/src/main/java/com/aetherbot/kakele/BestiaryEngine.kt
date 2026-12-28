@@ -31,6 +31,7 @@ class BestiaryEngine(
 ) {
 
     enum class State { IDLE, HUNTING, PATROL }
+    enum class ChaseState { RED, BLUE, GRAY, HIDDEN }
 
     private data class PigTarget(
         val x: Float,
@@ -179,7 +180,7 @@ class BestiaryEngine(
     // Controle do Auto-Hur (espera até faltar ~1s para renovar, nunca spamma)
     private var lastHurCastTime = 0L
     private var lastHurUiText = ""
-    private val hurDurationMs = 24000L
+    var hurDurationMs = 24000L
 
     // Controle do Auto-AtkS (mesma lógica segura sem spam)
     private var lastAtkSCastTime = 0L
@@ -292,6 +293,13 @@ class BestiaryEngine(
     // v94: integração das magias da aba Magia (inclui gatilho por quantidade de mobs)
     var hasMobSpellEnabled: Boolean = false
     var onProcessCustomSpells: ((frame: Bitmap, now: Long, monsterCount: Int) -> Boolean)? = null
+
+    // v128: Retorna TRUE se o Hur (Aceleração) está ligado, calibrado e na hora de renovar!
+    fun isHurDue(now: Long): Boolean {
+        if (!isAutoHurEnabled) return false
+        if (hurButton.x <= 0f || hurButton.y <= 0f) return false
+        return lastHurCastTime == 0L || (now - lastHurCastTime) >= hurDurationMs
+    }
 
     // v124: Retorna TRUE se algum buff do Combo Ataque já está vencido/aguardando renovação
     fun isComboBuffDue(now: Long): Boolean {
@@ -439,6 +447,9 @@ class BestiaryEngine(
     private var lastApproachWalkTime = 0L
     private var noAnyTargetSince = 0L
     private var idleSwordBlockedUntil = 0L
+    private var lastAutoAtkClickX = 0f
+    private var lastAutoAtkClickY = 0f
+    private var lastAutoAtkClickTime = 0L
 
     // v126: Lista de criaturas ignoradas pelo nome no Auto Ataque (ex.: "Porco, Pombo") via Google ML Kit OCR
     @Volatile
@@ -601,6 +612,7 @@ class BestiaryEngine(
     private var lastDpadCoordY = Int.MIN_VALUE
     private var sameCoordHits = 0
     private var sameTileSince: Long = 0L
+    private var wpDetourCount = 0
     private var ocrMissStreak = 0
     private var routeValidated = false
     private var routeVisitedCount = 0
@@ -2337,14 +2349,16 @@ class BestiaryEngine(
             lastPatrolVecX = 0f; lastPatrolVecY = 0f
         }
 
-        val chaseOn = if (chaseButton.x > 0f && chaseButton.y > 0f) isChaseModeActive(frame) else true
         val allPigs = findAllPigs(frame, charX, charY, tileSize)
         val lockedPig = allPigs.firstOrNull { it.isLocked }
 
-        // 1) Garante Modo Perseguir ligado sem ficar travando o ataque
-        if (!chaseOn && allPigs.isNotEmpty() && now - lastChaseTapTime >= 2200L && canTap(now)) {
+        // 1) v129: Só ativa Perseguir (Vermelho) quando há alvo selecionado e o bonequinho aparece em Cinza/Azul!
+        val chaseStatePig = if (lockedPig != null) detectChaseButtonState(frame) else ChaseState.HIDDEN
+        if (lockedPig != null && (chaseStatePig == ChaseState.GRAY || chaseStatePig == ChaseState.BLUE) &&
+            now - lastChaseTapTime >= 950L && canTap(now)
+        ) {
             tapChaseButton(frame, now)
-            onStatusChanged("Ligando Perseguir...")
+            onStatusChanged("Ativando Perseguir (Vermelho)...")
             return
         }
 
@@ -2705,9 +2719,8 @@ class BestiaryEngine(
     ) {
         ignoredSpots.removeAll { it.untilMs <= now }
 
-        val hasChaseCalibrated = chaseButton.x > 0f && chaseButton.y > 0f
-        val chaseOn = if (hasChaseCalibrated) isChaseModeActive(frame) else false
         val lockedTarget = findAnyLockedTarget(frame, charX, charY, tileSize)
+        val chaseState = if (lockedTarget != null) detectChaseButtonState(frame) else ChaseState.HIDDEN
         val routeOn = isWaypointsEnabled && activeWaypoints.isNotEmpty()
 
         // ---------------------------------------------------------------- COMBATE
@@ -2751,6 +2764,18 @@ class BestiaryEngine(
                 }
             }
 
+            // 0.8) v129: Com alvo selecionado, o bonequinho de Perseguir aparece no canto inferior direito!
+            // Se estiver CINZA (parado) ou AZUL (follow), dá 1 toque para passar ao VERMELHO (perseguir monstros).
+            // Se já estiver VERMELHO ou oculto (HIDDEN), NUNCA clica nele!
+            if ((chaseState == ChaseState.GRAY || chaseState == ChaseState.BLUE) &&
+                now - lastChaseTapTime >= 950L && canTap(now)
+            ) {
+                tapChaseButton(frame, now)
+                val fromTxt = if (chaseState == ChaseState.BLUE) "Azul→Vermelho" else "Cinza→Vermelho"
+                onStatusChanged("Auto Atk: ativando Perseguir ($fromTxt)...")
+                return
+            }
+
             // 1) Se já está colado (melee), fica atacando e atualiza progresso
             if (lockedTarget.dist <= tileSize * 1.65f) {
                 lastAnyProgressTime = now
@@ -2787,19 +2812,14 @@ class BestiaryEngine(
                 bestAnyDist = lockedTarget.dist
             }
 
-            // 2) Se Perseguir está calibrado e desligado, liga Perseguir primeiro
-            if (hasChaseCalibrated && !chaseOn && now - lastChaseTapTime >= 2200L && canTap(now)) {
-                tapChaseButton(frame, now)
-                onStatusChanged("Auto Atk: ligando Perseguir...")
-                return
-            }
-
             val behindFence = hasFenceBetween(frame, charX, charY, lockedTarget.x, lockedTarget.y, tileSize)
             val isVeryFar = lockedTarget.dist > tileSize * 3.4f
             val unreachableBanner = lockedTarget.dist > tileSize * 1.75f && hasUnreachableToast(frame)
 
-            // 3) Se o boneco não está chegando perto após 750ms (e não há parede/água/toast), anda até o lado dele
-            if (!behindFence && !isVeryFar && !unreachableBanner && now - lastAnyProgressTime >= 750L && now - lastApproachWalkTime >= 900L && canTap(now)) {
+            // 3) v129: Se o bonequinho VERMELHO já está ativo, espera 1550ms antes de clicar no chão
+            // (clicar no chão cedo demais faz o próprio Kakele cancelar "Seguir alvo"!)
+            val walkWaitMs = if (chaseState == ChaseState.RED) 1550L else 850L
+            if (!behindFence && !isVeryFar && !unreachableBanner && now - lastAnyProgressTime >= walkWaitMs && now - lastApproachWalkTime >= 1100L && canTap(now)) {
                 val walkPt = findAdjacentWalkTile(frame, charX, charY, lockedTarget.x, lockedTarget.y, tileSize)
                 if (walkPt != null) {
                     tapMap(now, walkPt.x, walkPt.y, jitter = 3f)
@@ -2867,40 +2887,63 @@ class BestiaryEngine(
 
         if (now - lastAutoAtkTapTime < 350L) return
 
-        if (hasChaseCalibrated && !chaseOn && now - lastChaseTapTime >= 2200L && canTap(now)) {
-            tapChaseButton(frame, now)
-            onStatusChanged("Auto Atk: ligando Perseguir...")
-            return
+        // ---------------------------------------------------------------- PROCURA ALVO
+        // v128: Se o último clique de Auto Atk gerou "Não é possível chegar lá." (mob dentro de casa que nem travou mira!),
+        // coloca esse ponto em blacklist de 18s imediatamente e volta para a rota!
+        if (lastAutoAtkClickTime > 0L && (now - lastAutoAtkClickTime) <= 1600L && hasUnreachableToast(frame)) {
+            blacklistSpot(lastAutoAtkClickX, lastAutoAtkClickY, now + 18000L)
+            idleSwordBlockedUntil = now + 7000L
+            lastAutoAtkClickTime = 0L
+            if (routeOn) {
+                resumeRouteAfterCombat(now)
+                onStatusChanged("Auto Atk: alvo inacessível → seguindo rota")
+                handleWaypointStep(frame, now, cameraMoved)
+                return
+            }
         }
 
-        // ---------------------------------------------------------------- PROCURA ALVO
-        // v124: Coleira de Rota no Auto Atk!
-        // - Com Waypoints ligados, limita o raio de busca para 3.3x2.8 tiles (evita sair puxando mob longe da trilha!)
-        // - Se já se afastou > 4.5 tiles da rota gravada, só ataca mobs colados (<= 1.95 tiles) e volta pra rota!
+        // v128: Coleira de Corredor no Auto Atk!
+        // - Com Waypoints ligados, limita a busca a 3.1x2.6 tiles.
+        // - Se saiu > 3.2 tiles da rota OU > 1.5 tiles para fora da caixa [minX..maxX, minY..maxY] gravada,
+        //   só responde a mobs já colados (<= 1.65 tiles) e devolve o controle pros Waypoints voltarem pra rua!
         var offRouteLeash = false
         if (routeOn) {
             val lc = lastValidCoord
             if (lc != null && (now - lastValidCoordTime) < 15000L) {
                 var minRouteD = Float.MAX_VALUE
+                var rMinX = Float.MAX_VALUE
+                var rMaxX = -Float.MAX_VALUE
+                var rMinY = Float.MAX_VALUE
+                var rMaxY = -Float.MAX_VALUE
                 for (w in activeWaypoints) {
                     if (w.isGlobalCoord && (w.wz == 0 || w.wz == lc.z)) {
                         val d = hypot((w.wx - lc.x).toDouble(), (w.wy - lc.y).toDouble()).toFloat()
                         if (d < minRouteD) minRouteD = d
+                        if (d <= 35f) {
+                            if (w.wx < rMinX) rMinX = w.wx
+                            if (w.wx > rMaxX) rMaxX = w.wx
+                            if (w.wy < rMinY) rMinY = w.wy
+                            if (w.wy > rMaxY) rMaxY = w.wy
+                        }
                     }
                 }
-                if (minRouteD < Float.MAX_VALUE && minRouteD > 4.5f) {
+                val outsideBox = rMinX < Float.MAX_VALUE && (
+                    lc.x < rMinX - 1.5f || lc.x > rMaxX + 1.5f ||
+                        lc.y < rMinY - 1.5f || lc.y > rMaxY + 1.5f
+                    )
+                if ((minRouteD < Float.MAX_VALUE && minRouteD > 3.2f) || outsideBox) {
                     offRouteLeash = true
                 }
             }
         }
         val maxSearchTilesX = when {
-            offRouteLeash -> 1.9f
-            routeOn -> 3.3f
+            offRouteLeash -> 1.7f
+            routeOn -> 3.1f
             else -> 4.5f
         }
         val maxSearchTilesY = when {
-            offRouteLeash -> 1.8f
-            routeOn -> 2.8f
+            offRouteLeash -> 1.6f
+            routeOn -> 2.6f
             else -> 3.6f
         }
         val nearby = findNearestCreatureByHpBar(
@@ -2909,10 +2952,13 @@ class BestiaryEngine(
             maxTilesX = maxSearchTilesX,
             maxTilesY = maxSearchTilesY
         )
-        if (nearby != null && (!offRouteLeash || nearby.dist <= tileSize * 1.95f)) {
+        if (nearby != null && (!offRouteLeash || nearby.dist <= tileSize * 1.65f)) {
             if (canTap(now)) {
                 tapMap(now, nearby.x, nearby.y, jitter = 3f)
                 lastAutoAtkTapTime = now
+                lastAutoAtkClickX = nearby.x
+                lastAutoAtkClickY = nearby.y
+                lastAutoAtkClickTime = now
                 lastAnyProgressTime = now
                 lastApproachWalkTime = 0L
                 bestAnyDist = nearby.dist
@@ -3488,6 +3534,7 @@ class BestiaryEngine(
         wpBestDistTiles = Float.MAX_VALUE
         sameCoordHits = 0
         sameTileSince = now
+        wpDetourCount = 0
         lastDpadCoordX = Int.MIN_VALUE
         lastDpadCoordY = Int.MIN_VALUE
         ocrMissStreak = 0
@@ -3928,6 +3975,7 @@ class BestiaryEngine(
             wpBestDistTiles = dist
             wpStartedAt = now
             wpStuckFrames = 0
+            wpDetourCount = 0
         } else {
             wpStuckFrames++
         }
@@ -4042,6 +4090,7 @@ class BestiaryEngine(
             routeCleanLap = false
             sameCoordHits = 0
             sameTileSince = now
+            wpDetourCount = 0
             advanceWaypoint(now)
             onStatusChanged("WP ${idx + 1}/$n bloqueado → WP ${currentWpIndex + 1} (${dirTag()})")
             nextWpReadyTime = now + 110L
@@ -4088,18 +4137,82 @@ class BestiaryEngine(
             }
         }
 
-        // v115: Só aciona desvio perpendicular quando REALMENTE preso no mesmo tile (>= 3 tentativas E >= 1.4s parado!)
+        // v128: Desvio inteligente guiado pelo CORREDOR DA ROTA GRAVADA!
+        // Impede deslizar vários tiles parede abaixo para fora da rota (ex.: descendo para o chiqueirinho)!
         val useSecondaryAxis = (sameCoordHits >= 3 && stuckOnTileMs >= 1400L)
+        if (useSecondaryAxis) {
+            wpDetourCount++
+            // Se já fez 2 desvios laterais sem diminuir a distância até o WP, pula logo pro próximo WP alcançável!
+            if (wpDetourCount > 2 && n > 1) {
+                routeCleanLap = false
+                sameCoordHits = 0
+                sameTileSince = now
+                wpDetourCount = 0
+                advanceWaypoint(now)
+                onStatusChanged("Parede no WP ${idx + 1}/$n → WP ${currentWpIndex + 1} (${dirTag()})")
+                nextWpReadyTime = now + 110L
+                return
+            }
+        }
         val goHorizontal = if (useSecondaryAxis) !preferHorizontal else preferHorizontal
-        // Na 5ª tentativa presa (canto fechado por árvores), tenta o lado oposto do eixo secundário para escapar!
         val flipSecondary = (useSecondaryAxis && sameCoordHits >= 5)
 
+        // Calcula os limites [minX..maxX, minY..maxY] da rota gravada nesta região (<= 35 tiles)
+        var routeMinX = cur.x.toFloat()
+        var routeMaxX = cur.x.toFloat()
+        var routeMinY = cur.y.toFloat()
+        var routeMaxY = cur.y.toFloat()
+        var hasRouteBox = false
+        for (rw in activeWaypoints) {
+            if (rw.isGlobalCoord && (rw.wz == 0 || rw.wz == cur.z)) {
+                if (abs(rw.wx - cur.x) <= 35f && abs(rw.wy - cur.y) <= 35f) {
+                    if (!hasRouteBox) {
+                        routeMinX = rw.wx; routeMaxX = rw.wx
+                        routeMinY = rw.wy; routeMaxY = rw.wy
+                        hasRouteBox = true
+                    } else {
+                        if (rw.wx < routeMinX) routeMinX = rw.wx
+                        if (rw.wx > routeMaxX) routeMaxX = rw.wx
+                        if (rw.wy < routeMinY) routeMinY = rw.wy
+                        if (rw.wy > routeMaxY) routeMaxY = rw.wy
+                    }
+                }
+            }
+        }
+
         val dir = if (goHorizontal) {
-            val baseRight = if (abs(dx) >= 0.5f) dx > 0f else (sameCoordHits % 2 == 0)
+            val baseRight = if (useSecondaryAxis && hasRouteBox) {
+                val outR = (cur.x + 1f - routeMaxX).coerceAtLeast(0f) + (routeMinX - (cur.x + 1f)).coerceAtLeast(0f)
+                val outL = (cur.x - 1f - routeMaxX).coerceAtLeast(0f) + (routeMinX - (cur.x - 1f)).coerceAtLeast(0f)
+                when {
+                    outR < outL -> true
+                    outL < outR -> false
+                    abs(dx) >= 0.5f -> dx > 0f
+                    else -> (routeMaxX - cur.x) >= (cur.x - routeMinX)
+                }
+            } else if (abs(dx) >= 0.5f) {
+                dx > 0f
+            } else {
+                sameCoordHits % 2 == 0
+            }
             val finalRight = if (flipSecondary) !baseRight else baseRight
             if (finalRight) "R" else "L"
         } else {
-            val baseDown = if (abs(dy) >= 0.5f) dy > 0f else (sameCoordHits % 2 == 0)
+            val baseDown = if (useSecondaryAxis && hasRouteBox) {
+                // Sempre desvia PARA DENTRO da rota gravada (ex.: em (135,422) com rota em Y<=421, escolhe "U", NUNCA "D"!)
+                val outD = (cur.y + 1f - routeMaxY).coerceAtLeast(0f) + (routeMinY - (cur.y + 1f)).coerceAtLeast(0f)
+                val outU = (cur.y - 1f - routeMaxY).coerceAtLeast(0f) + (routeMinY - (cur.y - 1f)).coerceAtLeast(0f)
+                when {
+                    outU < outD -> false
+                    outD < outU -> true
+                    abs(dy) >= 0.5f -> dy > 0f
+                    else -> (routeMaxY - cur.y) > (cur.y - routeMinY)
+                }
+            } else if (abs(dy) >= 0.5f) {
+                dy > 0f
+            } else {
+                sameCoordHits % 2 == 0
+            }
             val finalDown = if (flipSecondary) !baseDown else baseDown
             if (finalDown) "D" else "U"
         }
@@ -4824,16 +4937,15 @@ class BestiaryEngine(
     }
 
     private fun checkAndRenewHur(frame: Bitmap, now: Long): Boolean {
+        // v128: Nunca clica no chão vazio se o Botão Hur (Aceleração) não estiver calibrado!
+        if (hurButton.x <= 0f || hurButton.y <= 0f) {
+            emitHurStatus("Calibre")
+            return false
+        }
         val elapsed = now - lastHurCastTime
         if (lastHurCastTime > 0L && elapsed < hurDurationMs) {
             val remSec = ((hurDurationMs - elapsed + 999L) / 1000L).coerceAtLeast(1L)
             emitHurStatus("${remSec}s")
-            return false
-        }
-
-        if (lastHurCastTime == 0L && isHurBuffVisible(frame)) {
-            lastHurCastTime = now - 5000L
-            emitHurStatus("Ativo")
             return false
         }
 
@@ -4842,10 +4954,13 @@ class BestiaryEngine(
             return false
         }
 
-        if (canTap(now)) {
+        // v128: Usa folga de 100ms (igual ao Combo Ataque) para Auto Atk / Waypoints nunca travarem o Hur!
+        if ((now - lastTapTime) >= 100L) {
             tapHurButton(frame, now)
             lastAnySpellCastTime = now
-            emitHurStatus("24s")
+            val sec = (hurDurationMs / 1000L).coerceAtLeast(1L)
+            emitHurStatus("${sec}s")
+            onStatusChanged("⚡ Hur (Aceleração) renovado (${sec}s)")
             return true
         }
         return false
@@ -4896,10 +5011,28 @@ class BestiaryEngine(
         return false
     }
 
+    /**
+     * v129: Se o ponto da Aceleração (Hur) estiver sobreposto ao bonequinho de Perseguir (canto inferior direito)
+     * enquanto o bonequinho estiver visível na tela, desloca o clique para o canto superior esquerdo seguro da magia
+     * para NUNCA desativar o bonequinho vermelho por acidente!
+     */
+    fun safeHurTapPoint(frame: Bitmap, pt: PointF): PointF {
+        val w = frame.width.toFloat()
+        val h = frame.height.toFloat()
+        if (pt.x >= w * 0.885f && pt.y >= h * 0.875f && detectChaseButtonState(frame) != ChaseState.HIDDEN) {
+            return PointF(minOf(pt.x, w * 0.888f), minOf(pt.y, h * 0.855f))
+        }
+        return pt
+    }
+
     private fun tapHurButton(frame: Bitmap, now: Long) {
-        val pt = resolveButtonPosition(frame, "hurBtn", now, 0.595f, 0.892f)
-        tapUiButton(now, pt.x, pt.y)
-        lastHurCastTime = now
+        if (hurButton.x <= 0f || hurButton.y <= 0f) return
+        val rawPt = resolveButtonPosition(frame, "hurBtn", now)
+        if (rawPt.x > 0f && rawPt.y > 0f) {
+            val pt = safeHurTapPoint(frame, rawPt)
+            tapUiButton(now, pt.x, pt.y)
+            lastHurCastTime = now
+        }
     }
 
     private fun tapAtkSButton(frame: Bitmap, now: Long) {
@@ -4980,23 +5113,33 @@ class BestiaryEngine(
      * Verifica se o bonequinho de Perseguir (lado esquerdo, abaixo das barras HP/MP/XP)
      * está VERMELHO (ligado) em vez de AZUL/VERDE (desligado).
      */
-    private fun isChaseModeActive(bitmap: Bitmap): Boolean {
+    /**
+     * v129: Detector real de 4 estados do bonequinho de Perseguir do Kakele (canto inferior direito, ao lado do chat [...]):
+     * - RED    = Perseguindo monstros (RGB real ~213,90,95 — antes falhava por exigir G<75 e B<75!)
+     * - BLUE   = Follow (seguindo amigo/alvo)
+     * - GRAY   = Neutro / parado
+     * - HIDDEN = Nenhum alvo selecionado (bonequinho não aparece na tela — nunca clica!)
+     */
+    fun detectChaseButtonState(bitmap: Bitmap): ChaseState {
         val w = bitmap.width
         val h = bitmap.height
+        if (w < 300 || h < 200) return ChaseState.HIDDEN
 
-        val cx = if (chaseButton.x > 0f) chaseButton.x.toInt() else (w * 0.075f).toInt()
-        val cy = if (chaseButton.y > 0f) chaseButton.y.toInt() else (h * 0.330f).toInt()
-        val rx = (w * 0.013f).toInt().coerceAtLeast(10)
-        val ry = (h * 0.022f).toInt().coerceAtLeast(10)
+        val cx = if (chaseButton.x > 0f && chaseButton.y > 0f) chaseButton.x.toInt() else (w * 0.916f).toInt()
+        val cy = if (chaseButton.x > 0f && chaseButton.y > 0f) chaseButton.y.toInt() else (h * 0.935f).toInt()
+        val rx = (w * 0.024f).toInt().coerceAtLeast(12)
+        val ry = (h * 0.052f).toInt().coerceAtLeast(12)
 
         val minX = (cx - rx).coerceIn(0, w - 1)
         val maxX = (cx + rx).coerceIn(0, w - 1)
         val minY = (cy - ry).coerceIn(0, h - 1)
         val maxY = (cy + ry).coerceIn(0, h - 1)
 
-        val step = ((rx * 2) / 16).coerceIn(1, 3)
+        val step = ((rx * 2) / 24).coerceIn(2, 5)
         var redHits = 0
         var blueHits = 0
+        var grayHits = 0
+        var darkOutlineHits = 0
         var total = 0
 
         var y = minY
@@ -5008,24 +5151,44 @@ class BestiaryEngine(
                 val g = Color.green(p)
                 val b = Color.blue(p)
                 total++
-                if (r > 130 && g < 75 && b < 75 && (r - g) > 65 && (r - b) > 65) {
+                if (r <= 40 && g <= 40 && b <= 40) {
+                    darkOutlineHits++
+                } else if (r >= 135 && (r - g) >= 45 && (r - b) >= 45) {
                     redHits++
-                } else if (b > 115 && r < 95 && (b - r) > 35) {
+                } else if (b >= 135 && (b - r) >= 45 && (b - g) >= 15) {
                     blueHits++
+                } else if (r in 95..175 && g in 95..175 && b in 95..175 &&
+                    abs(r - g) <= 14 && abs(g - b) <= 14
+                ) {
+                    grayHits++
                 }
                 x += step
             }
             y += step
         }
 
-        val minRed = (total * 0.08f).toInt().coerceAtLeast(10)
-        return redHits >= minRed && redHits > blueHits
+        if (total < 20) return ChaseState.HIDDEN
+        val redRatio = redHits.toFloat() / total.toFloat()
+        val blueRatio = blueHits.toFloat() / total.toFloat()
+        val grayRatio = grayHits.toFloat() / total.toFloat()
+        val darkRatio = darkOutlineHits.toFloat() / total.toFloat()
+
+        // Todo estado do bonequinho tem contorno preto forte (>= 4% da caixa)
+        if (darkRatio < 0.04f) return ChaseState.HIDDEN
+        return when {
+            redRatio >= 0.08f && redHits > blueHits -> ChaseState.RED
+            blueRatio in 0.08f..0.55f && blueHits > redHits -> ChaseState.BLUE
+            grayRatio >= 0.08f -> ChaseState.GRAY
+            else -> ChaseState.HIDDEN
+        }
     }
 
+    private fun isChaseModeActive(bitmap: Bitmap): Boolean =
+        detectChaseButtonState(bitmap) == ChaseState.RED
+
     private fun tapChaseButton(frame: Bitmap, now: Long) {
-        // Não usa template matching aqui porque o ícone muda de cor (azul <-> vermelho)
-        val tx = if (chaseButton.x > 0f) chaseButton.x else frame.width * 0.075f
-        val ty = if (chaseButton.y > 0f) chaseButton.y else frame.height * 0.330f
+        val tx = if (chaseButton.x > 0f && chaseButton.y > 0f) chaseButton.x else frame.width * 0.916f
+        val ty = if (chaseButton.x > 0f && chaseButton.y > 0f) chaseButton.y else frame.height * 0.935f
         tapUiButton(now, tx, ty)
         lastChaseTapTime = now
     }

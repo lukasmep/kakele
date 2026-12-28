@@ -148,7 +148,7 @@ class BotService : AccessibilityService() {
         SpellSlot("magia_2", "Fúria Leve", "Fúria Leve", false, false, 175),
         SpellSlot("magia_3", "Sanguessuga", "Sanguessuga", false, false, 175),
         SpellSlot("magia_4", "Enfurecer Peq.", "Enfurecer Peq.", false, false, 3, 2),
-        SpellSlot("magia_5", "Aceleração", "Aceleração", false, false, 30),
+        SpellSlot("magia_5", "Aceleração", "Aceleração", false, false, 24),
         SpellSlot("mdef_1", "Defesa 1", "Defesa 1", true, false, 30),
         SpellSlot("mdef_2", "Defesa 2", "Defesa 2", true, false, 60),
         SpellSlot("mdef_3", "Defesa 3", "Defesa 3", true, false, 120),
@@ -185,19 +185,21 @@ class BotService : AccessibilityService() {
 
         // v124: Verifica primeiro se há algum buff de tempo (Combo Ataque ou aba Magia minMobs == 0) vencido!
         // Assim o Enfurecer Peq. (2s) NUNCA rouba o cooldown global dos buffs de 3 minutos (Peq. Adrenalina / Fúria / Sanguessuga)!
-        val comboBuffPending = engine.isComboBuffDue(now)
+        val comboBuffPending = engine.isComboBuffDue(now) || engine.isHurDue(now)
         var timedBuffPending = false
         for (slot in spellSlots) {
             if (!slot.enabled || slot.minMobs > 0) continue
             if (engine.isComboAtkEnabled && (slot.key == "magia_1" || slot.key == "magia_2" || slot.key == "magia_3")) continue
+            if (engine.isAutoHurEnabled && slot.key == "magia_5") continue
             val pt = resolveSpellTapPoint(slot, frame) ?: continue
             val intervalMs = slot.intervalSec.coerceAtLeast(1) * 1000L
             val elapsed = if (slot.lastCastTime == 0L) Long.MAX_VALUE else (now - slot.lastCastTime)
             if (elapsed >= intervalMs) {
                 timedBuffPending = true
                 if (engine.canCastGlobalSpell(now)) {
+                    val safePt = if (slot.key == "magia_5") engine.safeHurTapPoint(frame, pt) else pt
                     slot.lastCastTime = now
-                    engine.castExternalUiSpell(now, pt.x, pt.y)
+                    engine.castExternalUiSpell(now, safePt.x, safePt.y)
                     setStatusText("✨ ${slot.label} renovada (${slot.intervalSec}s)")
                     return true
                 }
@@ -255,6 +257,9 @@ class BotService : AccessibilityService() {
             .putFloat("spell_${slot.key}_x", slot.point.x)
             .putFloat("spell_${slot.key}_y", slot.point.y)
             .apply()
+        if (slot.key == "magia_5") {
+            engine.hurDurationMs = slot.intervalSec.coerceIn(5, 300) * 1000L
+        }
     }
     private val draftWaypoints = mutableListOf<JSONObject>()
     private var wpReverse = false   // Loop inverso (N→1→N)
@@ -795,7 +800,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v127"
+            text = "⠿ v129"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1537,6 +1542,16 @@ class BotService : AccessibilityService() {
 
         col.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(3) })
 
+        // v128: Atalho direto na aba Magia para salvar/enviar Backup Completo (Magias + Calibs + Rotas + Setup)
+        val magiaBackupRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+        val saveAllMagiaBtn = makeActionBtn(ctx, "💾 Salvar Tudo", "#0F766E") { exportHuntsToPhoneAction() }
+        val loadAllMagiaBtn = makeActionBtn(ctx, "📂 Carregar", "#4338CA") { importHuntsFromPhoneAction() }
+        val shareMagiaBtn = makeActionBtn(ctx, "📤", "#0369A1") { shareBackupJsonAction() }
+        magiaBackupRow.addView(saveAllMagiaBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(3) })
+        magiaBackupRow.addView(loadAllMagiaBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(3) })
+        magiaBackupRow.addView(shareMagiaBtn, LinearLayout.LayoutParams(dp(36), ViewGroup.LayoutParams.WRAP_CONTENT))
+        col.addView(magiaBackupRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(5) })
+
         refreshMagiaPanelUi()
         return col
     }
@@ -1944,8 +1959,9 @@ class BotService : AccessibilityService() {
                     copied = true
                 }
                 setHudFocusable(false)
-                val clipHint = if (copied) " + Copiadas!" else "!"
-                setStatusText("💾 $countSaved Hunt(s) salvas ($finalWhere)$clipHint")
+                val clipHint = if (copied) " + Copiado!" else "!"
+                val spellsCalib = spellSlots.count { it.point.x > 0f && it.point.y > 0f }
+                setStatusText("💾 Backup ($countSaved hunts, $spellsCalib magias) salvo ($finalWhere)$clipHint")
             }, 120L)
         } catch (e: Exception) {
             setHudFocusable(false)
@@ -2068,8 +2084,8 @@ class BotService : AccessibilityService() {
         pasteJsonBox?.visibility = View.GONE
         pasteJsonEdit?.setText("")
         setHudFocusable(false)
-        val cfgTxt = if (restoredConfig) " + Magias/Config" else ""
-        setStatusText("📂 $count Hunt(s)$cfgTxt carregadas ($loadedFrom)!")
+        val cfgTxt = if (restoredConfig) " + Magias/Config" else " (só rotas — use 💾 Salvar Tudo p/ incluir magias!)"
+        setStatusText("📂 $count Hunt(s)$cfgTxt ($loadedFrom)")
         return true
     }
 
@@ -2090,16 +2106,19 @@ class BotService : AccessibilityService() {
                 runCatching {
                     val resolver = contentResolver
                     val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
-                    val sel = "${MediaStore.Downloads.DISPLAY_NAME} LIKE ?"
-                    val args = arrayOf("KakeleBot_Hunts%.json")
+                    val sel = "${MediaStore.Downloads.DISPLAY_NAME} LIKE ? OR ${MediaStore.Downloads.DISPLAY_NAME} LIKE ?"
+                    val args = arrayOf("KakeleBot_Hunts%.json", "KakeleBot_Backup%.json")
                     resolver.query(collection, arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.DISPLAY_NAME), sel, args, "${MediaStore.Downloads.DATE_MODIFIED} DESC")?.use { c ->
-                        while (c.moveToNext() && imported == null) {
+                        while (c.moveToNext()) {
                             val uri = ContentUris.withAppendedId(collection, c.getLong(0))
                             val txt = runCatching { resolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } }.getOrNull()
                             val parsed = parseValidHuntsJson(txt)
                             if (parsed != null) {
-                                imported = parsed
-                                loadedFrom = "Downloads/${c.getString(1)}"
+                                if (imported == null || (parsed.has("__aether_backup__") && !imported!!.has("__aether_backup__"))) {
+                                    imported = parsed
+                                    loadedFrom = "Downloads/${c.getString(1)}"
+                                }
+                                if (imported!!.has("__aether_backup__")) break
                             }
                         }
                     }
@@ -2156,7 +2175,7 @@ class BotService : AccessibilityService() {
                     }
                 }
             }
-            if (imported != null) {
+            if (imported != null && imported!!.has("__aether_backup__")) {
                 applyImportedHuntsObject(imported!!, loadedFrom)
                 return
             }
@@ -2175,10 +2194,12 @@ class BotService : AccessibilityService() {
                         clipImported = parseValidHuntsJson(txt)
                     }
                 }
-                if (clipImported != null) {
+                if (clipImported != null && (imported == null || clipImported!!.has("__aether_backup__"))) {
                     applyImportedHuntsObject(clipImported!!, "Área de Transferência")
+                } else if (imported != null) {
+                    applyImportedHuntsObject(imported!!, loadedFrom)
                 } else {
-                    openPasteJsonFallback("Cole o JSON da rota abaixo e toque em Importar!")
+                    openPasteJsonFallback("Cole o JSON do backup/rota abaixo e toque em Importar!")
                 }
             }, 120L)
         } catch (e: Exception) {
@@ -2471,7 +2492,14 @@ class BotService : AccessibilityService() {
 
     private fun toggleHurAction() {
         val next = !engine.isAutoHurEnabled
-        if (next) autoUnpauseIfNeeded()
+        if (next) {
+            syncComboPointsFromMagiaFallback()
+            if (engine.hurButton.x <= 0f || engine.hurButton.y <= 0f) {
+                setStatusText("Calibre Botão Hur (Aceleração) na aba Calib ou Magia!")
+                return
+            }
+            autoUnpauseIfNeeded()
+        }
         engine.setAutoHur(next)
         val bg = if (next) makeBg(Color.parseColor("#16A34A"), 5, Color.parseColor("#4ADE80"), 1)
         else makeBg(Color.parseColor("#334155"), 5, Color.argb(70, 148, 163, 184), 1)
@@ -2480,6 +2508,7 @@ class BotService : AccessibilityService() {
         else makeBg(Color.parseColor("#1E293B"), 6, Color.argb(80, 148, 163, 184), 1)
         hurMainBtn?.text = if (next) "Hur: ON" else "Hur: OFF"
         if (next) ensureLoopRunning(forceRestart = true) else stopLoopIfIdle()
+        refreshMasterSetupButtonUi()
     }
 
     private fun toggleAtkSAction() {
@@ -2499,6 +2528,8 @@ class BotService : AccessibilityService() {
         val sAs = spellSlots.firstOrNull { it.key == "magia_1" }?.point
         val sDmg = spellSlots.firstOrNull { it.key == "magia_2" }?.point
         val sLeech = spellSlots.firstOrNull { it.key == "magia_3" }?.point
+        val sHurSlot = spellSlots.firstOrNull { it.key == "magia_5" }
+        val sHur = sHurSlot?.point
         if (engine.comboAtkSpeedButton.x <= 0f && sAs != null && sAs.x > 0f && sAs.y > 0f) {
             engine.comboAtkSpeedButton = PointF(sAs.x, sAs.y)
         }
@@ -2507,6 +2538,15 @@ class BotService : AccessibilityService() {
         }
         if (engine.comboLeechButton.x <= 0f && sLeech != null && sLeech.x > 0f && sLeech.y > 0f) {
             engine.comboLeechButton = PointF(sLeech.x, sLeech.y)
+        }
+        // v128: Sincronização bidirecional entre Botão Hur e Aceleração (magia_5)
+        if (engine.hurButton.x <= 0f && sHur != null && sHur.x > 0f && sHur.y > 0f) {
+            engine.hurButton = PointF(sHur.x, sHur.y)
+        } else if (sHurSlot != null && sHurSlot.point.x <= 0f && engine.hurButton.x > 0f && engine.hurButton.y > 0f) {
+            sHurSlot.point = PointF(engine.hurButton.x, engine.hurButton.y)
+        }
+        if (sHurSlot != null) {
+            engine.hurDurationMs = sHurSlot.intervalSec.coerceIn(5, 300) * 1000L
         }
     }
 
@@ -3585,6 +3625,7 @@ class BotService : AccessibilityService() {
                                     val slot = spellSlots.firstOrNull { it.key == sKey }
                                     if (slot != null) {
                                         slot.point = pt
+                                        slot.inPreset = true
                                         saveSpellSlot(slot)
                                     }
                                 }
@@ -3613,6 +3654,10 @@ class BotService : AccessibilityService() {
                                     engine.comboLeechButton = PointF(pt.x, pt.y)
                                     saveCalibration("comboLeechBtn", pt)
                                 }
+                                "magia_5" -> {
+                                    engine.hurButton = PointF(pt.x, pt.y)
+                                    saveCalibration("hurBtn", pt)
+                                }
                             }
                             refreshCalibButtonsUi()
                             syncCustomSpellsToEngine()
@@ -3638,6 +3683,16 @@ class BotService : AccessibilityService() {
                             setStatusText("${calibBaseLabels[pointName] ?: pointName} salvo!")
                             finishCalibrationAndResume()
                         } else {
+                            // v128: Espelha Botão Hur calibrado na aba Calib para Aceleração (magia_5) na aba Magia!
+                            if (pointName == "hurBtn") {
+                                spellSlots.firstOrNull { it.key == "magia_5" }?.let { sl ->
+                                    sl.point = PointF(pt.x, pt.y)
+                                    sl.inPreset = true
+                                    saveSpellSlot(sl)
+                                }
+                                syncCustomSpellsToEngine()
+                                refreshMagiaPanelUi()
+                            }
                             setStatusText("Salvando desenho de $pointName...")
                             captureAndSaveIconTemplate(pointName, pt, 1)
                         }
