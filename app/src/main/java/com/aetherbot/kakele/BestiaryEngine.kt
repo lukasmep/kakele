@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PointF
+import android.graphics.Rect
 import android.graphics.Typeface
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
@@ -102,6 +103,7 @@ class BestiaryEngine(
     val visionModule = VisionModule()
     val healingModule = HealingModule(visionModule)
     val targetingModule = TargetingModule()
+    val fishingTracker = FishingTracker()
 
     // Módulo Healing (HP + Mana — sem Food — delega ao HealingModule)
     var isHealSpellEnabled: Boolean
@@ -5859,55 +5861,38 @@ class BestiaryEngine(
     private fun handleFishingStep(frame: Bitmap, now: Long): Boolean {
         val w = frame.width
         val h = frame.height
-        val box = detectFishingModalBox(frame)
-        if (box != null) {
+        val dynBox = detectFishingModalBox(frame)
+        val activeRect: Rect? = when {
+            dynBox != null -> Rect(dynBox.left, dynBox.top, dynBox.right, dynBox.bottom)
+            fishingTracker.isFishingActive(frame) -> fishingTracker.getAquariumRect(w, h)
+            else -> null
+        }
+
+        if (activeRect != null) {
             isFishingModalActive = true
-            // Só reseta o fundo memorizado se a janela mudou de posição/tamanho (NUNCA reseta entre peixes!)
-            if (lastFishBoxLeft >= 0 && (abs(box.left - lastFishBoxLeft) > 8 || abs(box.top - lastFishBoxTop) > 8)) {
-                resetFishBgModel()
+            // Só reseta o fundo memorizado se a janela mudou de posição/tamanho
+            if (lastFishBoxLeft >= 0 && (abs(activeRect.left - lastFishBoxLeft) > 8 || abs(activeRect.top - lastFishBoxTop) > 8)) {
+                fishingTracker.reset()
             }
-            lastFishBoxLeft = box.left
-            lastFishBoxTop = box.top
+            lastFishBoxLeft = activeRect.left
+            lastFishBoxTop = activeRect.top
 
-            val detected = trackSwimmingFish(frame, box, now)
-            var clickX = -1f
-            var clickY = -1f
-
-            if (detected != null) {
-                // v112: Antecipação moderada (20%) para manter a minhoca em cima do peixe sem passar dele nas curvas!
-                if (lastFishTargetX > 0f && now - lastFishSeenTime < 900L) {
-                    val vx = (detected.x - lastFishTargetX).coerceIn(-55f, 55f)
-                    val vy = (detected.y - lastFishTargetY).coerceIn(-55f, 55f)
-                    clickX = (detected.x + vx * 0.20f).coerceIn((box.left + 8).toFloat(), (box.right - 8).toFloat())
-                    clickY = (detected.y + vy * 0.20f).coerceIn((box.top + 8).toFloat(), (box.bottom - 8).toFloat())
-                } else {
-                    clickX = detected.x
-                    clickY = detected.y
-                }
-                lastFishTargetX = detected.x
-                lastFishTargetY = detected.y
-                lastFishSeenTime = now
-            } else if (lastFishTargetX > 0f && now - lastFishSeenTime < 1400L) {
-                clickX = lastFishTargetX
-                clickY = lastFishTargetY
-            }
-
-            if (clickX > 0f && now - lastFishDragTime >= 80L) {
-                lastFishDragTime = now
-                onTap(clickX, clickY, 30L)
-                onStatusChanged("🎣 Peixe (${clickX.toInt()},${clickY.toInt()})")
-            } else if (fishModalFrames < 2) {
+            val res = fishingTracker.processFrame(frame, now, activeRect)
+            if (res.isCalibrating) {
                 onStatusChanged("🎣 Calibrando aquário...")
+            } else if (res.shouldClick && res.clickTarget != null && now - lastFishDragTime >= res.minDelayMs) {
+                lastFishDragTime = now
+                onTap(res.clickTarget.x, res.clickTarget.y, res.holdMs)
+                onStatusChanged("🎣 Peixe (${res.clickTarget.x.toInt()},${res.clickTarget.y.toInt()})")
+            } else if (res.fishPos != null) {
+                onStatusChanged("🎣 No centro ✓")
             }
             return true
         } else {
+            if (isFishingModalActive) {
+                fishingTracker.resetMotionState()
+            }
             isFishingModalActive = false
-            // Mantém o modelo persistente de 4 slots aprendido para o próximo peixe começar em 0ms!
-            lastFishTargetX = -1f
-            lastFishTargetY = -1f
-            lastFishGridX = -1f
-            lastFishGridY = -1f
-            lastFishSeenTime = 0L
             if (now - lastFishCastTime >= 750L) {
                 lastFishCastTime = now
                 val wx = if (fishingWaterPoint.x > 0f) fishingWaterPoint.x else (w * 0.24f)
