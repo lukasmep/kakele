@@ -113,7 +113,7 @@ class BotService : AccessibilityService() {
     @Volatile
     private var nextAvailableTapTime = 0L
     private var captureIntervalMs = 260L
-    private var fishingCaptureIntervalMs = 110L
+    private var fishingCaptureIntervalMs = 340L // takeScreenshot não aceita menos que ~333ms
     private var fishingOkStreak = 0
     private var waypointCaptureIntervalMs = 200L
     private var waypointOkStreak = 0
@@ -3926,7 +3926,8 @@ class BotService : AccessibilityService() {
     private fun scheduleNextFrame(delayMs: Long) {
         if (isLoopActive && !isCalibrating && !isRecordingRoute && !engine.isPaused && isAnyFeatureActive()) {
             mainHandler.removeCallbacks(frameLoop)
-            mainHandler.postDelayed(frameLoop, delayMs.coerceAtLeast(80L))
+            val minDelay = if (engine.isFishingEnabled && engine.isFishingModalActive) 25L else 80L
+            mainHandler.postDelayed(frameLoop, delayMs.coerceAtLeast(minDelay))
         }
     }
 
@@ -3953,7 +3954,7 @@ class BotService : AccessibilityService() {
 
         // v141: Fast-path via MediaProjection com fallback automático para takeScreenshot()!
         // Se o MediaProjection devolver frame vazio (ex.: rotação ou tela estática), cai para takeScreenshot() sem nunca travar o bot.
-        if (ScreenCaptureService.isActive && mpNullStreak < 3) {
+        if (ScreenCaptureService.isActive) {
             val mpBmp = ScreenCaptureService.captureLatestBitmap()
             if (mpBmp != null) {
                 mpNullStreak = 0
@@ -3973,7 +3974,7 @@ class BotService : AccessibilityService() {
                             isProcessingFrame.set(false)
                             mainHandler.post {
                                 val fastDelay = when {
-                                    engine.isFishingEnabled && engine.isFishingModalActive -> 85L
+                                    engine.isFishingEnabled && engine.isFishingModalActive -> 30L
                                     engine.isWaypointsEnabled || engine.isAutoAtkEnabled || engine.hasMobSpellEnabled -> 110L
                                     else -> 160L
                                 }
@@ -3989,6 +3990,13 @@ class BotService : AccessibilityService() {
                 }
             } else {
                 mpNullStreak++
+                // Na pesca, "sem frame novo" é normal: tenta de novo logo, sem cair na captura lenta
+                if (engine.isFishingEnabled && mpNullStreak < 15) {
+                    frameLockStartedAt = 0L
+                    isProcessingFrame.set(false)
+                    scheduleNextFrame(40L)
+                    return
+                }
             }
         } else if (!ScreenCaptureService.isActive) {
             mpNullStreak = 0
@@ -4041,8 +4049,8 @@ class BotService : AccessibilityService() {
                                         mainHandler.post {
                                             val delayMs = if (engine.isFishingEnabled && engine.isFishingModalActive) {
                                                 fishingOkStreak++
-                                                if (fishingOkStreak >= 4 && fishingCaptureIntervalMs > 110L) {
-                                                    fishingCaptureIntervalMs = (fishingCaptureIntervalMs - 15L).coerceAtLeast(110L)
+                                                if (fishingOkStreak >= 4 && fishingCaptureIntervalMs > 340L) {
+                                                    fishingCaptureIntervalMs = (fishingCaptureIntervalMs - 15L).coerceAtLeast(340L)
                                                     fishingOkStreak = 0
                                                 }
                                                 fishingCaptureIntervalMs
@@ -4204,6 +4212,8 @@ class BotService : AccessibilityService() {
             fishingToggleBtn?.text = "🎣 Pesca: ON"
             fishingToggleBtn?.background = makeBg(Color.parseColor("#16A34A"), 6, Color.parseColor("#4ADE80"), 1)
             setStatusText("Pesca ativada! Minimizando HUD...")
+            val captura = if (ScreenCaptureService.isActive) "rápida (MediaProjection)" else "LENTA (takeScreenshot)"
+            android.widget.Toast.makeText(this, "Pesca: captura $captura", android.widget.Toast.LENGTH_LONG).show()
             setMinimizedState(true)
             ensureLoopRunning(forceRestart = true)
         } else {

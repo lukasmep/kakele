@@ -9,10 +9,8 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Rastreador de Pesca (Kakele) focado na assinatura real do peixe (ciano-gelo com contorno escuro)
- * + fallback leve por diferença de fundo.
- * - Não bloqueia mais o canto inferior direito (onde o peixe nasce/nada).
- * - Ignora água azul, anel branco, minhoca vermelha, areia, coral e algas verdes pela cor exata.
+ * Rastreador de Pesca (Kakele).
+ * Peixe: cor cinza-ciano agrupada em blocos. Círculo: caixa que envolve os arcos brancos.
  */
 class FishingTracker(
     var roiLeftFrac: Float = 0.292f,
@@ -38,9 +36,9 @@ class FishingTracker(
         val isCalibrating: Boolean = false
     )
 
-    // Grade maior (96x56) para o peixe não sumir no redimensionamento
-    private val sw = 96
-    private val sh = 56
+    // Grade quase na resolução original: em 96x56 o peixe virava 2-3 pixels e sumia
+    private val sw = 332
+    private val sh = 192
     private val totalCells = sw * sh
 
     private var lastCircleScaled: PointF? = null
@@ -71,19 +69,58 @@ class FishingTracker(
         return Rect(left, top, right, bottom)
     }
 
-    private fun isFishCyan(r: Int, g: Int, b: Int): Boolean {
-        // Corpo ciano-gelo do peixe (rejeita água azul, branco puro do anel, algas verdes e areia)
-        return r in 140..232 &&
-            g in 195..255 &&
-            b in 210..255 &&
-            (b - r) >= 12 &&
-            (g - r) >= 10 &&
-            abs(b - g) <= 38
-    }
+    // Corpo do peixe: cinza-ciano (G e B próximos). Água azul tem B muito maior que G.
+    private fun isFishColor(r: Int, g: Int, b: Int): Boolean =
+        r in 90..235 && g >= 150 && abs(b - g) <= 32 && g - r >= 15
 
-    private fun isFishDarkDetail(r: Int, g: Int, b: Int): Boolean {
-        // Listras azul-acinzentadas e olho/contorno escuro do peixe
-        return r < 115 && g < 145 && b < 175 && b >= r
+    private fun isRingWhite(r: Int, g: Int, b: Int): Boolean =
+        r > 220 && g > 220 && b > 220 && abs(b - r) <= 18
+
+    private class Blob(
+        val area: Int, val minX: Int, val maxX: Int, val minY: Int, val maxY: Int,
+        val cx: Float, val cy: Float
+    )
+
+    /** Agrupa pixels vizinhos (8 direções). Consome o mask. */
+    private fun findBlobs(mask: BooleanArray): List<Blob> {
+        val blobs = ArrayList<Blob>()
+        val stack = IntArray(totalCells)
+        for (start in 0 until totalCells) {
+            if (!mask[start]) continue
+            mask[start] = false
+            stack[0] = start
+            var top = 1
+            var area = 0
+            var sumX = 0L
+            var sumY = 0L
+            var minX = sw
+            var maxX = 0
+            var minY = sh
+            var maxY = 0
+            while (top > 0) {
+                val i = stack[--top]
+                val x = i % sw
+                val y = i / sw
+                area++
+                sumX += x
+                sumY += y
+                minX = min(minX, x)
+                maxX = max(maxX, x)
+                minY = min(minY, y)
+                maxY = max(maxY, y)
+                for (ny in max(0, y - 1)..min(sh - 1, y + 1)) {
+                    for (nx in max(0, x - 1)..min(sw - 1, x + 1)) {
+                        val n = ny * sw + nx
+                        if (mask[n]) {
+                            mask[n] = false
+                            stack[top++] = n
+                        }
+                    }
+                }
+            }
+            blobs.add(Blob(area, minX, maxX, minY, maxY, sumX.toFloat() / area, sumY.toFloat() / area))
+        }
+        return blobs
     }
 
     fun processFrame(frame: Bitmap, nowMs: Long, customRect: Rect? = null): TrackResult {
@@ -105,192 +142,73 @@ class FishingTracker(
             runCatching { crop?.recycle() }
         }
 
-        // 1) Localiza o círculo branco por agrupamento de pixels brancos puros (R,G,B > 222 e baixa saturação)
-        val gridCols = 12
-        val gridRows = 7
-        val density = IntArray(gridCols * gridRows)
-        val isWhite = BooleanArray(totalCells)
-        for (y in 0 until sh) {
-            val rowOff = y * sw
-            val gyBin = (y * gridRows / sh).coerceIn(0, gridRows - 1)
-            for (x in 0 until sw) {
-                val idx = rowOff + x
-                val c = cur[idx]
-                val r = (c shr 16) and 0xFF
-                val g = (c shr 8) and 0xFF
-                val b = c and 0xFF
-                if (r > 220 && g > 220 && b > 220 && abs(b - r) <= 18) {
-                    isWhite[idx] = true
-                    density[gyBin * gridCols + (x * gridCols / sw).coerceIn(0, gridCols - 1)]++
-                }
-            }
+        val whiteMask = BooleanArray(totalCells)
+        val fishMask = BooleanArray(totalCells)
+        for (i in 0 until totalCells) {
+            val c = cur[i]
+            val r = (c shr 16) and 0xFF
+            val g = (c shr 8) and 0xFF
+            val b = c and 0xFF
+            whiteMask[i] = isRingWhite(r, g, b)
+            fishMask[i] = isFishColor(r, g, b)
         }
 
-        var bestBinScore = 0
-        var bestBinX = -1
-        var bestBinY = -1
-        for (by in 0 until gridRows) {
-            for (bx in 0 until gridCols) {
-                var sum = 0
-                for (dy in -1..1) {
-                    val ny = by + dy
-                    if (ny !in 0 until gridRows) continue
-                    for (dx in -1..1) {
-                        val nx = bx + dx
-                        if (nx !in 0 until gridCols) continue
-                        sum += density[ny * gridCols + nx]
-                    }
-                }
-                if (sum > bestBinScore) {
-                    bestBinScore = sum
-                    bestBinX = bx
-                    bestBinY = by
-                }
-            }
-        }
-
-        val circleCenterScaled: PointF?
-        val circleRadiusScaled: Float
-        if (bestBinScore >= 6 && bestBinX >= 0) {
-            val approxCx = ((bestBinX + 0.5f) * sw) / gridCols
-            val approxCy = ((bestBinY + 0.5f) * sh) / gridRows
-            val maxClusterDist = min(sw, sh) * 0.34f
-            var whiteSumX = 0.0
-            var whiteSumY = 0.0
-            var whiteCount = 0
-            var minWX = sw
-            var maxWX = 0
-            var minWY = sh
-            var maxWY = 0
-            for (y in 0 until sh) {
-                val rowOff = y * sw
-                for (x in 0 until sw) {
-                    if (!isWhite[rowOff + x]) continue
-                    if (hypot(x - approxCx, y - approxCy) <= maxClusterDist) {
-                        whiteSumX += x
-                        whiteSumY += y
-                        whiteCount++
-                        if (x < minWX) minWX = x
-                        if (x > maxWX) maxWX = x
-                        if (y < minWY) minWY = y
-                        if (y > maxWY) maxWY = y
-                    }
-                }
-            }
-            if (whiteCount >= 6) {
-                circleCenterScaled = PointF((whiteSumX / whiteCount).toFloat(), (whiteSumY / whiteCount).toFloat())
-                circleRadiusScaled = (max(maxWX - minWX, maxWY - minWY) / 2f).coerceIn(6f, min(sw, sh) * 0.25f)
-                lastCircleScaled = circleCenterScaled
-            } else {
-                circleCenterScaled = lastCircleScaled
-                circleRadiusScaled = min(sw, sh) * 0.14f
-            }
-        } else {
-            circleCenterScaled = lastCircleScaled
-            circleRadiusScaled = min(sw, sh) * 0.14f
-        }
-
-        // 2) Mapa de pontuação direta do peixe (ciano-gelo com suporte de detalhes escuros ao redor)
-        val cyanMask = BooleanArray(totalCells)
-        val darkMask = BooleanArray(totalCells)
-        for (y in 1 until sh - 1) {
-            val rowOff = y * sw
-            for (x in 1 until sw - 1) {
-                val idx = rowOff + x
-                if (isWhite[idx]) continue
-                val c = cur[idx]
-                val r = (c shr 16) and 0xFF
-                val g = (c shr 8) and 0xFF
-                val b = c and 0xFF
-
-                // Ignora o anel branco e a minhoca vermelha
-                if (circleCenterScaled != null) {
-                    val d = hypot(x - circleCenterScaled.x, y - circleCenterScaled.y)
-                    if (abs(d - circleRadiusScaled) <= 2.4f) continue
-                    if (d <= circleRadiusScaled * 0.40f && r > b + 12) continue
-                }
-
-                // Ignora algas verdes em qualquer posição
-                if (g > r + 15 && g > b + 12) continue
-
-                if (isFishCyan(r, g, b)) {
-                    cyanMask[idx] = true
-                } else if (isFishDarkDetail(r, g, b)) {
-                    darkMask[idx] = true
-                }
-            }
-        }
-
+        // Os corais claros dos cantos inferiores são fixos e têm a mesma cor do peixe
+        val floorY = sh * 0.90f
         val scaleX = rw.toFloat() / sw.toFloat()
         val scaleY = rh.toFloat() / sh.toFloat()
-        val lastFishScaledX = lastFishPos?.let { (it.x - clampedLeft) / scaleX } ?: -1f
-        val lastFishScaledY = lastFishPos?.let { (it.y - clampedTop) / scaleY } ?: -1f
-        val hasRecent = lastFishPos != null && (nowMs - lastFishTimeMs) < 900L
 
-        // 3) Janela 7x5 (formato horizontal do peixe): exige bloco real de pixels ciano + detalhe escuro
-        //    (bolhas soltas têm só 1-2 pixels e não passam do limite mínimo!)
-        var bestScore = 0f
-        var bestGx = -1
-        var bestGy = -1
-
-        for (cy in 3 until sh - 3) {
-            for (cx in 4 until sw - 4) {
-                var cyanCnt = 0
-                var darkCnt = 0
-                for (dy in -2..2) {
-                    val ro = (cy + dy) * sw
-                    for (dx in -3..3) {
-                        val i = ro + (cx + dx)
-                        if (cyanMask[i]) cyanCnt++
-                        else if (darkMask[i]) darkCnt++
-                    }
+        // 1) Círculo: o anel é formado por 4 arcos; o centro é o da caixa que envolve todos
+        val arcs = findBlobs(whiteMask).filter { it.area >= 10 && it.cy < floorY }
+        var circleCenterScaled: PointF? = lastCircleScaled
+        var circleRadiusScaled = 24f
+        if (arcs.isNotEmpty()) {
+            val minX = arcs.minOf { it.minX }
+            val maxX = arcs.maxOf { it.maxX } + 1
+            val minY = arcs.minOf { it.minY }
+            val maxY = arcs.maxOf { it.maxY } + 1
+            val w = maxX - minX
+            val h = maxY - minY
+            val size = max(w, h)
+            if (size in 30..64) {
+                val radius = size / 2f
+                // Anel cortado na borda de cima: calcula o centro a partir da parte de baixo
+                val cy = when {
+                    h >= w - 4 -> (minY + maxY) / 2f
+                    minY < 10 -> maxY - radius
+                    else -> minY + radius
                 }
-                if (cyanCnt < 4) continue
-                var score = cyanCnt * 10f + min(darkCnt, 12) * 2.5f
-                if (hasRecent) {
-                    val distPrev = hypot(cx - lastFishScaledX, cy - lastFishScaledY)
-                    if (distPrev <= 20f) score *= 1.30f
-                }
-                if (score > bestScore) {
-                    bestScore = score
-                    bestGx = cx
-                    bestGy = cy
-                }
+                circleCenterScaled = PointF((minX + maxX) / 2f, cy)
+                circleRadiusScaled = radius
+                lastCircleScaled = circleCenterScaled
             }
         }
+
+        // 2) Peixe: maior grupo da cor dele, com preferência para perto da última posição
+        val hasRecent = lastFishPos != null && (nowMs - lastFishTimeMs) < 900L
+        val best = findBlobs(fishMask)
+            .filter {
+                it.area in 20..500 && it.maxX - it.minX < 40 && it.maxY - it.minY < 30 && it.cy < floorY
+            }
+            .maxByOrNull { blob ->
+                var score = blob.area.toFloat()
+                if (hasRecent) {
+                    val px = (lastFishPos!!.x - clampedLeft) / scaleX
+                    val py = (lastFishPos!!.y - clampedTop) / scaleY
+                    if (hypot(blob.cx - px, blob.cy - py) <= 45f) score *= 3f
+                }
+                score
+            }
 
         val circleScreen = circleCenterScaled?.let {
             PointF(clampedLeft + it.x * scaleX, clampedTop + it.y * scaleY)
         }
         val radiusScreen = circleRadiusScaled * ((scaleX + scaleY) / 2f)
 
-        var rawFishScreen: PointF? = null
-        if (bestGx >= 0 && bestScore >= 45f) {
-            var sumX = 0f
-            var sumY = 0f
-            var cnt = 0
-            for (yy in (bestGy - 2).coerceAtLeast(0)..(bestGy + 2).coerceAtMost(sh - 1)) {
-                val ro = yy * sw
-                for (xx in (bestGx - 3).coerceAtLeast(0)..(bestGx + 3).coerceAtMost(sw - 1)) {
-                    if (cyanMask[ro + xx]) {
-                        sumX += xx
-                        sumY += yy
-                        cnt++
-                    }
-                }
-            }
-            if (cnt > 0) {
-                lostFrames = 0
-                rawFishScreen = PointF(
-                    clampedLeft + (sumX / cnt) * scaleX,
-                    clampedTop + (sumY / cnt) * scaleY
-                )
-            } else {
-                lostFrames++
-            }
-        } else {
-            lostFrames++
+        val rawFishScreen: PointF? = best?.let {
+            PointF(clampedLeft + it.cx * scaleX, clampedTop + it.cy * scaleY)
         }
+        if (rawFishScreen != null) lostFrames = 0 else lostFrames++
 
         // 4) Velocidade + predição curta
         val dt = (nowMs - lastFishTimeMs).coerceAtLeast(1L)
