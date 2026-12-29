@@ -42,6 +42,7 @@ class FishingTracker(
     private val totalCells = sw * sh
 
     private var lastCircleScaled: PointF? = null
+    private var circleMissStreak: Int = 0
     private var lastFishPos: PointF? = null
     private var lastFishTimeMs: Long = 0L
     private var velX: Float = 0f
@@ -159,8 +160,8 @@ class FishingTracker(
         val scaleY = rh.toFloat() / sh.toFloat()
 
         // 1) Círculo: o anel é formado por 4 arcos; o centro é o da caixa que envolve todos
-        val arcs = findBlobs(whiteMask).filter { it.area >= 10 && it.cy < floorY }
-        var circleCenterScaled: PointF? = lastCircleScaled
+        val arcs = findBlobs(whiteMask).filter { it.area >= 6 && it.cy < floorY * 0.96f }
+        var circleCenterScaled: PointF? = null
         var circleRadiusScaled = 24f
         if (arcs.isNotEmpty()) {
             val minX = arcs.minOf { it.minX }
@@ -170,7 +171,7 @@ class FishingTracker(
             val w = maxX - minX
             val h = maxY - minY
             val size = max(w, h)
-            if (size in 30..64) {
+            if (size in 18..88) {
                 val radius = size / 2f
                 // Anel cortado na borda de cima: calcula o centro a partir da parte de baixo
                 val cy = when {
@@ -181,6 +182,7 @@ class FishingTracker(
                 circleCenterScaled = PointF((minX + maxX) / 2f, cy)
                 circleRadiusScaled = radius
                 lastCircleScaled = circleCenterScaled
+                circleMissStreak = 0
             }
         }
 
@@ -188,18 +190,26 @@ class FishingTracker(
         val hasRecent = lastFishPos != null && (nowMs - lastFishTimeMs) < 900L
         val best = findBlobs(fishMask)
             .filter {
-                it.area in 20..500 && it.maxX - it.minX < 40 && it.maxY - it.minY < 30 && it.cy < floorY
+                it.area in 10..950 && it.maxX - it.minX < 68 && it.maxY - it.minY < 52 && it.cy < floorY
             }
             .maxByOrNull { blob ->
                 var score = blob.area.toFloat()
                 if (hasRecent) {
                     val px = (lastFishPos!!.x - clampedLeft) / scaleX
                     val py = (lastFishPos!!.y - clampedTop) / scaleY
-                    if (hypot(blob.cx - px, blob.cy - py) <= 45f) score *= 3f
+                    if (hypot(blob.cx - px, blob.cy - py) <= 75f) score *= 2.2f
                 }
                 score
             }
 
+        if (circleCenterScaled == null) {
+            circleMissStreak++
+            if (circleMissStreak <= 2 && lastCircleScaled != null) {
+                circleCenterScaled = lastCircleScaled
+            } else {
+                lastCircleScaled = null
+            }
+        }
         val circleScreen = circleCenterScaled?.let {
             PointF(clampedLeft + it.x * scaleX, clampedTop + it.y * scaleY)
         }
@@ -262,8 +272,8 @@ class FishingTracker(
             shouldClick = shouldClick,
             clickTarget = if (shouldClick) predicted else null,
             distanceToCircle = dist,
-            holdMs = if (dist > radiusScreen * 1.2f) 38L else 26L,
-            minDelayMs = 70L
+            holdMs = if (dist > radiusScreen * 1.15f) 34L else 22L,
+            minDelayMs = 45L
         )
     }
 
