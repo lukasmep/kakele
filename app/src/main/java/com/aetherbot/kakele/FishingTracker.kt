@@ -11,25 +11,22 @@ import kotlin.math.min
 /**
  * Módulo de rastreamento em tempo real do minigame de Pesca (Kakele).
  *
- * Calibrado para o aquário padrão e ampliado:
- * - Tudo no cenário (areia, algas, baú, coral vermelho e silhuetas de fundo) é estático.
- * - Apenas o PEIXE (alvo real) e o CÍRCULO BRANCO (com a isca vermelha) se movem.
- * - Usa fundo de referência adaptativo + contraste local + janela de pico 5x5
- *   (evita fantasma do 1º frame e ruídos isolados) + máscara do anel branco e da isca
- *   + predição curta de velocidade (vx, vy) e zona morta anti-tremedeira.
+ * Revisão anti-bolhas / anti-algas:
+ * - Fundo persistente multi-slot (4 cores por célula) que aprende fases de animação das algas/bolhas
+ * - Filtro de folhagem verde restrito às zonas inferiores laterais (preserva peixes na água aberta)
+ * - Mapa automático de calor de animação (animHeat) para suprimir bolhas recorrentes
+ * - Detecção do círculo branco por pico de densidade (evita distorção por bolhas claras)
+ * - Trava de continuidade (evita pular do peixe em água aberta direto para os cantos de alga)
+ * - ROI fallback recalibrada para o aquário ampliado (x: 0.292..0.708, y: 0.300..0.698)
  */
 class FishingTracker(
-    // ROI normalizada padrão do aquário ampliado (fallback caso a detecção dinâmica não ache o X)
-    var roiLeftFrac: Float = 0.295f,
-    var roiTopFrac: Float = 0.205f,
-    var roiRightFrac: Float = 0.705f,
-    var roiBottomFrac: Float = 0.735f,
-    // Tolerância de diferença de cor por canal para considerar pixel em movimento
+    var roiLeftFrac: Float = 0.292f,
+    var roiTopFrac: Float = 0.300f,
+    var roiRightFrac: Float = 0.708f,
+    var roiBottomFrac: Float = 0.698f,
     var diffThreshold: Int = 32,
-    // Zona morta em relação ao raio do círculo branco (evita tremedeira quando o peixe já está no centro)
-    var deadzoneRatio: Float = 0.34f,
-    // Fator de antecipação da velocidade (0.0 = sem predição, 0.38 = clica levemente à frente do peixe)
-    var leadFactor: Float = 0.38f
+    var deadzoneRatio: Float = 0.32f,
+    var leadFactor: Float = 0.36f
 ) {
 
     data class PointF(val x: Float, val y: Float)
@@ -47,30 +44,40 @@ class FishingTracker(
         val isCalibrating: Boolean = false
     )
 
-    private var refPixels: IntArray? = null
-    private var refW: Int = 0
-    private var refH: Int = 0
+    private val sw = 72
+    private val sh = 44
+    private val totalCells = sw * sh
+    private val bgSlots = 4
+
+    private var bgR: IntArray? = null
+    private var bgG: IntArray? = null
+    private var bgB: IntArray? = null
+    private var bgHits: IntArray? = null
+    private var bgCount: IntArray? = null
+    private var animHeat: IntArray? = null
+    private var prevCur: IntArray? = null
     private var framesSeen: Int = 0
 
-    // Memória curta para cálculo de velocidade do peixe (predição)
+    private var lastCircleScaled: PointF? = null
     private var lastFishPos: PointF? = null
     private var lastFishTimeMs: Long = 0L
-    private var velX: Float = 0f // px/ms
-    private var velY: Float = 0f // px/ms
+    private var velX: Float = 0f
+    private var velY: Float = 0f
     private var lostFrames: Int = 0
 
     fun reset() {
-        refPixels = null
-        refW = 0
-        refH = 0
+        bgR = null
+        bgG = null
+        bgB = null
+        bgHits = null
+        bgCount = null
+        animHeat = null
+        prevCur = null
         framesSeen = 0
+        lastCircleScaled = null
         resetMotionState()
     }
 
-    /**
-     * Limpa apenas a velocidade/posição do peixe anterior mantendo o fundo limpo aprendido,
-     * para o próximo peixe começar a ser rastreado em 0ms.
-     */
     fun resetMotionState() {
         lastFishPos = null
         lastFishTimeMs = 0L
@@ -87,102 +94,149 @@ class FishingTracker(
         return Rect(left, top, right, bottom)
     }
 
-    /**
-     * Processa o frame atual do minigame de pesca e retorna onde clicar (ou null se já estiver no centro).
-     */
+    private fun isCornerAlgaeZone(gx: Int, gy: Int): Boolean {
+        val lowerRight = gy >= (sh * 54) / 100 && gx >= (sw * 76) / 100
+        val lowerLeft = gy >= (sh * 60) / 100 && gx <= (sw * 24) / 100
+        val bottomLeftTuft = gy >= (sh * 78) / 100 && gx <= (sw * 34) / 100
+        return lowerRight || lowerLeft || bottomLeftTuft
+    }
+
     fun processFrame(frame: Bitmap, nowMs: Long, customRect: Rect? = null): TrackResult {
         val rect = customRect ?: getAquariumRect(frame.width, frame.height)
-        val rw = rect.width().coerceAtLeast(1)
-        val rh = rect.height().coerceAtLeast(1)
-        // Grade fixa leve (~72x44) independente da resolução da tela (~4-8ms por frame)
-        val sw = 72
-        val sh = 44
+        val clampedLeft = rect.left.coerceIn(0, frame.width - 1)
+        val clampedTop = rect.top.coerceIn(0, frame.height - 1)
+        val rw = rect.width().coerceAtLeast(1).coerceAtMost(frame.width - clampedLeft)
+        val rh = rect.height().coerceAtLeast(1).coerceAtMost(frame.height - clampedTop)
 
         var crop: Bitmap? = null
         var scaled: Bitmap? = null
-        val cur = IntArray(sw * sh)
+        val cur = IntArray(totalCells)
         try {
-            crop = Bitmap.createBitmap(
-                frame,
-                rect.left.coerceIn(0, frame.width - 1),
-                rect.top.coerceIn(0, frame.height - 1),
-                rw.coerceAtMost(frame.width - rect.left.coerceIn(0, frame.width - 1)),
-                rh.coerceAtMost(frame.height - rect.top.coerceIn(0, frame.height - 1))
-            )
+            crop = Bitmap.createBitmap(frame, clampedLeft, clampedTop, rw, rh)
             scaled = Bitmap.createScaledBitmap(crop, sw, sh, false)
             scaled.getPixels(cur, 0, sw, 0, 0, sw, sh)
         } finally {
-            runCatching { scaled?.recycle() }
+            if (scaled != null && scaled !== crop) {
+                runCatching { scaled.recycle() }
+            }
             runCatching { crop?.recycle() }
         }
 
-        if (refPixels == null || refW != sw || refH != sh) {
-            refPixels = cur.copyOf()
-            refW = sw
-            refH = sh
+        if (bgR == null || bgG == null || bgB == null || bgHits == null || bgCount == null || animHeat == null) {
+            val rArr = IntArray(totalCells * bgSlots)
+            val gArr = IntArray(totalCells * bgSlots)
+            val bArr = IntArray(totalCells * bgSlots)
+            val hArr = IntArray(totalCells * bgSlots)
+            val cArr = IntArray(totalCells)
+            for (i in 0 until totalCells) {
+                val c = cur[i]
+                val base = i * bgSlots
+                rArr[base] = (c shr 16) and 0xFF
+                gArr[base] = (c shr 8) and 0xFF
+                bArr[base] = c and 0xFF
+                hArr[base] = 1
+                cArr[i] = 1
+            }
+            bgR = rArr; bgG = gArr; bgB = bArr; bgHits = hArr; bgCount = cArr
+            animHeat = IntArray(totalCells)
+            prevCur = cur.copyOf()
             framesSeen = 1
-            return TrackResult(
-                fishPos = null,
-                predictedPos = null,
-                circleCenter = null,
-                circleRadius = min(rw, rh) * 0.10f,
-                shouldClick = false,
-                clickTarget = null,
-                distanceToCircle = Float.MAX_VALUE,
-                holdMs = 30L,
-                minDelayMs = 75L,
-                isCalibrating = true
-            )
+            return TrackResult(null, null, null, min(rw, rh) * 0.10f, false, null, Float.MAX_VALUE, 30L, 75L, true)
         }
 
         framesSeen++
-        val ref = refPixels!!
+        val rSlots = bgR!!; val gSlots = bgG!!; val bSlots = bgB!!
+        val hitSlots = bgHits!!; val cntSlots = bgCount!!
+        val heat = animHeat!!; val prev = prevCur
 
-        // 1) Localiza o círculo branco (anel de alto brilho e baixa saturação)
-        var whiteSumX = 0.0
-        var whiteSumY = 0.0
-        var whiteCount = 0
-        var minWX = sw
-        var maxWX = 0
-        var minWY = sh
-        var maxWY = 0
-
+        val gridCols = 9; val gridRows = 6
+        val density = IntArray(gridCols * gridRows)
+        val isWhite = BooleanArray(totalCells)
         for (y in 0 until sh) {
             val rowOff = y * sw
+            val gyBin = (y * gridRows / sh).coerceIn(0, gridRows - 1)
             for (x in 0 until sw) {
-                val c = cur[rowOff + x]
-                val r = (c shr 16) and 0xFF
-                val g = (c shr 8) and 0xFF
-                val b = c and 0xFF
-                if (r > 218 && g > 218 && b > 218) {
-                    whiteSumX += x
-                    whiteSumY += y
-                    whiteCount++
-                    if (x < minWX) minWX = x
-                    if (x > maxWX) maxWX = x
-                    if (y < minWY) minWY = y
-                    if (y > maxWY) maxWY = y
+                val idx = rowOff + x
+                val c = cur[idx]
+                if (((c shr 16) and 0xFF) > 218 && ((c shr 8) and 0xFF) > 218 && (c and 0xFF) > 218) {
+                    isWhite[idx] = true
+                    density[gyBin * gridCols + (x * gridCols / sw).coerceIn(0, gridCols - 1)]++
                 }
+            }
+        }
+
+        var bestBinScore = 0; var bestBinX = -1; var bestBinY = -1
+        for (by in 0 until gridRows) {
+            for (bx in 0 until gridCols) {
+                var sum = 0
+                for (dy in -1..1) {
+                    val ny = by + dy
+                    if (ny !in 0 until gridRows) continue
+                    for (dx in -1..1) {
+                        val nx = bx + dx
+                        if (nx !in 0 until gridCols) continue
+                        sum += density[ny * gridCols + nx]
+                    }
+                }
+                if (sum > bestBinScore) { bestBinScore = sum; bestBinX = bx; bestBinY = by }
             }
         }
 
         val circleCenterScaled: PointF?
         val circleRadiusScaled: Float
-        if (whiteCount >= 6) {
-            val cx = (whiteSumX / whiteCount).toFloat()
-            val cy = (whiteSumY / whiteCount).toFloat()
-            val estRadius = max(maxWX - minWX, maxWY - minWY) / 2f
-            circleCenterScaled = PointF(cx, cy)
-            circleRadiusScaled = estRadius.coerceIn(5f, min(sw, sh) * 0.28f)
+        if (bestBinScore >= 6 && bestBinX >= 0) {
+            val approxCx = ((bestBinX + 0.5f) * sw) / gridCols
+            val approxCy = ((bestBinY + 0.5f) * sh) / gridRows
+            val maxClusterDist = min(sw, sh) * 0.34f
+            var whiteSumX = 0.0; var whiteSumY = 0.0; var whiteCount = 0
+            var minWX = sw; var maxWX = 0; var minWY = sh; var maxWY = 0
+            for (y in 0 until sh) {
+                val rowOff = y * sw
+                for (x in 0 until sw) {
+                    if (!isWhite[rowOff + x]) continue
+                    if (hypot(x - approxCx, y - approxCy) <= maxClusterDist) {
+                        whiteSumX += x; whiteSumY += y; whiteCount++
+                        if (x < minWX) minWX = x; if (x > maxWX) maxWX = x
+                        if (y < minWY) minWY = y; if (y > maxWY) maxWY = y
+                    }
+                }
+            }
+            if (whiteCount >= 6) {
+                circleCenterScaled = PointF((whiteSumX / whiteCount).toFloat(), (whiteSumY / whiteCount).toFloat())
+                circleRadiusScaled = (max(maxWX - minWX, maxWY - minWY) / 2f).coerceIn(5f, min(sw, sh) * 0.25f)
+                lastCircleScaled = circleCenterScaled
+            } else {
+                circleCenterScaled = lastCircleScaled; circleRadiusScaled = min(sw, sh) * 0.14f
+            }
         } else {
-            circleCenterScaled = null
-            circleRadiusScaled = min(sw, sh) * 0.12f
+            circleCenterScaled = lastCircleScaled; circleRadiusScaled = min(sw, sh) * 0.14f
         }
 
-        // 2) Mapa de pontuação de pixels do PEIXE (diferença contra fundo + contraste local)
-        //    Mascara apenas o anel branco e a isca vermelha no miolo do círculo.
-        val scores = FloatArray(sw * sh)
+        val scaleX = rw.toFloat() / sw.toFloat()
+        val scaleY = rh.toFloat() / sh.toFloat()
+        val lastFishScaledX = lastFishPos?.let { (it.x - clampedLeft) / scaleX } ?: -1f
+        val lastFishScaledY = lastFishPos?.let { (it.y - clampedTop) / scaleY } ?: -1f
+        val hasRecent = lastFishPos != null && (nowMs - lastFishTimeMs) < 900L
+
+        if (prev != null) {
+            for (y in 0 until sh) {
+                val rowOff = y * sw
+                for (x in 0 until sw) {
+                    val idx = rowOff + x
+                    if (circleCenterScaled != null && hypot(x - circleCenterScaled.x, y - circleCenterScaled.y) <= circleRadiusScaled + 2.5f && !isCornerAlgaeZone(x, y)) continue
+                    if (hasRecent && hypot(x - lastFishScaledX, y - lastFishScaledY) <= 10f) continue
+                    val c = cur[idx]; val pc = prev[idx]
+                    val dFrame = abs(((c shr 16) and 0xFF) - ((pc shr 16) and 0xFF)) +
+                        abs(((c shr 8) and 0xFF) - ((pc shr 8) and 0xFF)) +
+                        abs((c and 0xFF) - (pc and 0xFF))
+                    if (dFrame > 46 && heat[idx] < 24) heat[idx]++
+                }
+            }
+        }
+
+        val scores = FloatArray(totalCells)
         val minDiff = diffThreshold * 2
+        val minHitsReq = if (framesSeen >= 6) 2 else 1
 
         for (y in 1 until sh - 1) {
             val rowOff = y * sw
@@ -191,227 +245,173 @@ class FishingTracker(
             for (x in 1 until sw - 1) {
                 val idx = rowOff + x
                 val c = cur[idx]
-                val r = (c shr 16) and 0xFF
-                val g = (c shr 8) and 0xFF
-                val b = c and 0xFF
-
-                // Ignora pixels brancos puros do anel
+                val r = (c shr 16) and 0xFF; val g = (c shr 8) and 0xFF; val b = c and 0xFF
                 if (r > 215 && g > 215 && b > 215) continue
-
-                // Ignora o anel branco e a minhoca vermelha no centro do círculo
+                val inCorner = isCornerAlgaeZone(x, y)
+                if (inCorner && g >= r + 10 && g >= b + 4) continue
                 if (circleCenterScaled != null) {
                     val d = hypot(x - circleCenterScaled.x, y - circleCenterScaled.y)
-                    val onRing = abs(d - circleRadiusScaled) <= 2.4f
-                    val onWorm = d <= circleRadiusScaled * 0.42f && (r > b + 12 || (r < 75 && g < 75 && b < 85))
-                    if (onRing || onWorm) continue
+                    if (abs(d - circleRadiusScaled) <= 2.6f) continue
+                    if (d <= circleRadiusScaled * 0.44f && (r > b + 10 || (r < 80 && g < 80 && b < 90))) continue
                 }
+                val cellHeat = heat[idx]
+                if ((inCorner && cellHeat >= 3) || cellHeat >= 5) continue
 
-                // Contraste local elimina "fantasma" de água vazia onde o peixe estava no 1º frame
-                val xLt = (x - 2).coerceAtLeast(0)
-                val xRt = (x + 2).coerceAtMost(sw - 1)
-                val pU = cur[yUp + x]
-                val pD = cur[yDn + x]
-                val pL = cur[rowOff + xLt]
-                val pR = cur[rowOff + xRt]
+                val xLt = (x - 2).coerceAtLeast(0); val xRt = (x + 2).coerceAtMost(sw - 1)
+                val pU = cur[yUp + x]; val pD = cur[yDn + x]; val pL = cur[rowOff + xLt]; val pR = cur[rowOff + xRt]
                 val nbR = (((pU shr 16) and 0xFF) + ((pD shr 16) and 0xFF) + ((pL shr 16) and 0xFF) + ((pR shr 16) and 0xFF)) / 4
                 val nbG = (((pU shr 8) and 0xFF) + ((pD shr 8) and 0xFF) + ((pL shr 8) and 0xFF) + ((pR shr 8) and 0xFF)) / 4
                 val nbB = ((pU and 0xFF) + (pD and 0xFF) + (pL and 0xFF) + (pR and 0xFF)) / 4
-                val localContrast = abs(r - nbR) + abs(g - nbG) + abs(b - nbB)
-                if (localContrast <= 24) continue
+                if (abs(r - nbR) + abs(g - nbG) + abs(b - nbB) <= 22) continue
 
-                val rc = ref[idx]
-                val rr = (rc shr 16) and 0xFF
-                val rg = (rc shr 8) and 0xFF
-                val rb = rc and 0xFF
-                val diff = abs(r - rr) + abs(g - rg) + abs(b - rb)
-                if (diff > minDiff) {
-                    scores[idx] = diff.toFloat()
+                val ns = cntSlots[idx]; val base = idx * bgSlots
+                var minSlotDiff = 9999; var hasRef = false
+                for (s in 0 until ns) {
+                    if (hitSlots[base + s] < minHitsReq) continue
+                    hasRef = true
+                    val d = abs(r - rSlots[base + s]) + abs(g - gSlots[base + s]) + abs(b - bSlots[base + s])
+                    if (d < minSlotDiff) minSlotDiff = d
+                }
+                if (hasRef && minSlotDiff > minDiff) {
+                    var sc = minSlotDiff.toFloat()
+                    if (inCorner) sc *= 0.22f else if (cellHeat >= 2) sc *= 0.45f
+                    scores[idx] = sc
                 }
             }
         }
 
-        // 3) Janela deslizante 5x5 para travar estritamente no pico do peixe (imune a ruídos distantes)
-        val scaleX = rw.toFloat() / sw.toFloat()
-        val scaleY = rh.toFloat() / sh.toFloat()
-
-        val lastFishScaledX = lastFishPos?.let { (it.x - rect.left) / scaleX } ?: -1f
-        val lastFishScaledY = lastFishPos?.let { (it.y - rect.top) / scaleY } ?: -1f
-        val hasRecent = lastFishPos != null && (nowMs - lastFishTimeMs) < 900L
-
-        var bestVal = 0f
-        var bestGx = -1
-        var bestGy = -1
-
+        var bestNearVal = 0f; var bestNearGx = -1; var bestNearGy = -1
+        var bestOpenVal = 0f; var bestOpenGx = -1; var bestOpenGy = -1
+        var bestAnyVal = 0f; var bestAnyGx = -1; var bestAnyGy = -1
         for (cy in 2 until sh - 2) {
             for (cx in 2 until sw - 2) {
                 var sum = 0f
                 for (dy in -2..2) {
                     val ro = (cy + dy) * sw
-                    for (dx in -2..2) {
-                        sum += scores[ro + (cx + dx)]
-                    }
+                    for (dx in -2..2) sum += scores[ro + (cx + dx)]
                 }
-                if (sum > 0f && hasRecent) {
-                    val distPrev = hypot(cx - lastFishScaledX, cy - lastFishScaledY)
-                    if (distPrev <= 14f) sum *= 1.18f
+                if (sum <= 0f) continue
+                val inCorner = isCornerAlgaeZone(cx, cy)
+                if (hasRecent && hypot(cx - lastFishScaledX, cy - lastFishScaledY) <= 18f) {
+                    val boosted = sum * 1.45f
+                    if (boosted > bestNearVal) { bestNearVal = boosted; bestNearGx = cx; bestNearGy = cy }
                 }
-                if (sum > bestVal) {
-                    bestVal = sum
-                    bestGx = cx
-                    bestGy = cy
-                }
+                if (!inCorner && sum > bestOpenVal) { bestOpenVal = sum; bestOpenGx = cx; bestOpenGy = cy }
+                if (sum > bestAnyVal) { bestAnyVal = sum; bestAnyGx = cx; bestAnyGy = cy }
             }
         }
 
-        val detectedOk = bestVal >= 220f && bestGx >= 0
+        val minDet = 200f
+        val bestGx: Int; val bestGy: Int; val detectedOk: Boolean
+        when {
+            hasRecent && bestNearVal >= minDet * 1.15f && !isCornerAlgaeZone(bestNearGx, bestNearGy) -> {
+                bestGx = bestNearGx; bestGy = bestNearGy; detectedOk = true
+            }
+            bestOpenVal >= minDet -> { bestGx = bestOpenGx; bestGy = bestOpenGy; detectedOk = true }
+            hasRecent && bestNearVal >= minDet * 1.25f -> { bestGx = bestNearGx; bestGy = bestNearGy; detectedOk = true }
+            (!hasRecent || lostFrames >= 3) && bestAnyVal >= minDet * 1.65f -> {
+                bestGx = bestAnyGx; bestGy = bestAnyGy; detectedOk = true
+            }
+            else -> { bestGx = -1; bestGy = -1; detectedOk = false }
+        }
 
-        // 4) Adaptação suave do fundo fora do peixe e fora do círculo branco
-        //    (limpa qualquer fantasma do 1º frame em ~2-3 frames!)
         for (y in 0 until sh) {
             val rowOff = y * sw
             for (x in 0 until sw) {
+                val inCorner = isCornerAlgaeZone(x, y)
                 if (circleCenterScaled != null) {
                     val dc = hypot(x - circleCenterScaled.x, y - circleCenterScaled.y)
-                    if (dc <= circleRadiusScaled + 3.5f) continue
+                    if (inCorner) {
+                        val cCheck = cur[rowOff + x]
+                        val rC = (cCheck shr 16) and 0xFF; val gC = (cCheck shr 8) and 0xFF; val bC = cCheck and 0xFF
+                        if ((dc <= circleRadiusScaled + 2.6f && rC > 205 && gC > 205 && bC > 205) || (dc <= circleRadiusScaled * 0.44f && rC > bC + 10)) continue
+                    } else if (dc <= circleRadiusScaled + 3.0f) continue
                 }
-                if (detectedOk) {
-                    val df = hypot((x - bestGx).toFloat(), (y - bestGy).toFloat())
-                    if (df <= 6.5f) continue
+                if (detectedOk && !inCorner && hypot((x - bestGx).toFloat(), (y - bestGy).toFloat()) <= 6.5f) continue
+                val idx = rowOff + x; val c = cur[idx]
+                val r = (c shr 16) and 0xFF; val g = (c shr 8) and 0xFF; val b = c and 0xFF
+                val ns = cntSlots[idx]; val base = idx * bgSlots
+                var matched = -1
+                for (s in 0 until ns) {
+                    if (abs(r - rSlots[base + s]) + abs(g - gSlots[base + s]) + abs(b - bSlots[base + s]) <= 34) {
+                        matched = s; break
+                    }
                 }
-                val idx = rowOff + x
-                val c = cur[idx]
-                val rc = ref[idx]
-                val r = (c shr 16) and 0xFF
-                val g = (c shr 8) and 0xFF
-                val b = c and 0xFF
-                val rr = (rc shr 16) and 0xFF
-                val rg = (rc shr 8) and 0xFF
-                val rb = rc and 0xFF
-                // Mistura 25% do frame atual para convergência rápida do cenário limpo
-                val nr = (rr * 3 + r) / 4
-                val ng = (rg * 3 + g) / 4
-                val nb = (rb * 3 + b) / 4
-                ref[idx] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+                if (matched >= 0) {
+                    if (hitSlots[base + matched] < 200) hitSlots[base + matched]++
+                } else if (ns < bgSlots) {
+                    rSlots[base + ns] = r; gSlots[base + ns] = g; bSlots[base + ns] = b
+                    hitSlots[base + ns] = 1; cntSlots[idx] = ns + 1
+                } else {
+                    var minS = 0; var minH = hitSlots[base]
+                    for (s in 1 until bgSlots) if (hitSlots[base + s] < minH) { minH = hitSlots[base + s]; minS = s }
+                    if (minH <= 2) { rSlots[base + minS] = r; gSlots[base + minS] = g; bSlots[base + minS] = b; hitSlots[base + minS] = 1 }
+                }
             }
         }
+        prevCur = cur
 
-        val circleScreen = circleCenterScaled?.let {
-            PointF(rect.left + it.x * scaleX, rect.top + it.y * scaleY)
-        }
+        val circleScreen = circleCenterScaled?.let { PointF(clampedLeft + it.x * scaleX, clampedTop + it.y * scaleY) }
         val radiusScreen = circleRadiusScaled * ((scaleX + scaleY) / 2f)
 
-        // 5) Centroide ponderado 7x7 ao redor do pico detectado
         var rawFishScreen: PointF? = null
         if (detectedOk) {
-            var wSum = 0f
-            var wxSum = 0f
-            var wySum = 0f
-            val ya = (bestGy - 3).coerceAtLeast(0)
-            val yb = (bestGy + 3).coerceAtMost(sh - 1)
-            val xa = (bestGx - 3).coerceAtLeast(0)
-            val xb = (bestGx + 3).coerceAtMost(sw - 1)
-            for (yy in ya..yb) {
+            var wSum = 0f; var wxSum = 0f; var wySum = 0f
+            for (yy in (bestGy - 3).coerceAtLeast(0)..(bestGy + 3).coerceAtMost(sh - 1)) {
                 val ro = yy * sw
-                for (xx in xa..xb) {
+                for (xx in (bestGx - 3).coerceAtLeast(0)..(bestGx + 3).coerceAtMost(sw - 1)) {
                     val sc = scores[ro + xx]
-                    if (sc > 0f) {
-                        wSum += sc
-                        wxSum += xx * sc
-                        wySum += yy * sc
-                    }
+                    if (sc > 0f) { wSum += sc; wxSum += xx * sc; wySum += yy * sc }
                 }
             }
             if (wSum > 0f) {
                 lostFrames = 0
-                rawFishScreen = PointF(
-                    rect.left + (wxSum / wSum) * scaleX,
-                    rect.top + (wySum / wSum) * scaleY
-                )
-            } else {
-                lostFrames++
-            }
-        } else {
-            lostFrames++
-        }
+                rawFishScreen = PointF(clampedLeft + (wxSum / wSum) * scaleX, clampedTop + (wySum / wSum) * scaleY)
+            } else lostFrames++
+        } else lostFrames++
 
-        // 6) Atualiza velocidade e faz predição curta (leadFactor)
         val dt = (nowMs - lastFishTimeMs).coerceAtLeast(1L)
         if (rawFishScreen != null) {
             if (lastFishPos != null && dt in 10L..600L) {
-                val instVx = ((rawFishScreen.x - lastFishPos!!.x) / dt).coerceIn(-1.2f, 1.2f)
-                val instVy = ((rawFishScreen.y - lastFishPos!!.y) / dt).coerceIn(-1.2f, 1.2f)
-                velX = velX * 0.55f + instVx * 0.45f
-                velY = velY * 0.55f + instVy * 0.45f
+                velX = velX * 0.55f + ((rawFishScreen.x - lastFishPos!!.x) / dt).coerceIn(-1.2f, 1.2f) * 0.45f
+                velY = velY * 0.55f + ((rawFishScreen.y - lastFishPos!!.y) / dt).coerceIn(-1.2f, 1.2f) * 0.45f
             }
-            lastFishPos = rawFishScreen
-            lastFishTimeMs = nowMs
+            lastFishPos = rawFishScreen; lastFishTimeMs = nowMs
         }
 
-        // Se o peixe sumiu por 1-3 frames (atrás da isca), extrapola pela última direção
         val basePos: PointF? = rawFishScreen ?: if (lostFrames <= 3 && lastFishPos != null) {
-            PointF(
-                lastFishPos!!.x + velX * dt.coerceAtMost(120L),
-                lastFishPos!!.y + velY * dt.coerceAtMost(120L)
-            )
-        } else {
-            null
-        }
+            PointF(lastFishPos!!.x + velX * dt.coerceAtMost(120L), lastFishPos!!.y + velY * dt.coerceAtMost(120L))
+        } else null
 
         val predicted: PointF? = basePos?.let { p ->
             val leadMs = 85f * leadFactor
             PointF(
-                (p.x + velX * leadMs).coerceIn(rect.left + 8f, rect.right - 8f),
-                (p.y + velY * leadMs).coerceIn(rect.top + 8f, rect.bottom - 8f)
+                (p.x + velX * leadMs).coerceIn(clampedLeft + 8f, clampedLeft + rw - 8f),
+                (p.y + velY * leadMs).coerceIn(clampedTop + 8f, clampedTop + rh - 8f)
             )
         }
 
-        // 7) Decisão de clique com zona morta (evita tremer quando o peixe já está no centro)
         if (predicted == null || circleScreen == null) {
-            return TrackResult(
-                fishPos = rawFishScreen,
-                predictedPos = predicted,
-                circleCenter = circleScreen,
-                circleRadius = radiusScreen,
-                shouldClick = predicted != null,
-                clickTarget = predicted,
-                distanceToCircle = Float.MAX_VALUE,
-                holdMs = 30L,
-                minDelayMs = 75L
-            )
+            return TrackResult(rawFishScreen, predicted, circleScreen, radiusScreen, predicted != null, predicted, Float.MAX_VALUE, 30L, 75L)
         }
 
         val dist = hypot(predicted.x - circleScreen.x, predicted.y - circleScreen.y)
-        val deadzone = radiusScreen * deadzoneRatio
-        val shouldClick = dist > deadzone
-
+        val shouldClick = dist > radiusScreen * deadzoneRatio
         return TrackResult(
-            fishPos = rawFishScreen,
-            predictedPos = predicted,
-            circleCenter = circleScreen,
-            circleRadius = radiusScreen,
-            shouldClick = shouldClick,
-            clickTarget = if (shouldClick) predicted else null,
-            distanceToCircle = dist,
-            holdMs = if (dist > radiusScreen * 1.2f) 40L else 28L,
-            minDelayMs = 75L
+            rawFishScreen, predicted, circleScreen, radiusScreen, shouldClick,
+            if (shouldClick) predicted else null, dist,
+            if (dist > radiusScreen * 1.2f) 40L else 28L, 75L
         )
     }
 
-    /**
-     * Verifica se o minigame de pesca ainda está aberto olhando para o azul da água no aquário.
-     */
     fun isFishingActive(frame: Bitmap): Boolean {
         val rect = getAquariumRect(frame.width, frame.height)
         val sampleY = (rect.top + rect.height() * 0.14f).toInt().coerceIn(0, frame.height - 1)
-        var bluePixels = 0
+        var bluePixels = 0; var total = 0
         val step = max(1, rect.width() / 20)
-        var total = 0
         for (x in rect.left until rect.right step step) {
             val c = frame.getPixel(x, sampleY)
-            val r = Color.red(c)
-            val g = Color.green(c)
-            val b = Color.blue(c)
-            if (b > 170 && g > 110 && r < 150) bluePixels++
+            if (Color.blue(c) > 170 && Color.green(c) > 110 && Color.red(c) < 150) bluePixels++
             total++
         }
         return total > 0 && bluePixels.toFloat() / total.toFloat() >= 0.45f
