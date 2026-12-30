@@ -347,9 +347,9 @@ class BestiaryEngine(
     private var purplePeakAnchorX: Float = -1f
     private var purplePeakAnchorY: Float = -1f
 
-    // v136: Cooldown mais ágil (1.15s) para disparar Enfurecer assim que ficar pronto sem demora!
+    // v144: Cooldown ágil (0.95s) para disparar Enfurecer assim que ficar pronto
     fun canCastMobSpell(now: Long): Boolean =
-        (now - lastAnySpellCastTime) >= 1150L && (now - lastTapTime) >= 80L
+        (now - lastAnySpellCastTime) >= 950L && (now - lastTapTime) >= 60L
 
     /**
      * v122: Detecta com precisão o fim da cortina escura de cooldown do Enfurecer Pequeno (que desce de cima para baixo):
@@ -743,10 +743,16 @@ class BestiaryEngine(
     private var lockLostSince = 0L
     private var lastKillTime = 0L
     private var lastCombatTime = 0L
-    private val killConfirmMs = 220L          // v130: troca rápida p/ próximo atacante (antes 700ms travava parado!)
-    private val postKillGraceMs = 220L        // v130: resposta rápida após abate
+    private val killConfirmMs = 130L          // v144: troca instantânea p/ próximo alvo
+    private val postKillGraceMs = 120L        // v144: resposta rápida após abate
     private val idleSwordIntervalMs = 1500L   // sem rota: espera 1,5s antes de usar a espada (prioriza mob mais perto)
     private val idleSwordIntervalWpMs = 4000L // com rota: espada só de vez em quando
+
+    // v144: Modo Lure (puxa mobs na rota até juntar 3+ para matar em área mais rápido)
+    var isLureModeEnabled: Boolean = true
+    var lureMinMobs: Int = 3
+    private var lureStartedAt: Long = 0L
+    private val maxLureDurationMs: Long = 4500L
 
     private val ignoredSpots = mutableListOf<IgnoredSpot>()
 
@@ -2613,6 +2619,23 @@ class BestiaryEngine(
         val chaseState = if (hasConfirmedTarget) detectChaseButtonState(frame) else ChaseState.HIDDEN
         val routeOn = isWaypointsEnabled && activeWaypoints.isNotEmpty()
 
+        // v144: Lure inteligente — se tiver rota + Lure ativos e menos de 3 mobs colados,
+        // continua andando pela rota por até 4,5s para juntar mais criaturas antes de parar!
+        val nearbyMeleeCount = if (routeOn && isLureModeEnabled) {
+            countNearbyMonstersByHpBar(frame, charX, charY, tileSize)
+        } else {
+            0
+        }
+        val shouldKeepLuring = if (routeOn && isLureModeEnabled && nearbyMeleeCount in 1 until lureMinMobs) {
+            if (lureStartedAt == 0L) lureStartedAt = now
+            (now - lureStartedAt) < maxLureDurationMs
+        } else {
+            if (nearbyMeleeCount == 0 || nearbyMeleeCount >= lureMinMobs) {
+                lureStartedAt = 0L
+            }
+            false
+        }
+
         // 0.1) v137: Com alvo confirmado, tenta virar o bonequinho para VERMELHO no máximo 2x seguidas.
         // Se continuar AZUL/CINZA (ex.: água/piso ou alvo fantasma), bloqueia por 6s para NUNCA travar em loop!
         if (!hasConfirmedTarget || chaseState == ChaseState.RED) {
@@ -2639,9 +2662,12 @@ class BestiaryEngine(
             topLeftOnlySince = 0L
             val isMeleeRange = lockedTarget.dist <= tileSize * 1.65f
 
-            // v139: Com rota ligada, SÓ trava a movimentação se a criatura estiver encostada atacando!
-            if (routeOn && !isMeleeRange) {
+            // v144: Com rota ligada, continua andando se o alvo não estiver colado OU se estiver lurando (< 3 mobs)
+            if (routeOn && (!isMeleeRange || shouldKeepLuring)) {
                 handleWaypointStep(frame, now, cameraMoved)
+                if (shouldKeepLuring) {
+                    onStatusChanged("🏃 Lurando ($nearbyMeleeCount/$lureMinMobs mobs)...")
+                }
                 return
             }
 
@@ -2736,9 +2762,12 @@ class BestiaryEngine(
                 maxTilesX = 1.65f,
                 maxTilesY = 1.65f
             )
-            if (routeOn && meleeConfirm == null) {
+            if (routeOn && (meleeConfirm == null || shouldKeepLuring)) {
                 topLeftOnlySince = 0L
                 handleWaypointStep(frame, now, cameraMoved)
+                if (shouldKeepLuring) {
+                    onStatusChanged("🏃 Lurando ($nearbyMeleeCount/$lureMinMobs mobs)...")
+                }
                 return
             }
             if (topLeftOnlySince == 0L) topLeftOnlySince = now
@@ -2802,7 +2831,7 @@ class BestiaryEngine(
         )
 
         if (routeOn) {
-            if (meleeAttacker != null) {
+            if (meleeAttacker != null && !shouldKeepLuring) {
                 if (canTap(now)) {
                     tapMap(now, meleeAttacker.x, meleeAttacker.y, jitter = 3f)
                     lastAutoAtkTapTime = now
