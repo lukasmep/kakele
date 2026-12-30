@@ -270,6 +270,7 @@ class BotService : AccessibilityService() {
     private var atksMiniBtn: TextView? = null
     private var pauseMiniBtn: TextView? = null
     private var hurMainBtn: TextView? = null
+    private var antiParalyzeBtn: TextView? = null
     private var atksMainBtn: TextView? = null
     private var autoAtkBtn: TextView? = null
     private var comboAtkBtn: TextView? = null
@@ -435,6 +436,7 @@ class BotService : AccessibilityService() {
         return !engine.isPaused && (
             engine.isRunning ||
                 engine.isAutoHurEnabled ||
+                engine.isAntiParalyzeEnabled ||
                 engine.isAutoAtkSEnabled ||
                 engine.isComboAtkEnabled ||
                 engine.isAutoAtkEnabled ||
@@ -564,6 +566,7 @@ class BotService : AccessibilityService() {
         engine.isHpPotEnabled = prefs.getBoolean("hp_pot_on", false)
         engine.isMpPotEnabled = prefs.getBoolean("mp_pot_on", false)
         engine.isLowHpAlertEnabled = prefs.getBoolean("low_hp_alert_on", false)
+        engine.isAntiParalyzeEnabled = prefs.getBoolean("anti_paralyze_on", false)
         engine.waypointPingPong = prefs.getBoolean("wp_ping_pong", true)
         wpReverse = prefs.getBoolean("wp_reverse", false)
 
@@ -798,7 +801,7 @@ class BotService : AccessibilityService() {
         headerBarView = header
 
         val dragTitle = TextView(ctx).apply {
-            text = "⠿ v144"
+            text = "⠿ v145"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1100,7 +1103,17 @@ class BotService : AccessibilityService() {
         atksMainBtn = makeActionBtn(ctx, "AtkS: OFF") { toggleAtkSAction() }
         spellRow.addView(hurMainBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
         spellRow.addView(atksMainBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        col.addView(spellRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
+        col.addView(spellRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) })
+
+        antiParalyzeBtn = makeActionBtn(
+            ctx,
+            if (engine.isAntiParalyzeEnabled) "⚡ Anti-Paralyze: ON" else "⚡ Anti-Paralyze: OFF",
+            if (engine.isAntiParalyzeEnabled) "#0284C7" else "#1E293B"
+        ) { toggleAntiParalyzeAction() }
+        col.addView(
+            antiParalyzeBtn,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
+        )
 
         autoAtkBtn = makeActionBtn(ctx, "⚔ Auto Atk: OFF") { toggleAutoAtkAction() }
         col.addView(autoAtkBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) })
@@ -2641,6 +2654,31 @@ class BotService : AccessibilityService() {
         hurMainBtn?.text = if (next) "Hur: ON" else "Hur: OFF"
         if (next) ensureLoopRunning(forceRestart = true) else stopLoopIfIdle()
         refreshMasterSetupButtonUi()
+    }
+
+    private fun toggleAntiParalyzeAction() {
+        val next = !engine.isAntiParalyzeEnabled
+        if (next) {
+            syncComboPointsFromMagiaFallback()
+            if (engine.hurButton.x <= 0f || engine.hurButton.y <= 0f) {
+                setStatusText("Calibre o Botão Hur (Aceleração) primeiro!")
+                return
+            }
+            autoUnpauseIfNeeded()
+        }
+        engine.setAntiParalyze(next)
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("anti_paralyze_on", next)
+            .apply()
+        antiParalyzeBtn?.text = if (next) "⚡ Anti-Paralyze: ON" else "⚡ Anti-Paralyze: OFF"
+        antiParalyzeBtn?.background = if (next) {
+            makeBg(Color.parseColor("#0284C7"), 6, Color.parseColor("#38BDF8"), 1)
+        } else {
+            makeBg(Color.parseColor("#1E293B"), 6, Color.argb(80, 148, 163, 184), 1)
+        }
+        if (next) ensureLoopRunning(forceRestart = true) else stopLoopIfIdle()
+        setStatusText(if (next) "⚡ Anti-Paralyze ON (usa Hur só ao andar)" else "Anti-Paralyze OFF")
     }
 
     private fun toggleAtkSAction() {

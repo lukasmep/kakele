@@ -208,6 +208,84 @@ class BestiaryEngine(
     private var lastHurUiText = ""
     var hurDurationMs = 24000L
 
+    // v145: Anti-Paralyze — dispara Hur SOMENTE quando está com debuff de lentidão E vai andar para o próximo waypoint
+    var isAntiParalyzeEnabled: Boolean = false
+    private var lastAntiParalyzeCastTime: Long = 0L
+    private val antiParalyzeCooldownMs: Long = 1600L
+
+    fun setAntiParalyze(enabled: Boolean) {
+        isAntiParalyzeEnabled = enabled
+        lastAntiParalyzeCastTime = 0L
+    }
+
+    /**
+     * Detecta o ícone vermelho de debuff de velocidade (ex.: Besouro de Teia) na barra de buffs/debuffs.
+     */
+    fun hasParalyzeDebuff(frame: Bitmap): Boolean {
+        val w = frame.width
+        val h = frame.height
+        if (w < 300 || h < 200) return false
+
+        val x0 = (w * 0.285f).toInt().coerceIn(0, w - 1)
+        val x1 = (w * 0.460f).toInt().coerceIn(x0 + 1, w)
+        val y0 = (h * 0.118f).toInt().coerceIn(0, h - 1)
+        val y1 = (h * 0.185f).toInt().coerceIn(y0 + 1, h)
+
+        val minRunW = (w * 0.012f).toInt().coerceAtLeast(8)
+        val stepY = (h / 360).coerceAtLeast(1)
+
+        var y = y0
+        while (y < y1) {
+            var run = 0
+            var x = x0
+            while (x < x1) {
+                val p = frame.getPixel(x, y)
+                val r = Color.red(p)
+                val g = Color.green(p)
+                val b = Color.blue(p)
+                val isDebuffRed = r >= 150 && g <= 85 && b <= 85 && (r - g) >= 65
+                if (isDebuffRed) {
+                    run++
+                    if (run >= minRunW) {
+                        val bodyY = (y + (h * 0.014f).toInt().coerceAtLeast(3)).coerceAtMost(h - 1)
+                        var bodyHits = 0
+                        for (dx in 0 until minRunW step 2) {
+                            val bp = frame.getPixel((x - dx).coerceAtLeast(0), bodyY)
+                            if (Color.red(bp) >= 150 && Color.green(bp) <= 85 && Color.blue(bp) <= 85 &&
+                                (Color.red(bp) - Color.green(bp)) >= 65
+                            ) {
+                                bodyHits++
+                            }
+                        }
+                        if (bodyHits >= 2) return true
+                    }
+                } else {
+                    run = 0
+                }
+                x++
+            }
+            y += stepY
+        }
+        return false
+    }
+
+    private fun triggerAntiParalyzeIfNeeded(frame: Bitmap, now: Long): Boolean {
+        if (!isAntiParalyzeEnabled) return false
+        if (hurButton.x <= 0f || hurButton.y <= 0f) return false
+        if (now - lastAntiParalyzeCastTime < antiParalyzeCooldownMs) return false
+        if (now - lastAnySpellCastTime < spellGlobalCooldownMs) return false
+        if (now - lastTapTime < 90L) return false
+        if (!hasParalyzeDebuff(frame)) return false
+
+        tapHurButton(frame, now)
+        lastAntiParalyzeCastTime = now
+        lastAnySpellCastTime = now
+        val sec = (hurDurationMs / 1000L).coerceAtLeast(1L)
+        emitHurStatus("${sec}s")
+        onStatusChanged("⚡ Anti-Paralyze: Hur usado antes de andar!")
+        return true
+    }
+
     // Controle do Auto-AtkS (mesma lógica segura sem spam)
     private var lastAtkSCastTime = 0L
     private var lastAtkSUiText = ""
@@ -2276,7 +2354,8 @@ class BestiaryEngine(
         if (isPaused) return
         val customSpellHandler = onProcessCustomSpells
         if (!isRunning && !isAutoHurEnabled && !isAutoAtkSEnabled && !isAutoAtkEnabled && !isComboAtkEnabled &&
-            !isWaypointsEnabled && !isFishingEnabled && !isHealingActive() && !hasMobSpellEnabled && customSpellHandler == null
+            !isWaypointsEnabled && !isFishingEnabled && !isHealingActive() && !hasMobSpellEnabled &&
+            !isAntiParalyzeEnabled && customSpellHandler == null
         ) return
         val now = System.currentTimeMillis()
 
@@ -4262,6 +4341,12 @@ class BestiaryEngine(
             lastStrideTime = now
         } else {
             lastStrideHoldMs = 0L
+        }
+
+        // v145: Limpa debuff de lentidão com Hur somente no momento de se movimentar para o waypoint!
+        if (triggerAntiParalyzeIfNeeded(frame, now)) {
+            nextWpReadyTime = now + 180L
+            return
         }
 
         onTap(pt.x, pt.y, holdMs)
